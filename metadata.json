@@ -1,0 +1,8 @@
+{
+  "name": "SoSC — Systems-of-Systems Coordination",
+  "description": "Universal Integration Framework (UIF v1.0) for discovering, validating, securing, and orchestrating heterogeneous independent systems.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

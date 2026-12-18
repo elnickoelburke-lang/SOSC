@@ -1,0 +1,192 @@
+import crypto from 'node:crypto';
+import { MemoryStorageAdapter, StorageAdapter } from '../storage/storage.js';
+import { CoordinationMode, HybridTopologyState, LocalSubsystemNode, PendingSyncMutation } from './types.js';
+
+const HYBRID_NS = 'hybrid_coordination';
+const HYBRID_STATE_KEY = 'topology_state';
+
+interface PersistedHybridSnapshot {
+  mode: CoordinationMode;
+  centralReachable: boolean;
+  centralLastHeartbeatAt: string;
+  offlineSince?: string;
+  localSubsystems: LocalSubsystemNode[];
+  syncQueue: PendingSyncMutation[];
+}
+
+/**
+ * DOMAIN 7: HybridCoordinator (Single-Node Fallback & Persistent Offline Queue)
+ * Persists coordination mode, local subsystem records, and queued mutations across restarts.
+ * Explicitly scoped to single-node fallback & local queue acknowledgement until remote peer
+ * cluster nodes are connected.
+ */
+export class HybridCoordinator {
+  private mode: CoordinationMode = 'hybrid';
+  private centralReachable = true;
+  private centralLastHeartbeatAt = new Date().toISOString();
+  private offlineSince?: string;
+  private localSubsystems = new Map<string, LocalSubsystemNode>();
+  private syncQueue: PendingSyncMutation[] = [];
+  private readonly storage: StorageAdapter;
+
+  constructor(storage?: StorageAdapter) {
+    this.storage = storage ?? new MemoryStorageAdapter();
+  }
+
+  async hydrate(): Promise<void> {
+    const saved = await this.storage.get<PersistedHybridSnapshot>(HYBRID_NS, HYBRID_STATE_KEY);
+    if (!saved) return;
+    this.mode = saved.mode;
+    this.centralReachable = saved.centralReachable;
+    this.centralLastHeartbeatAt = saved.centralLastHeartbeatAt;
+    this.offlineSince = saved.offlineSince;
+    this.localSubsystems.clear();
+    for (const node of saved.localSubsystems ?? []) {
+      this.localSubsystems.set(node.systemId, node);
+    }
+    this.syncQueue = Array.isArray(saved.syncQueue) ? saved.syncQueue : [];
+  }
+
+  private persist(): void {
+    const snapshot: PersistedHybridSnapshot = {
+      mode: this.mode,
+      centralReachable: this.centralReachable,
+      centralLastHeartbeatAt: this.centralLastHeartbeatAt,
+      offlineSince: this.offlineSince,
+      localSubsystems: Array.from(this.localSubsystems.values()),
+      syncQueue: this.syncQueue.slice(-200),
+    };
+    void this.storage.set(HYBRID_NS, HYBRID_STATE_KEY, snapshot);
+  }
+
+  async flush(): Promise<void> {
+    const snapshot: PersistedHybridSnapshot = {
+      mode: this.mode,
+      centralReachable: this.centralReachable,
+      centralLastHeartbeatAt: this.centralLastHeartbeatAt,
+      offlineSince: this.offlineSince,
+      localSubsystems: Array.from(this.localSubsystems.values()),
+      syncQueue: this.syncQueue.slice(-200),
+    };
+    await this.storage.set(HYBRID_NS, HYBRID_STATE_KEY, snapshot);
+  }
+
+  registerLocalSubsystem(systemId: string, canOperateLocally = true): LocalSubsystemNode {
+    const node: LocalSubsystemNode = {
+      nodeId: `local_${systemId}`,
+      systemId,
+      canOperateLocally,
+      localStatus: this.centralReachable ? 'synced' : canOperateLocally ? 'autonomous_ready' : 'offline',
+      lastSyncAt: new Date().toISOString(),
+    };
+    this.localSubsystems.set(systemId, node);
+    this.persist();
+    return node;
+  }
+
+  unregisterLocalSubsystem(systemId: string): void {
+    this.localSubsystems.delete(systemId);
+    this.persist();
+  }
+
+  reportCentralServiceAvailability(reachable: boolean): HybridTopologyState {
+    const now = new Date().toISOString();
+    this.centralReachable = reachable;
+
+    if (!reachable) {
+      this.mode = 'local_fallback';
+      this.offlineSince = this.offlineSince ?? now;
+      for (const node of this.localSubsystems.values()) {
+        node.localStatus = node.canOperateLocally ? 'autonomous_ready' : 'offline';
+      }
+    } else {
+      this.mode = 'hybrid';
+      this.centralLastHeartbeatAt = now;
+      this.offlineSince = undefined;
+      for (const node of this.localSubsystems.values()) {
+        node.localStatus = 'synced';
+        node.lastSyncAt = now;
+      }
+    }
+
+    this.persist();
+    return this.getState();
+  }
+
+  enqueueOfflineMutation(
+    entityType: PendingSyncMutation['entityType'],
+    entityId: string,
+    operation: PendingSyncMutation['operation'] = 'upsert'
+  ): PendingSyncMutation {
+    const mutation: PendingSyncMutation = {
+      mutationId: `sync_${crypto.randomBytes(5).toString('hex')}`,
+      entityType,
+      entityId,
+      operation,
+      queuedAt: new Date().toISOString(),
+      synced: this.centralReachable,
+    };
+    this.syncQueue.push(mutation);
+    if (this.syncQueue.length > 200) {
+      this.syncQueue = this.syncQueue.slice(-200);
+    }
+    this.persist();
+    return mutation;
+  }
+
+  /**
+   * Single-node local queue acknowledgement when central coordination mode is restored.
+   * Does not transmit to external cluster nodes (peerNodesCount === 0).
+   */
+  reconcilePendingMutations(): { reconciledCount: number; remaining: number; scope: 'single_node_local_queue' } {
+    if (!this.centralReachable) {
+      return {
+        reconciledCount: 0,
+        remaining: this.syncQueue.filter((m) => !m.synced).length,
+        scope: 'single_node_local_queue',
+      };
+    }
+    let reconciled = 0;
+    for (const m of this.syncQueue) {
+      if (!m.synced) {
+        m.synced = true;
+        reconciled += 1;
+      }
+    }
+    this.persist();
+    return { reconciledCount: reconciled, remaining: 0, scope: 'single_node_local_queue' };
+  }
+
+  canSubsystemOperate(systemId: string): { allowed: boolean; mode: CoordinationMode; reason: string } {
+    if (this.centralReachable) {
+      return { allowed: true, mode: this.mode, reason: 'Single-node hybrid coordination active.' };
+    }
+    const local = this.localSubsystems.get(systemId);
+    if (local && local.canOperateLocally) {
+      return {
+        allowed: true,
+        mode: 'local_fallback',
+        reason: 'Operating independently in local fallback mode.',
+      };
+    }
+    return {
+      allowed: false,
+      mode: 'local_fallback',
+      reason: 'Central mode unavailable and subsystem requires remote network connectivity.',
+    };
+  }
+
+  getState(): HybridTopologyState {
+    return {
+      mode: this.mode,
+      centralCoordinatorReachable: this.centralReachable,
+      centralLastHeartbeatAt: this.centralLastHeartbeatAt,
+      offlineSince: this.offlineSince,
+      peerNodesCount: 0,
+      localSubsystems: Array.from(this.localSubsystems.values()),
+      pendingSyncMutations: this.syncQueue.slice(-50).reverse(),
+      implementationBoundary:
+        'Single-node hybrid fallback with persistent local mutation queueing. Queue reconciliation marks local state acknowledged; multi-node distributed replication is not yet connected.',
+    };
+  }
+}
