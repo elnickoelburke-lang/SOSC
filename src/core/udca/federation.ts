@@ -1,3 +1,4 @@
+import net from 'node:net';
 import { safeOutboundFetch } from '../connectors/adapters/generic-rest.js';
 import { TransportProtocol } from '../messaging/types.js';
 import { MemoryStorageAdapter, StorageAdapter } from '../storage/storage.js';
@@ -5,12 +6,114 @@ import { verifySignedNodeManifest } from './identity.js';
 import { negotiateProtocolVersion } from './negotiator.js';
 import {
   DiscoveryAdapterDescriptor,
+  SignedNodeStateSnapshot,
   SignedUdcaNodeManifest,
-  UDCA_SPEC_VERSION,
+  UDCA_SUPPORTED_VERSIONS,
   VerifiedPeerNode,
 } from './types.js';
 
 const PEERS_NS = 'udca_peers';
+
+/**
+ * Validates whether a URL is permitted when `allowPrivateLanFederation` is explicitly enabled
+ * (e.g., for local Wi-Fi Android/Linux LAN federation or multi-node local test harnesses).
+ * ALWAYS blocks cloud metadata endpoints (169.254.169.254, metadata.google.internal, link-local).
+ */
+function validateLanFederationUrl(rawUrl: string): { safe: boolean; reason?: string; parsed?: URL } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { safe: false, reason: 'Malformed peer URL.' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { safe: false, reason: `Unsupported protocol "${parsed.protocol}".` };
+  }
+  if (parsed.username || parsed.password) {
+    return { safe: false, reason: 'Embedded URL credentials are not permitted.' };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !host ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata' ||
+    host === '169.254.169.254' ||
+    host.startsWith('169.254.') ||
+    host.startsWith('fe80:')
+  ) {
+    return { safe: false, reason: `Host "${host}" is a blocked cloud metadata or link-local address.` };
+  }
+  if (net.isIP(host) === 4 && host === '0.0.0.0') {
+    return { safe: false, reason: 'Unspecified address 0.0.0.0 is not permitted.' };
+  }
+  return { safe: true, parsed };
+}
+
+export async function fetchPeerEndpoint(
+  url: string,
+  options: {
+    method?: 'GET' | 'POST';
+    body?: string;
+    headers?: Record<string, string>;
+    timeoutMs?: number;
+    allowPrivateLanFederation?: boolean;
+  } = {}
+): Promise<Response> {
+  const timeoutMs = options.timeoutMs ?? 6000;
+  const headers = {
+    Accept: 'application/json',
+    ...(options.headers ?? {}),
+  };
+
+  if (options.allowPrivateLanFederation) {
+    const check = validateLanFederationUrl(url);
+    if (!check.safe) {
+      throw new Error(check.reason ?? 'Blocked peer federation URL.');
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, {
+        method: options.method ?? 'GET',
+        headers,
+        body: options.body,
+        redirect: 'error',
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Strict production default: full DNS-resolved & redirect-validated SSRF defense
+  if ((options.method ?? 'GET') === 'GET') {
+    const { response } = await safeOutboundFetch(url, {
+      headers,
+      timeoutMs,
+    });
+    return response;
+  }
+
+  // For POST when private LAN is disabled, still validate via DNS-resolved SSRF check before POST
+  const { resolveAndValidateOutboundUrl } = await import('../connectors/adapters/generic-rest.js');
+  const validated = await resolveAndValidateOutboundUrl(url);
+  if (!validated.safe) {
+    throw new Error(validated.reason ?? 'Blocked outbound federation target.');
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      method: 'POST',
+      headers,
+      body: options.body,
+      redirect: 'error',
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Honest runtime discovery adapter inventory for this host container.
@@ -28,9 +131,10 @@ export const DISCOVERY_ADAPTER_CATALOG: DiscoveryAdapterDescriptor[] = [
   {
     adapterId: 'disc.http_peer_manifest',
     medium: 'ethernet',
-    label: 'HTTP/HTTPS Signed Peer Manifest Probe',
+    label: 'HTTP/HTTPS Signed Peer Manifest & State Sync',
     availability: 'active_live',
-    reason: 'Live SSRF-hardened HTTPS/HTTP probe verifying Ed25519 peer manifests at /api/v1/udca/node-manifest.',
+    reason:
+      'Live SSRF-hardened HTTP/HTTPS federation verifying Ed25519 manifests (/api/v1/udca/node-manifest) and signed state sync (/api/v1/udca/state).',
   },
   {
     adapterId: 'disc.direct_signed_manifest',
@@ -69,19 +173,30 @@ export const DISCOVERY_ADAPTER_CATALOG: DiscoveryAdapterDescriptor[] = [
   },
 ];
 
+export interface PeerFederationOptions {
+  allowPrivateLanFederation?: boolean;
+}
+
 /**
- * UDCA Distributed Peer Federation Manager.
+ * UDCA Distributed Peer Federation Manager (v1.0 + v1.1 Live State & Health Tracking).
  * Manages genuine Ed25519-verified remote peer nodes with zero simulated peers.
- * When 0 real peers are verified, `listVerifiedPeers()` is empty (`[]`) and peer count is `0`.
+ * When 0 real peers are verified, `listPeers()` is empty (`[]`) and peer count is `0`.
  */
 export class PeerFederationManager {
   private readonly storage: StorageAdapter;
   private peers = new Map<string, VerifiedPeerNode>();
   private readonly onPeerCountChange?: (count: number) => void;
+  readonly allowPrivateLanFederation: boolean;
 
-  constructor(storage?: StorageAdapter, onPeerCountChange?: (count: number) => void) {
+  constructor(
+    storage?: StorageAdapter,
+    onPeerCountChange?: (count: number) => void,
+    options: PeerFederationOptions = {}
+  ) {
     this.storage = storage ?? new MemoryStorageAdapter();
     this.onPeerCountChange = onPeerCountChange;
+    this.allowPrivateLanFederation =
+      options.allowPrivateLanFederation ?? process.env.SOSC_ALLOW_PRIVATE_LAN_FEDERATION === 'true';
   }
 
   async hydrate(): Promise<void> {
@@ -94,10 +209,12 @@ export class PeerFederationManager {
   }
 
   private notifyCount(): void {
-    const verifiedCount = Array.from(this.peers.values()).filter(
-      (p) => p.status === 'verified_online' && p.signatureVerified
-    ).length;
+    const verifiedCount = this.getVerifiedPeerCount();
     this.onPeerCountChange?.(verifiedCount);
+  }
+
+  getPeer(nodeId: string): VerifiedPeerNode | undefined {
+    return this.peers.get(nodeId);
   }
 
   listPeers(): VerifiedPeerNode[] {
@@ -108,13 +225,12 @@ export class PeerFederationManager {
 
   getVerifiedPeerCount(): number {
     return Array.from(this.peers.values()).filter(
-      (p) => p.status === 'verified_online' && p.signatureVerified
+      (p) => (p.status === 'verified_online' || p.status === 'degraded') && p.signatureVerified
     ).length;
   }
 
   /**
-   * Probes a live remote SoSC peer's `/api/v1/udca/node-manifest` endpoint using
-   * DNS-resolved + redirect-validated SSRF protection and verifies its Ed25519 signature.
+   * Probes a live remote SoSC peer's `/api/v1/udca/node-manifest` endpoint and verifies its Ed25519 signature.
    */
   async probeRemotePeer(
     rawEndpointUrl: string,
@@ -137,9 +253,10 @@ export class PeerFederationManager {
 
     const started = Date.now();
     try {
-      const { response } = await safeOutboundFetch(manifestUrl, {
-        headers: { Accept: 'application/json' },
+      const response = await fetchPeerEndpoint(manifestUrl, {
+        method: 'GET',
         timeoutMs: 6000,
+        allowPrivateLanFederation: this.allowPrivateLanFederation,
       });
       const rttMs = Date.now() - started;
 
@@ -171,7 +288,7 @@ export class PeerFederationManager {
 
       const sigCheck = verifySignedNodeManifest(manifest);
       const verCheck = negotiateProtocolVersion(
-        [UDCA_SPEC_VERSION],
+        [...UDCA_SUPPORTED_VERSIONS],
         manifest?.payload?.supportedProtocolVersions ?? []
       );
       const localSet = new Set(localTransports);
@@ -203,8 +320,17 @@ export class PeerFederationManager {
   }
 
   /**
+   * Normalizes a peer endpoint URL to its base origin/path (without trailing `/api/v1/udca/node-manifest`).
+   */
+  static normalizePeerBaseUrl(endpointUrl?: string): string | undefined {
+    if (!endpointUrl?.trim()) return undefined;
+    const trimmed = endpointUrl.trim().replace(/\/+$/, '');
+    return trimmed.replace(/\/api\/v1\/udca\/node-manifest$/, '');
+  }
+
+  /**
    * Registers a peer node ONLY if its Ed25519 signature verifies cryptographically
-   * and its UDCA protocol version is compatible.
+   * and its UDCA protocol version is compatible (v1.1 or backward-compatible v1.0).
    */
   async registerVerifiedPeer(params: {
     manifest: SignedUdcaNodeManifest;
@@ -214,7 +340,14 @@ export class PeerFederationManager {
     rttMs?: number | null;
     discoveryMethod?: VerifiedPeerNode['discoveryMethod'];
   }): Promise<VerifiedPeerNode> {
-    const { manifest, localNodeId, localTransports, endpointUrl, rttMs = null, discoveryMethod = 'direct_signed_manifest' } = params;
+    const {
+      manifest,
+      localNodeId,
+      localTransports,
+      endpointUrl,
+      rttMs = null,
+      discoveryMethod = 'direct_signed_manifest',
+    } = params;
 
     if (manifest?.payload?.nodeId === localNodeId) {
       throw new Error('Cannot register this local node as a remote peer.');
@@ -226,7 +359,7 @@ export class PeerFederationManager {
     }
 
     const verCheck = negotiateProtocolVersion(
-      [UDCA_SPEC_VERSION],
+      [...UDCA_SUPPORTED_VERSIONS],
       manifest.payload.supportedProtocolVersions ?? []
     );
     if (!verCheck.compatible) {
@@ -238,16 +371,24 @@ export class PeerFederationManager {
       localSet.has(t)
     );
 
+    const nowIso = new Date().toISOString();
+    const existing = this.peers.get(manifest.payload.nodeId);
+    const normalizedEndpoint = PeerFederationManager.normalizePeerBaseUrl(endpointUrl) ?? existing?.endpointUrl;
+
     const peer: VerifiedPeerNode = {
       nodeId: manifest.payload.nodeId,
-      endpointUrl,
+      endpointUrl: normalizedEndpoint,
       manifest,
       signatureVerified: true,
       negotiatedProtocolVersion: verCheck.negotiatedVersion,
       compatibleTransports,
       rttMs,
       discoveryMethod,
-      lastVerifiedAt: new Date().toISOString(),
+      lastVerifiedAt: nowIso,
+      lastHeartbeatAt: nowIso,
+      consecutiveFailures: 0,
+      lastError: undefined,
+      lastStateSnapshot: existing?.lastStateSnapshot,
       status: 'verified_online',
     };
 
@@ -255,6 +396,61 @@ export class PeerFederationManager {
     await this.storage.set(PEERS_NS, peer.nodeId, peer);
     this.notifyCount();
     return peer;
+  }
+
+  /**
+   * Persists a verified peer's live signed state snapshot and updates heartbeat/status.
+   */
+  async recordPeerStateSnapshot(
+    nodeId: string,
+    snapshot: SignedNodeStateSnapshot,
+    rttMs?: number | null
+  ): Promise<{ peer: VerifiedPeerNode; previousStatus: VerifiedPeerNode['status']; previousSnapshot?: SignedNodeStateSnapshot }> {
+    const peer = this.peers.get(nodeId);
+    if (!peer) {
+      throw new Error(`Peer "${nodeId}" is not registered in federation.`);
+    }
+    const previousStatus = peer.status;
+    const previousSnapshot = peer.lastStateSnapshot;
+    const nowIso = new Date().toISOString();
+
+    peer.lastStateSnapshot = snapshot;
+    peer.lastHeartbeatAt = nowIso;
+    peer.lastVerifiedAt = nowIso;
+    peer.consecutiveFailures = 0;
+    peer.lastError = undefined;
+    if (typeof rttMs === 'number') {
+      peer.rttMs = rttMs;
+    }
+    peer.status = snapshot.payload.health === 'degraded' || snapshot.payload.health === 'overloaded'
+      ? 'degraded'
+      : 'verified_online';
+
+    await this.storage.set(PEERS_NS, peer.nodeId, peer);
+    this.notifyCount();
+    return { peer, previousStatus, previousSnapshot };
+  }
+
+  /**
+   * Records a live connectivity failure or timeout for a peer node.
+   * Transitions to `unreachable` immediately when `forceUnreachable` is true or after 2 consecutive failures.
+   */
+  async recordPeerFailure(
+    nodeId: string,
+    errorMessage: string,
+    forceUnreachable = false
+  ): Promise<{ peer: VerifiedPeerNode; previousStatus: VerifiedPeerNode['status'] } | null> {
+    const peer = this.peers.get(nodeId);
+    if (!peer) return null;
+
+    const previousStatus = peer.status;
+    peer.consecutiveFailures = (peer.consecutiveFailures ?? 0) + 1;
+    peer.lastError = errorMessage;
+    peer.status = forceUnreachable || peer.consecutiveFailures >= 2 ? 'unreachable' : 'degraded';
+
+    await this.storage.set(PEERS_NS, peer.nodeId, peer);
+    this.notifyCount();
+    return { peer, previousStatus };
   }
 
   async removePeer(nodeId: string): Promise<boolean> {

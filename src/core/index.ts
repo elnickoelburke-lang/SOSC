@@ -26,11 +26,16 @@ import { CapabilityRegistry } from './registry/registry.js';
 import { SecurityEngine } from './security/engine.js';
 import { MemoryStorageAdapter, StorageAdapter } from './storage/storage.js';
 import { ResourceArbitrator } from './udca/arbitrator.js';
-import { NATIVE_AGENT_SPECIFICATIONS, runUdcaConformanceSuite } from './udca/conformance.js';
+import {
+  NATIVE_AGENT_SPECIFICATIONS,
+  runFederationConformanceSuite,
+  runUdcaConformanceSuite,
+} from './udca/conformance.js';
+import { DistributedCoordinator } from './udca/coordination.js';
 import { DISCOVERY_ADAPTER_CATALOG, PeerFederationManager } from './udca/federation.js';
 import { UniversalNodeIdentityManager } from './udca/identity.js';
 import { CapabilityNegotiator } from './udca/negotiator.js';
-import { SignedUdcaNodeManifest, UDCA_SPEC_VERSION } from './udca/types.js';
+import { SignedNodeStateSnapshot, SignedUdcaNodeManifest, UDCA_SPEC_VERSION } from './udca/types.js';
 import { USIC_CURRENT_VERSION } from './usic/types.js';
 
 export interface PlatformSettings {
@@ -61,6 +66,7 @@ export class SoSCPlatform {
   readonly negotiator: CapabilityNegotiator;
   readonly arbitrator: ResourceArbitrator;
   readonly federation: PeerFederationManager;
+  readonly coordinator: DistributedCoordinator;
   readonly workspaceRoot: string;
 
   private readonly tcpTransport = new TcpSocketTransport();
@@ -79,7 +85,15 @@ export class SoSCPlatform {
     enforceApprovalForHighSensitivity: true,
   };
 
-  constructor(options: { storage?: StorageAdapter; signingSecret?: string; workspaceRoot?: string } = {}) {
+  constructor(
+    options: {
+      storage?: StorageAdapter;
+      signingSecret?: string;
+      workspaceRoot?: string;
+      allowPrivateLanFederation?: boolean;
+      stalePeerTimeoutMs?: number;
+    } = {}
+  ) {
     this.storage = options.storage ?? new MemoryStorageAdapter();
     this.workspaceRoot = path.resolve(options.workspaceRoot ?? path.join(process.cwd(), '.sosc-workspace'));
     this.connectors = new ConnectorManager(this.storage);
@@ -97,8 +111,21 @@ export class SoSCPlatform {
     this.nodeIdentity = new UniversalNodeIdentityManager(this.storage);
     this.negotiator = new CapabilityNegotiator(this.registry, this.bus, this.security, this.storage);
     this.arbitrator = new ResourceArbitrator(this.storage);
-    this.federation = new PeerFederationManager(this.storage, (count) => {
-      this.hybrid.setVerifiedPeerCount(count);
+    this.federation = new PeerFederationManager(
+      this.storage,
+      (count) => {
+        this.hybrid.setVerifiedPeerCount(count);
+      },
+      { allowPrivateLanFederation: options.allowPrivateLanFederation }
+    );
+    this.coordinator = new DistributedCoordinator({
+      identity: this.nodeIdentity,
+      registry: this.registry,
+      arbitrator: this.arbitrator,
+      federation: this.federation,
+      hybrid: this.hybrid,
+      storage: this.storage,
+      options: { stalePeerTimeoutMs: options.stalePeerTimeoutMs },
     });
 
     // Register genuine active OSI transports across Layer 4 and Layer 7
@@ -123,6 +150,7 @@ export class SoSCPlatform {
     await this.negotiator.hydrate();
     await this.arbitrator.hydrate();
     await this.federation.hydrate();
+    await this.coordinator.hydrate();
 
     // Provision core orchestrator cryptographic identity and active session
     const { issuedSecret } = await this.security.registerIdentity(
@@ -742,19 +770,31 @@ export class SoSCPlatform {
     });
   }
 
+  getSignedNodeState(): SignedNodeStateSnapshot {
+    return this.coordinator.captureSignedLocalState();
+  }
+
   getUdcaSnapshot() {
     const manifest = this.getSignedNodeManifest();
+    const localState = this.getSignedNodeState();
     const peers = this.federation.listPeers();
     const leases = this.arbitrator.listLeases(true);
     return {
       architecture: 'SoSC Universal Distributed Coordination Architecture (UDCA)',
       udcaVersion: UDCA_SPEC_VERSION,
       localNode: manifest,
+      localState,
       peers,
       verifiedPeerCount: this.federation.getVerifiedPeerCount(),
+      allowPrivateLanFederation: this.federation.allowPrivateLanFederation,
       negotiations: this.negotiator.listNegotiations(50),
       leases,
       activeLeasesCount: leases.filter((l) => l.status === 'active').length,
+      resourcePolicies: this.arbitrator.listResourcePolicies(),
+      leaseWaitQueue: this.arbitrator.listWaitQueue(true),
+      contendedResources: this.arbitrator.getContendedResourceKeys(),
+      coordinationEvents: this.coordinator.listCoordinationEvents(60),
+      failoverPlans: this.coordinator.listFailoverPlans(),
       discoveryAdapters: DISCOVERY_ADAPTER_CATALOG,
       nativeAgentSpecs: NATIVE_AGENT_SPECIFICATIONS,
     };
@@ -768,6 +808,16 @@ export class SoSCPlatform {
       security: this.security,
       negotiator: this.negotiator,
       arbitrator: this.arbitrator,
+    });
+  }
+
+  async runFederationConformance() {
+    return runFederationConformanceSuite({
+      identity: this.nodeIdentity,
+      registry: this.registry,
+      arbitrator: this.arbitrator,
+      federation: this.federation,
+      coordinator: this.coordinator,
     });
   }
 
@@ -806,4 +856,5 @@ export * from './udca/identity.js';
 export * from './udca/negotiator.js';
 export * from './udca/arbitrator.js';
 export * from './udca/federation.js';
+export * from './udca/coordination.js';
 export * from './udca/conformance.js';

@@ -276,6 +276,7 @@ export const soscApi = {
 
   getUdcaOverview: () => apiRequest<any>('/udca/overview'),
   getUdcaNodeManifest: () => apiRequest<any>('/udca/node-manifest'),
+  getUdcaNodeState: () => apiRequest<any>('/udca/state'),
   probeUdcaPeer: (endpointUrl: string) =>
     apiRequest<any>('/udca/peers/probe', {
       method: 'POST',
@@ -293,6 +294,16 @@ export const soscApi = {
     }),
   removeUdcaPeer: (nodeId: string) =>
     apiRequest<any>(`/udca/peers/${encodeURIComponent(nodeId)}`, { method: 'DELETE' }),
+  syncUdcaPeers: (peerNodeId?: string) =>
+    apiRequest<any>('/udca/coordination/sync', {
+      method: 'POST',
+      body: JSON.stringify(peerNodeId ? { peerNodeId } : {}),
+    }),
+  evaluateUdcaFailover: (capabilityId: string, unavailableNodeId?: string) =>
+    apiRequest<any>('/udca/coordination/evaluate-failover', {
+      method: 'POST',
+      body: JSON.stringify({ capabilityId, unavailableNodeId }),
+    }),
   negotiateUdcaCapabilities: (body: {
     initiatorSystemId: string;
     targetSystemId: string;
@@ -301,6 +312,19 @@ export const soscApi = {
     requireVerifiedCapabilities?: boolean;
   }) =>
     apiRequest<any>('/udca/negotiate', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  setUdcaResourcePolicy: (body: {
+    resourceKey: string;
+    accessPolicy: 'shared' | 'serialized' | 'exclusive_reject';
+    maxSharedHolders?: number;
+    defaultTtlSeconds?: number;
+    waitTimeoutSeconds?: number;
+    allowPreemption?: boolean;
+    description?: string;
+  }) =>
+    apiRequest<any>('/udca/resources/policy', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -313,6 +337,8 @@ export const soscApi = {
     ttlSeconds?: number;
     purpose: string;
     allowPreemption?: boolean;
+    queueIfBusy?: boolean;
+    waitTimeoutSeconds?: number;
   }) =>
     apiRequest<any>('/udca/leases', {
       method: 'POST',
@@ -323,9 +349,20 @@ export const soscApi = {
       method: 'POST',
       body: '{}',
     }),
+  cancelUdcaQueueEntry: (queueId: string) =>
+    apiRequest<any>(`/udca/leases/queue/${encodeURIComponent(queueId)}/cancel`, {
+      method: 'POST',
+      body: '{}',
+    }),
   runUdcaConformance: () =>
     apiRequest<any>('/udca/conformance/run', {
       method: 'POST',
       body: '{}',
     }),
+  runUdcaFederationConformance: () =>
+    apiRequest<any>('/udca/conformance/federation', {
+      method: 'POST',
+      body: '{}',
+    }),
+  getAndroidStatus: () => apiRequest<any>('/android/status'),
 };

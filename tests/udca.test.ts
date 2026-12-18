@@ -118,7 +118,7 @@ describe('UDCA v1.0 — Universal Distributed Coordination Architecture', () => 
       });
       assert.equal(peerB.signatureVerified, true);
       assert.equal(peerB.status, 'verified_online');
-      assert.equal(peerB.negotiatedProtocolVersion, '1.0.0');
+      assert.equal(peerB.negotiatedProtocolVersion, '1.1.0');
       assert.ok(peerB.compatibleTransports.includes('tcp'));
       assert.equal(nodeA.federation.getVerifiedPeerCount(), 1);
       assert.equal(nodeA.hybrid.getState().peerNodesCount, 1);

@@ -7,9 +7,12 @@ import {
   DeviceDomain,
   HardwareInterfaceClass,
   RuntimeOsClass,
+  SignedNodeStateSnapshot,
   SignedUdcaNodeManifest,
   UDCA_SPEC_VERSION,
+  UDCA_SUPPORTED_VERSIONS,
   UdcaNodeManifestPayload,
+  UdcaNodeStatePayload,
 } from './types.js';
 
 const UDCA_IDENTITY_NS = 'udca_identity';
@@ -131,6 +134,51 @@ export function verifySignedNodeManifest(manifest: SignedUdcaNodeManifest): {
 }
 
 /**
+ * Cryptographically verifies any UDCA v1.1 SignedNodeStateSnapshot using Ed25519.
+ * Optionally pins verification against an already-enrolled peer's publicKeyPem.
+ */
+export function verifySignedNodeStateSnapshot(
+  snapshot: SignedNodeStateSnapshot,
+  expectedPublicKeyPem?: string
+): { valid: boolean; reason?: string } {
+  try {
+    if (!snapshot?.payload || !snapshot.signatureBase64 || !snapshot.payload.publicKeyPem) {
+      return { valid: false, reason: 'State snapshot missing payload, signatureBase64, or publicKeyPem.' };
+    }
+    if (expectedPublicKeyPem && snapshot.payload.publicKeyPem.trim() !== expectedPublicKeyPem.trim()) {
+      return { valid: false, reason: 'State snapshot publicKeyPem does not match registered peer key.' };
+    }
+
+    const pubKey = crypto.createPublicKey(snapshot.payload.publicKeyPem);
+    const spkiDer = pubKey.export({ type: 'spki', format: 'der' });
+    const expectedFingerprint = crypto.createHash('sha256').update(spkiDer).digest('hex').slice(0, 24);
+    const expectedNodeId = `udca:node:${expectedFingerprint}`;
+    if (snapshot.payload.nodeId !== expectedNodeId) {
+      return {
+        valid: false,
+        reason: `State snapshot nodeId "${snapshot.payload.nodeId}" does not match public key fingerprint "${expectedNodeId}".`,
+      };
+    }
+
+    const canonical = canonicalizeJson(snapshot.payload);
+    const payloadBuf = Buffer.from(canonical, 'utf8');
+    const computedSha = crypto.createHash('sha256').update(payloadBuf).digest('hex');
+    if (snapshot.payloadSha256 !== computedSha) {
+      return { valid: false, reason: 'State snapshot payloadSha256 mismatch (payload tampered).' };
+    }
+
+    const sigBuf = Buffer.from(snapshot.signatureBase64, 'base64');
+    const verified = crypto.verify(null, payloadBuf, pubKey, sigBuf);
+    if (!verified) {
+      return { valid: false, reason: 'Ed25519 signature verification failed for node state snapshot.' };
+    }
+    return { valid: true };
+  } catch (err) {
+    return { valid: false, reason: `State snapshot verification error: ${(err as Error).message}` };
+  }
+}
+
+/**
  * Hardware-independent Universal Device Identity Manager backed by genuine Ed25519 keys.
  */
 export class UniversalNodeIdentityManager {
@@ -215,7 +263,7 @@ export class UniversalNodeIdentityManager {
       cpuArch: mapProcessArchToCpuArch(),
       supportedProtocolVersions: context.supportedProtocolVersions?.length
         ? context.supportedProtocolVersions
-        : [UDCA_SPEC_VERSION],
+        : [...UDCA_SUPPORTED_VERSIONS],
       supportedTransports: context.supportedTransports,
       supportedEncodings: context.supportedEncodings,
       advertisedInterfaces: detectLiveHostInterfaces(),
@@ -224,6 +272,32 @@ export class UniversalNodeIdentityManager {
       publicKeyPem: this.record.publicKeyPem,
       keyAlgorithm: 'Ed25519',
       issuedAt: new Date().toISOString(),
+    };
+
+    const canonical = canonicalizeJson(payload);
+    const payloadBuf = Buffer.from(canonical, 'utf8');
+    const privKey = crypto.createPrivateKey(this.record.privateKeyPem);
+    const sig = crypto.sign(null, payloadBuf, privKey);
+
+    return {
+      payload,
+      signatureBase64: sig.toString('base64'),
+      payloadSha256: crypto.createHash('sha256').update(payloadBuf).digest('hex'),
+    };
+  }
+
+  signNodeState(
+    payloadInput: Omit<UdcaNodeStatePayload, 'nodeId' | 'publicKeyPem' | 'udcaVersion'>
+  ): SignedNodeStateSnapshot {
+    if (!this.record) {
+      throw new Error('UniversalNodeIdentityManager has not been initialized.');
+    }
+
+    const payload: UdcaNodeStatePayload = {
+      udcaVersion: UDCA_SPEC_VERSION,
+      nodeId: this.record.nodeId,
+      publicKeyPem: this.record.publicKeyPem,
+      ...payloadInput,
     };
 
     const canonical = canonicalizeJson(payload);

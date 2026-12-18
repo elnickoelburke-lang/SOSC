@@ -9,6 +9,7 @@ import {
   USICContract,
   validateUSICContract,
 } from '../core/index.js';
+import { createAndroidProjectZipBundle, inspectAndroidPackagingStatus } from './android-packager.js';
 import { OperatorSessionGuard } from './auth-middleware.js';
 
 const ACTIVE_BUS_TRANSPORTS = new Set<TransportProtocol>([
@@ -608,12 +609,20 @@ export function createApiRouter(
     }
   });
 
-  // 11. UDCA — UNIVERSAL DISTRIBUTED COORDINATION ARCHITECTURE
+  // 11. UDCA — UNIVERSAL DISTRIBUTED COORDINATION ARCHITECTURE (v1.0 Baseline + v1.1 Distributed Intelligence)
   router.get('/udca/node-manifest', (_req, res) => {
     try {
       res.json(platform.getSignedNodeManifest());
     } catch (err) {
       sendError(res, 500, 'UDCA_MANIFEST_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/udca/state', (_req, res) => {
+    try {
+      res.json(platform.getSignedNodeState());
+    } catch (err) {
+      sendError(res, 500, 'UDCA_STATE_ERROR', (err as Error).message);
     }
   });
 
@@ -749,9 +758,67 @@ export function createApiRouter(
     }
   });
 
+  router.post('/udca/resources/policy', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const {
+        resourceKey,
+        accessPolicy,
+        maxSharedHolders,
+        defaultTtlSeconds,
+        waitTimeoutSeconds,
+        allowPreemption,
+        description,
+      } = req.body ?? {};
+      if (
+        typeof resourceKey !== 'string' ||
+        !resourceKey.trim() ||
+        !['shared', 'serialized', 'exclusive_reject'].includes(accessPolicy)
+      ) {
+        sendError(
+          res,
+          400,
+          'INVALID_RESOURCE_POLICY',
+          'resourceKey and accessPolicy (shared | serialized | exclusive_reject) are required.'
+        );
+        return;
+      }
+      const saved = await platform.arbitrator.setResourcePolicy({
+        resourceKey,
+        accessPolicy,
+        maxSharedHolders: typeof maxSharedHolders === 'number' ? maxSharedHolders : undefined,
+        defaultTtlSeconds: typeof defaultTtlSeconds === 'number' ? defaultTtlSeconds : undefined,
+        waitTimeoutSeconds: typeof waitTimeoutSeconds === 'number' ? waitTimeoutSeconds : undefined,
+        allowPreemption: typeof allowPreemption === 'boolean' ? allowPreemption : undefined,
+        description: typeof description === 'string' ? description : undefined,
+      });
+      await platform.security.recordAudit({
+        category: 'orchestration',
+        actorId: getOperatorId(req),
+        action: 'udca_resource_policy_updated',
+        outcome: 'allowed',
+        details: { resourceKey: saved.resourceKey, accessPolicy: saved.accessPolicy },
+      });
+      res.status(200).json(saved);
+    } catch (err) {
+      sendError(res, 400, 'UDCA_POLICY_ERROR', (err as Error).message);
+    }
+  });
+
   router.post('/udca/leases', sessionGuard.requireOperatorSession, async (req, res) => {
     try {
-      const { resourceKey, ownerSystemId, requesterSystemId, mode, priority, ttlSeconds, purpose, allowPreemption } = req.body ?? {};
+      const {
+        resourceKey,
+        ownerSystemId,
+        requesterSystemId,
+        holderNodeId,
+        mode,
+        priority,
+        ttlSeconds,
+        purpose,
+        allowPreemption,
+        queueIfBusy,
+        waitTimeoutSeconds,
+      } = req.body ?? {};
       if (typeof resourceKey !== 'string' || typeof ownerSystemId !== 'string' || typeof requesterSystemId !== 'string') {
         sendError(res, 400, 'INVALID_LEASE_REQUEST', 'resourceKey, ownerSystemId, and requesterSystemId are required.');
         return;
@@ -760,26 +827,36 @@ export function createApiRouter(
         resourceKey,
         ownerSystemId,
         requesterSystemId,
+        holderNodeId:
+          typeof holderNodeId === 'string' && holderNodeId.trim()
+            ? holderNodeId.trim()
+            : platform.nodeIdentity.getNodeId(),
         mode: mode === 'shared' ? 'shared' : 'exclusive',
         priority: typeof priority === 'number' ? priority : 50,
         ttlSeconds: typeof ttlSeconds === 'number' ? ttlSeconds : 300,
         purpose: typeof purpose === 'string' ? purpose : 'Operator arbitration request',
         allowPreemption: Boolean(allowPreemption),
+        queueIfBusy: Boolean(queueIfBusy),
+        waitTimeoutSeconds: typeof waitTimeoutSeconds === 'number' ? waitTimeoutSeconds : undefined,
       });
       await platform.security.recordAudit({
         category: 'orchestration',
         actorId: getOperatorId(req),
         action: 'udca_resource_lease_request',
         targetSystemId: ownerSystemId,
-        outcome: decision.granted ? 'allowed' : 'denied',
+        outcome: decision.granted ? 'allowed' : decision.outcome === 'queued' ? 'recorded' : 'denied',
         details: {
           resourceKey,
           mode: mode === 'shared' ? 'shared' : 'exclusive',
+          outcome: decision.outcome,
+          effectivePolicy: decision.effectivePolicy,
           leaseId: decision.lease?.leaseId,
+          queueId: decision.queueEntry?.queueId,
           preempted: decision.preemptedLeaseIds.length,
         },
       });
-      res.status(decision.granted ? 201 : 409).json(decision);
+      const httpStatus = decision.granted ? 201 : decision.outcome === 'queued' ? 202 : 409;
+      res.status(httpStatus).json(decision);
     } catch (err) {
       sendError(res, 400, 'UDCA_LEASE_ERROR', (err as Error).message);
     }
@@ -788,14 +865,112 @@ export function createApiRouter(
   router.post('/udca/leases/:leaseId/release', sessionGuard.requireOperatorSession, async (req, res) => {
     try {
       const leaseId = String(req.params.leaseId);
-      const released = await platform.arbitrator.releaseLease(leaseId);
+      const { released, promotedLeases } = await platform.arbitrator.releaseLeaseWithPromotion(leaseId);
       if (!released) {
         sendError(res, 404, 'LEASE_NOT_FOUND', `Lease "${leaseId}" not found.`);
         return;
       }
-      res.json(released);
+      res.json({ ...released, promotedLeases });
     } catch (err) {
       sendError(res, 400, 'UDCA_LEASE_RELEASE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udca/leases/queue/:queueId/cancel', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const queueId = String(req.params.queueId);
+      const cancelled = await platform.arbitrator.cancelQueueEntry(queueId);
+      if (!cancelled) {
+        sendError(res, 404, 'QUEUE_ENTRY_NOT_FOUND', `Wait queue entry "${queueId}" not found.`);
+        return;
+      }
+      res.json(cancelled);
+    } catch (err) {
+      sendError(res, 400, 'UDCA_QUEUE_CANCEL_ERROR', (err as Error).message);
+    }
+  });
+
+  // UDCA v1.1 Node-to-Node Cryptographically Authenticated Signed State Exchange.
+  // Authenticates strictly via Ed25519 signature pinned to an already-enrolled verified peer's public key.
+  router.post('/udca/federation/sync-state', async (req, res) => {
+    try {
+      const snapshot = req.body?.snapshot;
+      if (!snapshot || typeof snapshot !== 'object') {
+        sendError(res, 400, 'INVALID_STATE_SNAPSHOT', 'Signed node state snapshot is required.');
+        return;
+      }
+      const ingested = await platform.coordinator.ingestPeerStateSnapshot(snapshot);
+      const peerStateSnapshot = platform.getSignedNodeState();
+      await platform.security.recordAudit({
+        category: 'hybrid_event',
+        actorId: ingested.peerNodeId,
+        action: 'udca_peer_state_sync',
+        outcome: 'allowed',
+        details: {
+          eventsTriggered: ingested.eventsTriggered.length,
+          localLeasesYielded: ingested.localLeasesYielded.length,
+          failoverPlans: ingested.failoverPlans.length,
+        },
+      });
+      res.json({
+        ...ingested,
+        peerStateSnapshot,
+      });
+    } catch (err) {
+      const message = (err as Error).message;
+      const status =
+        message.includes('not registered') || message.includes('verification failed') ? 403 : 400;
+      sendError(res, status, 'UDCA_STATE_SYNC_REJECTED', message);
+    }
+  });
+
+  // UDCA v1.1 Operator-triggered live federation sync across registered HTTP peers
+  router.post('/udca/coordination/sync', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const peerNodeId = typeof req.body?.peerNodeId === 'string' ? req.body.peerNodeId.trim() : '';
+      if (peerNodeId) {
+        const outcome = await platform.coordinator.syncWithPeer(peerNodeId);
+        res.json({ outcomes: [outcome], localSnapshot: platform.getSignedNodeState() });
+        return;
+      }
+      const result = await platform.coordinator.syncAllPeers();
+      res.json(result);
+    } catch (err) {
+      sendError(res, 400, 'UDCA_SYNC_ERROR', (err as Error).message);
+    }
+  });
+
+  // UDCA v1.1 Operator-submitted offline signed peer state snapshot ingestion
+  router.post('/udca/coordination/ingest-state', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const snapshot = req.body?.snapshot;
+      if (!snapshot || typeof snapshot !== 'object') {
+        sendError(res, 400, 'INVALID_STATE_SNAPSHOT', 'snapshot object is required.');
+        return;
+      }
+      const ingested = await platform.coordinator.ingestPeerStateSnapshot(snapshot);
+      res.json(ingested);
+    } catch (err) {
+      sendError(res, 400, 'UDCA_INGEST_STATE_ERROR', (err as Error).message);
+    }
+  });
+
+  // UDCA v1.1 Operator-triggered capability failover evaluation across live verified peers
+  router.post('/udca/coordination/evaluate-failover', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const capabilityId = typeof req.body?.capabilityId === 'string' ? req.body.capabilityId.trim() : '';
+      const unavailableNodeId =
+        typeof req.body?.unavailableNodeId === 'string' && req.body.unavailableNodeId.trim()
+          ? req.body.unavailableNodeId.trim()
+          : platform.nodeIdentity.getNodeId();
+      if (!capabilityId) {
+        sendError(res, 400, 'INVALID_FAILOVER_REQUEST', 'capabilityId is required.');
+        return;
+      }
+      const plan = await platform.coordinator.evaluateCapabilityFailover(capabilityId, unavailableNodeId);
+      res.json(plan);
+    } catch (err) {
+      sendError(res, 400, 'UDCA_FAILOVER_ERROR', (err as Error).message);
     }
   });
 
@@ -813,6 +988,72 @@ export function createApiRouter(
     } catch (err) {
       sendError(res, 500, 'UDCA_CONFORMANCE_ERROR', (err as Error).message);
     }
+  });
+
+  router.post('/udca/conformance/federation', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const report = await platform.runFederationConformance();
+      await platform.security.recordAudit({
+        category: 'orchestration',
+        actorId: getOperatorId(req),
+        action: 'udca_federation_conformance_run',
+        outcome: report.summary.failed === 0 ? 'success' : 'failure',
+        details: { ...report.summary, evaluatedPeerCount: report.evaluatedPeerCount },
+      });
+      res.json(report);
+    } catch (err) {
+      sendError(res, 500, 'UDCA_FEDERATION_CONFORMANCE_ERROR', (err as Error).message);
+    }
+  });
+
+  // 12. ANDROID NATIVE APK AGENT STATUS & SOURCE PROJECT BUNDLE (Honest binary check — zero fake APKs)
+  router.get('/android/status', (_req, res) => {
+    try {
+      res.json(inspectAndroidPackagingStatus());
+    } catch (err) {
+      sendError(res, 500, 'ANDROID_STATUS_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/android/project-bundle.zip', (_req, res) => {
+    try {
+      const bundle = createAndroidProjectZipBundle();
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="sosc-udca-android-agent-project.zip"');
+      res.setHeader('X-Bundle-SHA256', bundle.sha256);
+      res.setHeader('Content-Length', String(bundle.buffer.byteLength));
+      res.send(bundle.buffer);
+    } catch (err) {
+      sendError(res, 500, 'ANDROID_BUNDLE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/android/sosc-udca-agent.apk', (_req, res) => {
+    const status = inspectAndroidPackagingStatus();
+    if (!status.compiledApkAvailable || !status.compiledApkPath) {
+      sendError(
+        res,
+        503,
+        'APK_BINARY_NOT_AVAILABLE',
+        status.honestStatusMessage
+      );
+      return;
+    }
+    res.download(status.compiledApkPath, 'sosc-udca-agent.apk');
+  });
+
+  router.get('/android/sosc-udca-agent.aab', (_req, res) => {
+    const status = inspectAndroidPackagingStatus();
+    if (!status.compiledAabAvailable || !status.compiledAabPath) {
+      sendError(
+        res,
+        503,
+        'AAB_BINARY_NOT_AVAILABLE',
+        status.honestStatusMessage
+      );
+      return;
+    }
+    res.download(status.compiledAabPath, 'sosc-udca-agent.aab');
   });
 
   return { router, sessionGuard };

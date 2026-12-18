@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Match USB CDC/Serial, HID, Mass Storage, and Vendor-Specific devices for UDCA USB Host enumeration -->
+    <usb-device class="2" />
+    <usb-device class="3" />
+    <usb-device class="8" />
+    <usb-device class="10" />
+    <usb-device class="255" />
+</resources>

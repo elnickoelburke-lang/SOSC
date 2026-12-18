@@ -26,12 +26,43 @@ export function UdcaView({ data, systems, onRefresh }: UdcaViewProps) {
   const [leaseMode, setLeaseMode] = useState<'exclusive' | 'shared'>('exclusive');
   const [leasePriority, setLeasePriority] = useState(50);
   const [leaseAllowPreemption, setLeaseAllowPreemption] = useState(false);
+  const [leaseQueueIfBusy, setLeaseQueueIfBusy] = useState(true);
+  const [leaseAccessPolicy, setLeaseAccessPolicy] = useState<'shared' | 'serialized' | 'exclusive_reject'>('serialized');
   const [leasePurpose, setLeasePurpose] = useState('Coordinated resource reservation');
   const [leaseBusy, setLeaseBusy] = useState(false);
 
   const [conformanceReport, setConformanceReport] = useState<any>(null);
   const [conformanceBusy, setConformanceBusy] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [androidStatus, setAndroidStatus] = useState<any>(null);
+  const [nativeAndroidHw, setNativeAndroidHw] = useState<any>(null);
   const [feedback, setFeedback] = useState<{ tone: 'info' | 'error'; text: string } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    soscApi
+      .getAndroidStatus()
+      .then((res) => {
+        if (active) setAndroidStatus(res);
+      })
+      .catch(() => {
+        // Leave null if unavailable
+      });
+
+    // If opened inside the compiled SoSC Android APK WebView, read real hardware bridge
+    const bridge = (window as unknown as { SoSCNativeAndroid?: { getLiveHardwareReportJson?: () => string } })
+      .SoSCNativeAndroid;
+    if (bridge?.getLiveHardwareReportJson) {
+      try {
+        setNativeAndroidHw(JSON.parse(bridge.getLiveHardwareReportJson()));
+      } catch {
+        setNativeAndroidHw(null);
+      }
+    }
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (systems.length === 0) {
@@ -60,8 +91,22 @@ export function UdcaView({ data, systems, onRefresh }: UdcaViewProps) {
     return <div className="py-12 text-sm text-slate-500">Loading UDCA federation and negotiation state...</div>;
   }
 
-  const { localNode, peers = [], negotiations = [], leases = [], discoveryAdapters = [], nativeAgentSpecs = [] } = data;
+  const {
+    localNode,
+    localState,
+    peers = [],
+    negotiations = [],
+    leases = [],
+    resourcePolicies = [],
+    leaseWaitQueue = [],
+    contendedResources = [],
+    coordinationEvents = [],
+    failoverPlans = [],
+    discoveryAdapters = [],
+    nativeAgentSpecs = [],
+  } = data;
   const payload = localNode?.payload;
+  const statePayload = localState?.payload;
 
   async function handleProbePeer(e: React.FormEvent) {
     e.preventDefault();
@@ -160,6 +205,30 @@ export function UdcaView({ data, systems, onRefresh }: UdcaViewProps) {
     }
   }
 
+  async function handleSaveResourcePolicy() {
+    if (!leaseResourceKey.trim()) return;
+    setLeaseBusy(true);
+    setFeedback(null);
+    try {
+      const saved = await soscApi.setUdcaResourcePolicy({
+        resourceKey: leaseResourceKey.trim(),
+        accessPolicy: leaseAccessPolicy,
+        allowPreemption: leaseAllowPreemption,
+        defaultTtlSeconds: 300,
+        waitTimeoutSeconds: 120,
+      });
+      await onRefresh();
+      setFeedback({
+        tone: 'info',
+        text: `Saved resource policy for "${saved.resourceKey}": ${saved.accessPolicy}.`,
+      });
+    } catch (err) {
+      setFeedback({ tone: 'error', text: (err as Error).message });
+    } finally {
+      setLeaseBusy(false);
+    }
+  }
+
   async function handleRequestLease(e: React.FormEvent) {
     e.preventDefault();
     const owner = leaseOwnerId || payload?.nodeId;
@@ -177,9 +246,13 @@ export function UdcaView({ data, systems, onRefresh }: UdcaViewProps) {
         ttlSeconds: 300,
         purpose: leasePurpose.trim() || 'Resource reservation',
         allowPreemption: leaseAllowPreemption,
+        queueIfBusy: leaseQueueIfBusy,
       });
       await onRefresh();
-      setFeedback({ tone: res.granted ? 'info' : 'error', text: res.reason });
+      setFeedback({
+        tone: res.granted || res.outcome === 'queued' ? 'info' : 'error',
+        text: res.reason,
+      });
     } catch (err) {
       setFeedback({ tone: 'error', text: (err as Error).message });
     } finally {
@@ -191,9 +264,16 @@ export function UdcaView({ data, systems, onRefresh }: UdcaViewProps) {
     setLeaseBusy(true);
     setFeedback(null);
     try {
-      await soscApi.releaseUdcaLease(leaseId);
+      const res = await soscApi.releaseUdcaLease(leaseId);
       await onRefresh();
-      setFeedback({ tone: 'info', text: `Released resource lease ${leaseId}.` });
+      const promotedCount = res?.promotedLeases?.length ?? 0;
+      setFeedback({
+        tone: 'info',
+        text:
+          promotedCount > 0
+            ? `Released lease ${leaseId} and automatically promoted ${promotedCount} serialized queued requester(s).`
+            : `Released resource lease ${leaseId}.`,
+      });
     } catch (err) {
       setFeedback({ tone: 'error', text: (err as Error).message });
     } finally {
@@ -201,11 +281,28 @@ export function UdcaView({ data, systems, onRefresh }: UdcaViewProps) {
     }
   }
 
-  async function handleRunConformance() {
+  async function handleCancelQueueEntry(queueId: string) {
+    setLeaseBusy(true);
+    setFeedback(null);
+    try {
+      await soscApi.cancelUdcaQueueEntry(queueId);
+      await onRefresh();
+      setFeedback({ tone: 'info', text: `Cancelled queued request ${queueId}.` });
+    } catch (err) {
+      setFeedback({ tone: 'error', text: (err as Error).message });
+    } finally {
+      setLeaseBusy(false);
+    }
+  }
+
+  async function handleRunConformance(scope: 'single_node' | 'federation_wide') {
     setConformanceBusy(true);
     setFeedback(null);
     try {
-      const report = await soscApi.runUdcaConformance();
+      const report =
+        scope === 'federation_wide'
+          ? await soscApi.runUdcaFederationConformance()
+          : await soscApi.runUdcaConformance();
       setConformanceReport(report);
       await onRefresh();
     } catch (err) {
@@ -215,20 +312,64 @@ export function UdcaView({ data, systems, onRefresh }: UdcaViewProps) {
     }
   }
 
+  async function handleSyncPeers(peerNodeId?: string) {
+    setSyncBusy(true);
+    setFeedback(null);
+    try {
+      const res = await soscApi.syncUdcaPeers(peerNodeId);
+      await onRefresh();
+      const outcomes = res.outcomes ?? [];
+      if (outcomes.length === 0) {
+        setFeedback({
+          tone: 'info',
+          text: 'No remote HTTP peers enrolled to synchronize. Local signed state refreshed.',
+        });
+      } else {
+        const okCount = outcomes.filter((o: any) => o.synced).length;
+        setFeedback({
+          tone: okCount === outcomes.length ? 'info' : 'error',
+          text: `Synchronized ${okCount}/${outcomes.length} HTTP peer(s).`,
+        });
+      }
+    } catch (err) {
+      setFeedback({ tone: 'error', text: (err as Error).message });
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
   return (
     <div className="space-y-8">
       <SectionHeader
-        title="UDCA Federation &amp; Capability Negotiation"
-        description="Universal Distributed Coordination Architecture (UDCA v1.0): hardware-independent Ed25519 node identity, signed peer federation, capability negotiation with graceful degradation, resource lease arbitration, and live conformance testing."
+        title="UDCA Federation &amp; Distributed Coordination"
+        description="Universal Distributed Coordination Architecture (UDCA v1.1, backward-compatible with v1.0): hardware-independent Ed25519 node identity, signed distributed state awareness, autonomous conflict &amp; fault recovery, capability negotiation, and live federation conformance."
         actions={
-          <button
-            type="button"
-            disabled={conformanceBusy}
-            onClick={() => void handleRunConformance()}
-            className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md whitespace-nowrap disabled:opacity-50"
-          >
-            {conformanceBusy ? 'Running Conformance...' : 'Run Live Conformance Suite'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={syncBusy}
+              onClick={() => void handleSyncPeers()}
+              className="px-3.5 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-md whitespace-nowrap disabled:opacity-50"
+            >
+              {syncBusy ? 'Syncing Peers...' : 'Sync Federation State'}
+            </button>
+            <button
+              type="button"
+              disabled={conformanceBusy}
+              onClick={() => void handleRunConformance('single_node')}
+              className="px-3.5 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-md whitespace-nowrap disabled:opacity-50"
+            >
+              {conformanceBusy ? 'Running...' : 'Node Conformance (v1.0)'}
+            </button>
+            <button
+              type="button"
+              disabled={conformanceBusy}
+              onClick={() => void handleRunConformance('federation_wide')}
+              className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md whitespace-nowrap disabled:opacity-50"
+            >
+              {conformanceBusy ? 'Running...' : 'Federation Conformance (v1.1)'}
+            </button>
+          </div>
         }
       />
 
@@ -285,11 +426,151 @@ export function UdcaView({ data, systems, onRefresh }: UdcaViewProps) {
         )}
       </section>
 
+      {/* UDCA v1.1 Live Distributed Resource Awareness & Autonomous Coordination */}
+      <section className="border border-slate-200 rounded-lg bg-white overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">
+              UDCA v1.1 Distributed Resource Awareness &amp; Autonomous Coordination
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Live Ed25519-signed node state published at <span className="font-mono">/api/v1/udca/state</span> and
+              exchanged via <span className="font-mono">/api/v1/udca/federation/sync-state</span>. Reacts automatically
+              to peer faults, stale leases, cross-node contention, and capability drops.
+            </p>
+          </div>
+          <StatusText
+            label={statePayload ? `health=${statePayload.health} · seq #${statePayload.sequenceNumber}` : 'Not available'}
+            mono
+            tone={
+              statePayload?.health === 'healthy'
+                ? 'positive'
+                : statePayload?.health === 'overloaded'
+                  ? 'negative'
+                  : 'warning'
+            }
+          />
+        </div>
+
+        {statePayload ? (
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-4 p-5 border-b border-slate-200 text-xs">
+            <div>
+              <div className="text-slate-500">Live Memory Utilization</div>
+              <div className="mt-1 font-mono text-slate-900 tabular-nums">
+                {statePayload.workload.memoryUtilizationPct}% ({statePayload.workload.freeMemoryMb}MB free)
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500">Host CPU Load (1m)</div>
+              <div className="mt-1 font-mono text-slate-900 tabular-nums">
+                {statePayload.workload.cpuLoad1m} ({statePayload.workload.cpuCount} cores)
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500">Contended Resources</div>
+              <div className="mt-1 font-mono text-slate-900 tabular-nums">
+                {contendedResources.length === 0 ? '0 (none)' : contendedResources.join(', ')}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500">LAN Federation Policy</div>
+              <div className="mt-1 font-mono text-slate-900">
+                {data.allowPrivateLanFederation ? 'LAN enabled (metadata blocked)' : 'Strict public SSRF guard'}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500">Failover Plans Evaluated</div>
+              <div className="mt-1 font-mono text-slate-900 tabular-nums">{failoverPlans.length}</div>
+            </div>
+          </div>
+        ) : null}
+
+        <div className="grid grid-cols-1 xl:grid-cols-2 divide-y xl:divide-y-0 xl:divide-x divide-slate-200 text-xs">
+          <div className="p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="font-semibold text-slate-900">Autonomous Coordination Event Feed</h3>
+              <span className="font-mono text-slate-500 tabular-nums">{coordinationEvents.length} event(s)</span>
+            </div>
+            {coordinationEvents.length === 0 ? (
+              <div className="text-slate-500 py-3">
+                No autonomous cross-node events recorded yet. Events appear automatically when peers sync state,
+                conflicts are arbitrated, or stale leases are reclaimed.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto">
+                {coordinationEvents.slice(0, 15).map((ev: any) => (
+                  <div key={ev.eventId} className="py-2.5 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-medium text-slate-900">{ev.kind}</span>
+                      <StatusText
+                        label={ev.severity}
+                        mono
+                        tone={
+                          ev.severity === 'critical'
+                            ? 'negative'
+                            : ev.severity === 'action_taken'
+                              ? 'positive'
+                              : ev.severity === 'warning'
+                                ? 'warning'
+                                : 'neutral'
+                        }
+                      />
+                    </div>
+                    <div className="text-slate-700">{ev.summary}</div>
+                    <div className="text-slate-500">Action: {ev.autonomousActionTaken}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="font-semibold text-slate-900">Dynamic Capability Failover Plans</h3>
+              <span className="font-mono text-slate-500 tabular-nums">{failoverPlans.length} plan(s)</span>
+            </div>
+            {failoverPlans.length === 0 ? (
+              <div className="text-slate-500 py-3">
+                No capability failover evaluations triggered. When a peer goes unreachable or drops a capability,
+                SoSC automatically evaluates healthy verified peers for alternate providers.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto">
+                {failoverPlans.map((fp: any) => (
+                  <div key={`${fp.unavailableNodeId}::${fp.capabilityId}`} className="py-2.5 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-medium text-slate-900">{fp.capabilityId}</span>
+                      <StatusText
+                        label={fp.status}
+                        mono
+                        tone={
+                          fp.status === 'alternate_verified_found'
+                            ? 'positive'
+                            : fp.status === 'alternate_provisional_only'
+                              ? 'warning'
+                              : 'neutral'
+                        }
+                      />
+                    </div>
+                    <div className="text-slate-600">{fp.reason}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
       {/* Live Conformance Suite Results */}
       {conformanceReport ? (
         <section className="border border-slate-200 rounded-lg bg-white overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-slate-900">Live Conformance Verification Report ({conformanceReport.runId})</h2>
+            <h2 className="text-sm font-semibold text-slate-900">
+              {conformanceReport.scope === 'federation_wide'
+                ? 'Live UDCA v1.1 Federation-Wide Conformance Report'
+                : 'Live UDCA v1.0 Node Conformance Report'}{' '}
+              ({conformanceReport.runId})
+            </h2>
             <div className="text-xs font-mono tabular-nums text-slate-600">
               {conformanceReport.summary.passed} pass · {conformanceReport.summary.failed} fail ·{' '}
               {conformanceReport.summary.notAvailable} not available
@@ -386,29 +667,56 @@ export function UdcaView({ data, systems, onRefresh }: UdcaViewProps) {
           </div>
         ) : (
           <div className="divide-y divide-slate-100 text-xs">
-            {peers.map((p: any) => (
-              <div key={p.nodeId} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-                <div className="space-y-0.5">
-                  <div className="font-mono font-medium text-slate-900">
-                    {p.nodeId} ({p.manifest?.payload?.osClass}/{p.manifest?.payload?.cpuArch})
+            {peers.map((p: any) => {
+              const snap = p.lastStateSnapshot?.payload;
+              return (
+                <div key={p.nodeId} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <div className="font-mono font-medium text-slate-900">
+                      {p.nodeId} ({p.manifest?.payload?.osClass}/{p.manifest?.payload?.cpuArch})
+                    </div>
+                    <div className="text-slate-500 font-mono">
+                      v{p.negotiatedProtocolVersion} · transports={p.compatibleTransports.join(', ') || 'None'} ·{' '}
+                      {typeof p.rttMs === 'number' ? `${p.rttMs}ms RTT` : 'direct manifest'}
+                      {snap
+                        ? ` · state #${snap.sequenceNumber} (${snap.health}, mem=${snap.workload.memoryUtilizationPct}%, caps=${snap.capabilities.length}, leases=${snap.activeLeases.length})`
+                        : ' · no state snapshot synced yet'}
+                    </div>
+                    {p.lastError ? <div className="text-red-700">{p.lastError}</div> : null}
                   </div>
-                  <div className="text-slate-500 font-mono">
-                    v{p.negotiatedProtocolVersion} · transports={p.compatibleTransports.join(', ') || 'None'} ·{' '}
-                    {typeof p.rttMs === 'number' ? `${p.rttMs}ms RTT` : 'direct manifest'}
+                  <div className="flex items-center gap-2.5">
+                    <StatusText
+                      label={p.status}
+                      mono
+                      tone={
+                        p.status === 'verified_online'
+                          ? 'positive'
+                          : p.status === 'unreachable'
+                            ? 'negative'
+                            : 'warning'
+                      }
+                    />
+                    {p.endpointUrl ? (
+                      <button
+                        type="button"
+                        disabled={syncBusy}
+                        onClick={() => void handleSyncPeers(p.nodeId)}
+                        className="px-2.5 py-1 text-xs text-blue-700 border border-blue-200 hover:bg-blue-50 rounded disabled:opacity-50"
+                      >
+                        Sync
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => void handleRemovePeer(p.nodeId)}
+                      className="px-2.5 py-1 text-xs text-red-700 border border-red-200 hover:bg-red-50 rounded"
+                    >
+                      Remove
+                    </button>
                   </div>
                 </div>
-                <div className="flex items-center gap-3">
-                  <StatusText label={p.status} mono tone={p.status === 'verified_online' ? 'positive' : 'warning'} />
-                  <button
-                    type="button"
-                    onClick={() => void handleRemovePeer(p.nodeId)}
-                    className="px-2.5 py-1 text-xs text-red-700 border border-red-200 hover:bg-red-50 rounded"
-                  >
-                    Remove
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
@@ -531,24 +839,42 @@ export function UdcaView({ data, systems, onRefresh }: UdcaViewProps) {
           </div>
         </section>
 
-        {/* Resource Ownership & Arbitration */}
+        {/* Resource Ownership & Unified Arbitration */}
         <section className="border border-slate-200 rounded-lg bg-white overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-200">
-            <h2 className="text-sm font-semibold text-slate-900">Resource Ownership &amp; Lease Arbitration</h2>
+            <h2 className="text-sm font-semibold text-slate-900">
+              Unified Resource Arbitration (Shared, Serialized &amp; Exclusive)
+            </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Exclusive and shared leases with contention detection, TTL expiry, and explicit priority preemption.
+              Explicit per-resource access policy (shared, serialized wait-queue with automatic promotion, or
+              exclusive-reject), priorities, TTL expiry, and fault-recovery reclamation.
             </p>
           </div>
           <form onSubmit={handleRequestLease} className="p-5 space-y-3 border-b border-slate-200 text-xs">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="space-y-1">
-                <span className="text-slate-600">Resource Key</span>
+                <span className="text-slate-600">Resource / Interface Key</span>
                 <input
                   type="text"
                   value={leaseResourceKey}
                   onChange={(e) => setLeaseResourceKey(e.target.value)}
+                  placeholder="usb.host.otg0 or workspace.storage.lock"
                   className="w-full px-2.5 py-2 border border-slate-300 rounded-md font-mono"
                 />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-600">Resource Access Policy</span>
+                <select
+                  value={leaseAccessPolicy}
+                  onChange={(e) =>
+                    setLeaseAccessPolicy(e.target.value as 'shared' | 'serialized' | 'exclusive_reject')
+                  }
+                  className="w-full px-2.5 py-2 border border-slate-300 rounded-md font-mono bg-white"
+                >
+                  <option value="serialized">serialized (priority wait queue)</option>
+                  <option value="shared">shared (concurrent readers)</option>
+                  <option value="exclusive_reject">exclusive_reject (reject if busy)</option>
+                </select>
               </label>
               <label className="space-y-1">
                 <span className="text-slate-600">Lease Mode</span>
@@ -572,33 +898,96 @@ export function UdcaView({ data, systems, onRefresh }: UdcaViewProps) {
                   className="w-full px-2.5 py-2 border border-slate-300 rounded-md font-mono"
                 />
               </label>
-              <label className="space-y-1">
-                <span className="text-slate-600">Purpose</span>
+            </div>
+            <label className="block space-y-1">
+              <span className="text-slate-600">Purpose</span>
+              <input
+                type="text"
+                value={leasePurpose}
+                onChange={(e) => setLeasePurpose(e.target.value)}
+                className="w-full px-2.5 py-2 border border-slate-300 rounded-md"
+              />
+            </label>
+            <div className="space-y-1.5">
+              <label className="flex items-center gap-2 text-slate-700">
                 <input
-                  type="text"
-                  value={leasePurpose}
-                  onChange={(e) => setLeasePurpose(e.target.value)}
-                  className="w-full px-2.5 py-2 border border-slate-300 rounded-md"
+                  type="checkbox"
+                  checked={leaseQueueIfBusy}
+                  onChange={(e) => setLeaseQueueIfBusy(e.target.checked)}
+                  className="h-4 w-4 accent-blue-700"
                 />
+                <span>Queue request in serialized wait queue when occupied</span>
+              </label>
+              <label className="flex items-center gap-2 text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={leaseAllowPreemption}
+                  onChange={(e) => setLeaseAllowPreemption(e.target.checked)}
+                  className="h-4 w-4 accent-blue-700"
+                />
+                <span>Allow higher-priority preemption of conflicting lower-priority leases</span>
               </label>
             </div>
-            <label className="flex items-center gap-2 text-slate-700">
-              <input
-                type="checkbox"
-                checked={leaseAllowPreemption}
-                onChange={(e) => setLeaseAllowPreemption(e.target.checked)}
-                className="h-4 w-4 accent-blue-700"
-              />
-              <span>Allow higher-priority preemption of conflicting lower-priority leases</span>
-            </label>
-            <button
-              type="submit"
-              disabled={leaseBusy}
-              className="px-4 py-2 font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md disabled:opacity-50"
-            >
-              {leaseBusy ? 'Arbitrating...' : 'Request Resource Lease'}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="submit"
+                disabled={leaseBusy}
+                className="px-4 py-2 font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md disabled:opacity-50"
+              >
+                {leaseBusy ? 'Arbitrating...' : 'Request Resource Lease'}
+              </button>
+              <button
+                type="button"
+                disabled={leaseBusy || !leaseResourceKey.trim()}
+                onClick={() => void handleSaveResourcePolicy()}
+                className="px-3.5 py-2 font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-md disabled:opacity-50"
+              >
+                Save Policy for Key
+              </button>
+            </div>
           </form>
+
+          {resourcePolicies.length > 0 ? (
+            <div className="px-5 py-2.5 border-b border-slate-200 bg-slate-50/70 text-[11px] font-mono text-slate-700 flex flex-wrap gap-3">
+              {resourcePolicies.map((pol: any) => (
+                <span key={pol.resourceKey}>
+                  {pol.resourceKey}=<strong>{pol.accessPolicy}</strong>
+                </span>
+              ))}
+            </div>
+          ) : null}
+
+          {leaseWaitQueue.length > 0 ? (
+            <div className="border-b border-slate-200 divide-y divide-slate-100 text-xs">
+              <div className="px-5 py-2 bg-blue-50/40 font-medium text-slate-800">
+                Serialized Access Wait Queue ({leaseWaitQueue.filter((q: any) => q.status === 'waiting').length}{' '}
+                waiting)
+              </div>
+              {leaseWaitQueue.slice(0, 8).map((q: any) => (
+                <div key={q.queueId} className="px-5 py-2.5 flex items-center justify-between gap-2">
+                  <div className="font-mono text-slate-700 truncate">
+                    {q.resourceKey} · {q.requesterSystemId} (p={q.priority})
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <StatusText
+                      label={q.status}
+                      mono
+                      tone={q.status === 'promoted' ? 'positive' : q.status === 'waiting' ? 'warning' : 'neutral'}
+                    />
+                    {q.status === 'waiting' ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelQueueEntry(q.queueId)}
+                        className="px-2 py-0.5 text-[11px] text-slate-700 border border-slate-300 rounded hover:bg-slate-50"
+                      >
+                        Cancel
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
 
           <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto text-xs">
             {leases.length === 0 ? (
@@ -690,6 +1079,144 @@ export function UdcaView({ data, systems, onRefresh }: UdcaViewProps) {
           </div>
         </section>
       </div>
+
+      {/* Android Native APK & AAB Packaging + Expanded Hardware Bridge */}
+      <section className="border border-slate-200 rounded-lg bg-white overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">
+              Android Native Agent (Signed .apk / .aab &amp; Expanded Hardware Capabilities)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Native Kotlin/Gradle Android project (<span className="font-mono">android-agent/</span>) with embedded
+              UDCA v1.1 Ed25519 LAN server, Stage 5 hardware resource arbitration, WebView bridge, and signed APK + AAB
+              GitHub Actions CI pipeline.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {androidStatus?.compiledApkAvailable ? (
+              <a
+                href="/api/v1/android/sosc-udca-agent.apk"
+                className="px-3.5 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md whitespace-nowrap"
+              >
+                Download Signed .apk
+              </a>
+            ) : null}
+            {androidStatus?.compiledAabAvailable ? (
+              <a
+                href="/api/v1/android/sosc-udca-agent.aab"
+                className="px-3.5 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-md whitespace-nowrap"
+              >
+                Download Signed .aab
+              </a>
+            ) : null}
+            <a
+              href="/api/v1/android/project-bundle.zip"
+              className={`px-3.5 py-2 text-xs font-medium rounded-md whitespace-nowrap ${
+                androidStatus?.compiledApkAvailable || androidStatus?.compiledAabAvailable
+                  ? 'text-slate-800 bg-white border border-slate-300 hover:bg-slate-50'
+                  : 'text-white bg-blue-700 hover:bg-blue-800'
+              }`}
+            >
+              Download Android Studio / APK+AAB Project (.zip)
+            </a>
+          </div>
+        </div>
+
+        <div className="p-5 space-y-4 text-xs">
+          {androidStatus ? (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pb-4 border-b border-slate-200">
+                <div>
+                  <div className="text-slate-500">Compiled .apk / .aab on Host</div>
+                  <div className="mt-1 space-y-0.5">
+                    <div>
+                      <StatusText
+                        label={
+                          androidStatus.compiledApkAvailable
+                            ? `APK Ready (${Math.round((androidStatus.compiledApkSizeBytes ?? 0) / 1024)} KB)`
+                            : 'APK: Not available on host'
+                        }
+                        mono
+                        tone={androidStatus.compiledApkAvailable ? 'positive' : 'neutral'}
+                      />
+                    </div>
+                    <div>
+                      <StatusText
+                        label={
+                          androidStatus.compiledAabAvailable
+                            ? `AAB Ready (${Math.round((androidStatus.compiledAabSizeBytes ?? 0) / 1024)} KB)`
+                            : 'AAB: Not available on host'
+                        }
+                        mono
+                        tone={androidStatus.compiledAabAvailable ? 'positive' : 'neutral'}
+                      />
+                    </div>
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Host Toolchain Check</div>
+                  <div className="mt-1 font-mono text-slate-900">
+                    java={String(androidStatus.javaAvailable)} · gradle={String(androidStatus.gradleAvailable)} ·
+                    SDK={String(androidStatus.androidSdkConfigured)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Android Project &amp; Signed CI</div>
+                  <div className="mt-1 font-mono text-slate-900 tabular-nums">
+                    {androidStatus.sourceFileCount} source files · Signed APK+AAB CI:{' '}
+                    {androidStatus.signedReleaseWorkflowReady ? 'Ready' : 'Missing'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Current Client Hardware Bridge</div>
+                  <div className="mt-1">
+                    <StatusText
+                      label={nativeAndroidHw ? 'Active Android APK Bridge' : 'Browser runtime (not attached)'}
+                      mono
+                      tone={nativeAndroidHw ? 'positive' : 'neutral'}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="text-slate-600">{androidStatus.honestStatusMessage}</div>
+
+              <div>
+                <div className="font-medium text-slate-900 mb-2">
+                  Declared Native Android Hardware Interfaces (All Graceful-Degradation Safe)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {(androidStatus.declaredHardwareCapabilities ?? []).map((cap: string) => (
+                    <div
+                      key={cap}
+                      className="px-3 py-2 border border-slate-200 rounded bg-slate-50/70 font-mono text-[11px] text-slate-800"
+                    >
+                      {cap}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {nativeAndroidHw ? (
+                <div className="p-3.5 border border-emerald-200 bg-emerald-50/50 rounded-md space-y-1">
+                  <div className="font-semibold text-emerald-900">
+                    Live Attached Android Hardware ({nativeAndroidHw.device?.manufacturer} {nativeAndroidHw.device?.model} ·
+                    Android {nativeAndroidHw.device?.androidRelease})
+                  </div>
+                  <div className="font-mono text-[11px] text-emerald-800">
+                    Sensors: {nativeAndroidHw.sensorCount} · USB Devices: {nativeAndroidHw.attachedUsbDevices?.length ?? 0} ·
+                    Memory: {nativeAndroidHw.telemetry?.memoryUtilizationPct}% · Battery:{' '}
+                    {nativeAndroidHw.telemetry?.batteryPct ?? 'N/A'}%
+                  </div>
+                </div>
+              ) : null}
+            </>
+          ) : (
+            <div className="text-slate-500">Loading Android packaging status...</div>
+          )}
+        </div>
+      </section>
     </div>
   );
 }

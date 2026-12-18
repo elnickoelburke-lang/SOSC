@@ -104,7 +104,7 @@ export function Sidebar({ active, onSelect, mobileOpen, onCloseMobile, operation
       <div className="px-5 py-3.5 border-t border-slate-200 bg-white text-xs text-slate-500 space-y-1">
         <div className="flex items-center justify-between">
           <span>Specification</span>
-          <span className="font-mono text-slate-800">UIF / UDCA v1.0</span>
+          <span className="font-mono text-slate-800">UIF / UDCA v1.1</span>
         </div>
         <div className="flex items-center justify-between">
           <span>Coordination</span>

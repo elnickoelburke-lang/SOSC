@@ -1,6 +1,7 @@
 import { PresentationEncoding, TransportProtocol } from '../messaging/types.js';
 
-export const UDCA_SPEC_VERSION = '1.0.0';
+export const UDCA_SPEC_VERSION = '1.1.0';
+export const UDCA_SUPPORTED_VERSIONS: readonly string[] = ['1.1.0', '1.0.0'];
 
 /**
  * Hardware-independent ecosystem domains covered by SoSC UDCA.
@@ -86,6 +87,56 @@ export interface SignedUdcaNodeManifest {
   payloadSha256: string;
 }
 
+export type NodeHealthState = 'healthy' | 'degraded' | 'overloaded' | 'isolated';
+
+export interface NodeCapabilityStateSummary {
+  capabilityId: string;
+  systemId: string;
+  category: string;
+  verificationStatus: 'DECLARED' | 'AVAILABLE' | 'VERIFIED' | 'UNAVAILABLE';
+}
+
+export interface NodeLeaseSummary {
+  leaseId: string;
+  resourceKey: string;
+  ownerSystemId: string;
+  holderSystemId: string;
+  holderNodeId: string;
+  mode: ResourceLeaseMode;
+  priority: number;
+  acquiredAt: string;
+  expiresAt: string;
+}
+
+export interface UdcaNodeStatePayload {
+  udcaVersion: string;
+  nodeId: string;
+  displayName: string;
+  sequenceNumber: number;
+  capturedAt: string;
+  operatingMode: 'central' | 'hybrid' | 'local_fallback';
+  health: NodeHealthState;
+  workload: {
+    cpuLoad1m: number;
+    cpuCount: number;
+    freeMemoryMb: number;
+    totalMemoryMb: number;
+    memoryUtilizationPct: number;
+    uptimeSeconds: number;
+  };
+  capabilities: NodeCapabilityStateSummary[];
+  activeLeases: NodeLeaseSummary[];
+  contendedResources: string[];
+  verifiedPeerIds: string[];
+  publicKeyPem: string;
+}
+
+export interface SignedNodeStateSnapshot {
+  payload: UdcaNodeStatePayload;
+  signatureBase64: string;
+  payloadSha256: string;
+}
+
 export interface VerifiedPeerNode {
   nodeId: string;
   endpointUrl?: string;
@@ -96,7 +147,11 @@ export interface VerifiedPeerNode {
   rttMs: number | null;
   discoveryMethod: 'http_manifest_probe' | 'direct_signed_manifest' | 'udp_lan_beacon';
   lastVerifiedAt: string;
-  status: 'verified_online' | 'signature_invalid' | 'version_incompatible' | 'unreachable';
+  lastHeartbeatAt?: string;
+  consecutiveFailures?: number;
+  lastError?: string;
+  lastStateSnapshot?: SignedNodeStateSnapshot;
+  status: 'verified_online' | 'degraded' | 'signature_invalid' | 'version_incompatible' | 'unreachable';
 }
 
 export interface CapabilityNegotiationRequest {
@@ -148,15 +203,47 @@ export interface CapabilityNegotiationResult {
 
 export type ResourceLeaseMode = 'exclusive' | 'shared';
 
+export type ResourceAccessPolicy = 'shared' | 'serialized' | 'exclusive_reject';
+
+export interface ResourcePolicyDefinition {
+  resourceKey: string;
+  accessPolicy: ResourceAccessPolicy;
+  maxSharedHolders: number;
+  defaultTtlSeconds: number;
+  waitTimeoutSeconds: number;
+  allowPreemption: boolean;
+  description: string;
+  updatedAt: string;
+}
+
+export interface ResourceWaitQueueEntry {
+  queueId: string;
+  resourceKey: string;
+  ownerSystemId: string;
+  requesterSystemId: string;
+  holderNodeId?: string;
+  mode: ResourceLeaseMode;
+  priority: number;
+  ttlSeconds: number;
+  purpose: string;
+  enqueuedAt: string;
+  waitExpiresAt: string;
+  status: 'waiting' | 'promoted' | 'timed_out' | 'cancelled';
+  promotedLeaseId?: string;
+}
+
 export interface ResourceLeaseRequest {
   resourceKey: string;
   ownerSystemId: string;
   requesterSystemId: string;
+  holderNodeId?: string;
   mode: ResourceLeaseMode;
   priority?: number;
   ttlSeconds?: number;
   purpose: string;
   allowPreemption?: boolean;
+  queueIfBusy?: boolean;
+  waitTimeoutSeconds?: number;
 }
 
 export interface ResourceLeaseRecord {
@@ -164,6 +251,7 @@ export interface ResourceLeaseRecord {
   resourceKey: string;
   ownerSystemId: string;
   holderSystemId: string;
+  holderNodeId?: string;
   mode: ResourceLeaseMode;
   priority: number;
   purpose: string;
@@ -172,13 +260,53 @@ export interface ResourceLeaseRecord {
   status: 'active' | 'released' | 'preempted' | 'expired';
   releasedAt?: string;
   preemptedByLeaseId?: string;
+  reclaimedReason?: string;
 }
 
 export interface ResourceArbitrationDecision {
   granted: boolean;
+  outcome?: 'granted' | 'queued' | 'rejected';
+  effectivePolicy?: ResourceAccessPolicy;
   lease?: ResourceLeaseRecord;
+  queueEntry?: ResourceWaitQueueEntry;
+  queuePosition?: number;
   conflictLeaseIds: string[];
   preemptedLeaseIds: string[];
+  reason: string;
+}
+
+export type CoordinationEventKind =
+  | 'state_snapshot_ingested'
+  | 'capability_change_detected'
+  | 'lease_conflict_arbitrated'
+  | 'stale_lease_reclaimed'
+  | 'peer_health_degraded'
+  | 'peer_unreachable_fault'
+  | 'peer_recovered'
+  | 'capability_failover_evaluated'
+  | 'federation_sync_dispatched'
+  | 'workload_pressure_detected';
+
+export interface AutonomousCoordinationEvent {
+  eventId: string;
+  timestamp: string;
+  kind: CoordinationEventKind;
+  severity: 'info' | 'warning' | 'action_taken' | 'critical';
+  sourceNodeId: string;
+  summary: string;
+  affectedResources: string[];
+  affectedCapabilities: string[];
+  autonomousActionTaken: string;
+  details: Record<string, unknown>;
+}
+
+export interface CapabilityFailoverPlan {
+  capabilityId: string;
+  unavailableNodeId: string;
+  evaluatedAt: string;
+  status: 'alternate_verified_found' | 'alternate_provisional_only' | 'no_alternate_peer_available';
+  candidateNodeId: string | null;
+  candidateSystemId: string | null;
   reason: string;
 }
 
@@ -214,7 +342,8 @@ export interface ConformanceCheckResult {
     | 'transport'
     | 'negotiation'
     | 'arbitration'
-    | 'security';
+    | 'security'
+    | 'federation';
   title: string;
   status: 'pass' | 'fail' | 'not_available';
   durationMs: number;
@@ -226,6 +355,8 @@ export interface ConformanceReport {
   executedAt: string;
   udcaVersion: string;
   nodeId: string;
+  scope?: 'single_node' | 'federation_wide';
+  evaluatedPeerCount?: number;
   summary: {
     total: number;
     passed: number;
@@ -234,3 +365,4 @@ export interface ConformanceReport {
   };
   checks: ConformanceCheckResult[];
 }
+
