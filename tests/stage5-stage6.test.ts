@@ -483,7 +483,7 @@ describe('Stage 5 & Stage 6 — Unified Resource Arbitration, Permission Revocat
       assert.equal(zipRes.status, 200);
       fs.writeFileSync(zipTmp, Buffer.from(await zipRes.arrayBuffer()));
 
-      // Verify CRC integrity, presence of Stage 5/6 Kotlin files, signed CI pipeline, and zero hardcoded secrets
+      // Verify CRC integrity, presence of Stage 5/6 hardened Kotlin security/persistence files, signed CI pipeline, and zero hardcoded secrets
       const out = execFileSync(
         'python3',
         [
@@ -494,7 +494,9 @@ assert z.testzip() is None, "ZIP CRC check failed"
 names = set(z.namelist())
 required = [
   "android-agent/app/build.gradle.kts",
+  "android-agent/app/src/main/java/org/sosc/udca/agent/AndroidPeerTrustStore.kt",
   "android-agent/app/src/main/java/org/sosc/udca/agent/AndroidResourceArbitrator.kt",
+  "android-agent/app/src/main/java/org/sosc/udca/agent/UdcaLocalNodeServer.kt",
   "android-agent/app/src/test/java/org/sosc/udca/agent/UdcaAndroidValidationTest.kt",
   ".github/workflows/build-android-apk.yml",
 ]
@@ -502,6 +504,10 @@ for r in required:
   assert r in names, f"Missing {r}"
 gradle_txt = z.read("android-agent/app/build.gradle.kts").decode()
 assert "SOSC_KEYSTORE_PATH" in gradle_txt and "bundle {" in gradle_txt
+srv_txt = z.read("android-agent/app/src/main/java/org/sosc/udca/agent/UdcaLocalNodeServer.kt").decode()
+assert "verifyEnrolledPeerStateSnapshot" in srv_txt and "verifyBearerToken" in srv_txt
+arb_txt = z.read("android-agent/app/src/main/java/org/sosc/udca/agent/AndroidResourceArbitrator.kt").decode()
+assert "compareLeasePrecedence" in arb_txt and "acknowledgeHardwareFence" in arb_txt and "hydrateFromDisk" in arb_txt
 wf_txt = z.read(".github/workflows/build-android-apk.yml").decode()
 assert "testDebugUnitTest" in wf_txt and "assembleRelease" in wf_txt and "bundleRelease" in wf_txt and "apksigner" in wf_txt and "jarsigner" in wf_txt
 print(len(names))`,
@@ -509,10 +515,136 @@ print(len(names))`,
         ],
         { encoding: 'utf8' }
       ).trim();
-      assert.ok(Number(out) >= 13);
+      assert.ok(Number(out) >= 14);
     } finally {
       await api.close();
       await platform.close();
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces canonical cross-node lease precedence (priority -> acquiredAt -> holderNodeId), ignores expired remote leases, and converges identically regardless of snapshot arrival order', async () => {
+    const { compareLeasePrecedence } = await import('../src/core/udca/coordination.js');
+
+    const tEarly = '2026-12-18T08:00:00.000Z';
+    const tLate = '2026-12-18T08:00:05.000Z';
+
+    // Canonical vectors (identical to UdcaAndroidValidationTest.kt)
+    assert.ok(
+      compareLeasePrecedence(
+        { priority: 80, acquiredAt: tLate, holderNodeId: 'udca:node:zzzz' },
+        { priority: 60, acquiredAt: tEarly, holderNodeId: 'udca:node:aaaa' }
+      ) > 0
+    );
+    assert.ok(
+      compareLeasePrecedence(
+        { priority: 70, acquiredAt: tEarly, holderNodeId: 'udca:node:zzzz' },
+        { priority: 70, acquiredAt: tLate, holderNodeId: 'udca:node:aaaa' }
+      ) > 0
+    );
+    assert.ok(
+      compareLeasePrecedence(
+        { priority: 70, acquiredAt: tEarly, holderNodeId: 'udca:node:aaaa' },
+        { priority: 70, acquiredAt: tEarly, holderNodeId: 'udca:node:bbbb' }
+      ) > 0
+    );
+
+    // Opposite arrival order & expired remote lease test across two partitioned nodes reconnecting
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sosc-stage6-conv-'));
+    const nodeA = new SoSCPlatform({
+      storage: new MemoryStorageAdapter(),
+      workspaceRoot: path.join(tempDir, 'ws-a'),
+    });
+    const nodeB = new SoSCPlatform({
+      storage: new MemoryStorageAdapter(),
+      workspaceRoot: path.join(tempDir, 'ws-b'),
+    });
+    await nodeA.initialize();
+    await nodeB.initialize();
+
+    try {
+      const idA = nodeA.nodeIdentity.getNodeId();
+      const idB = nodeB.nodeIdentity.getNodeId();
+
+      // Enroll mutually
+      await nodeA.federation.registerVerifiedPeer({
+        manifest: nodeB.getSignedNodeManifest(),
+        localNodeId: idA,
+        localTransports: ['http'],
+      });
+      await nodeB.federation.registerVerifiedPeer({
+        manifest: nodeA.getSignedNodeManifest(),
+        localNodeId: idB,
+        localTransports: ['http'],
+      });
+
+      // Partitioned simultaneous claims with identical priority=70; Node A acquires slightly earlier
+      await nodeA.arbitrator.requestLease({
+        resourceKey: 'usb.shared.partitioned',
+        ownerSystemId: 'sys.usb',
+        requesterSystemId: 'sys.a',
+        holderNodeId: idA,
+        mode: 'exclusive',
+        priority: 70,
+        ttlSeconds: 120,
+        purpose: 'Partitioned claim A',
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      await nodeB.arbitrator.requestLease({
+        resourceKey: 'usb.shared.partitioned',
+        ownerSystemId: 'sys.usb',
+        requesterSystemId: 'sys.b',
+        holderNodeId: idB,
+        mode: 'exclusive',
+        priority: 70,
+        ttlSeconds: 120,
+        purpose: 'Partitioned claim B',
+      });
+
+      // Capture signed snapshots BEFORE either node reconciles (simultaneous arrival in opposite orders)
+      const snapA = nodeA.getSignedNodeState();
+      const snapB = nodeB.getSignedNodeState();
+
+      // Arrival order 1: Node A receives B's snapshot; Arrival order 2: Node B receives A's snapshot
+      const ingestOnA = await nodeA.coordinator.ingestPeerStateSnapshot(snapB);
+      const ingestOnB = await nodeB.coordinator.ingestPeerStateSnapshot(snapA);
+
+      // Node A (earlier acquiredAt) MUST win; Node B MUST yield -> single authoritative owner!
+      assert.equal(ingestOnA.localLeasesYielded.length, 0);
+      assert.equal(ingestOnB.localLeasesYielded.length, 1);
+      assert.equal(nodeA.arbitrator.listLeases(false).length, 1);
+      assert.equal(nodeB.arbitrator.listLeases(false).length, 0);
+      assert.ok(
+        nodeB.coordinator
+          .listCoordinationEvents(10)
+          .some((e) => e.kind === 'lease_conflict_arbitrated' && e.details?.splitBrainDetected === true)
+      );
+
+      // Expired remote lease (priority 100, already expired) MUST NOT displace Node A's active lease
+      const expiredSnap = nodeB.nodeIdentity.signNodeState({
+        ...snapB.payload,
+        sequenceNumber: snapB.payload.sequenceNumber + 1,
+        capturedAt: new Date(Date.now() + 1000).toISOString(),
+        activeLeases: [
+          {
+            leaseId: 'lease_expired_999',
+            resourceKey: 'usb.shared.partitioned',
+            ownerSystemId: 'sys.usb',
+            holderSystemId: 'sys.b.expired',
+            holderNodeId: idB,
+            mode: 'exclusive',
+            priority: 100,
+            acquiredAt: new Date(Date.now() - 120_000).toISOString(),
+            expiresAt: new Date(Date.now() - 5_000).toISOString(),
+          },
+        ],
+      });
+      const expiredIngest = await nodeA.coordinator.ingestPeerStateSnapshot(expiredSnap);
+      assert.equal(expiredIngest.localLeasesYielded.length, 0);
+      assert.equal(nodeA.arbitrator.listLeases(false).length, 1);
+    } finally {
+      await nodeA.close();
+      await nodeB.close();
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });

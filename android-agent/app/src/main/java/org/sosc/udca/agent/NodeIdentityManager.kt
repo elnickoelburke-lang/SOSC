@@ -2,7 +2,6 @@ package org.sosc.udca.agent
 
 import android.content.Context
 import android.os.Build
-import android.util.Base64
 import org.bouncycastle.asn1.pkcs.PrivateKeyInfo
 import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo
 import org.bouncycastle.crypto.generators.Ed25519KeyPairGenerator
@@ -20,16 +19,30 @@ import java.io.File
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Instant
+import java.util.Base64
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Hardware-neutral UDCA v1.1 Universal Node Identity Manager for Android.
  * Generates and persists a genuine Ed25519 keypair in app-private storage, derives
- * `udca:node:<24-hex-sha256(SPKI DER)>`, and signs canonical JSON manifests and state snapshots
- * wire-compatible with SoSC Core (`src/core/udca/identity.ts`).
+ * `udca:node:<24-hex-sha256(SPKI DER)>`, signs canonical JSON manifests and state snapshots,
+ * and cryptographically verifies incoming peer manifests and state snapshots wire-compatible
+ * with SoSC Core (`src/core/udca/identity.ts`).
  */
-class NodeIdentityManager(context: Context) {
-    private val keyFile = File(context.filesDir, "udca_ed25519_identity.json")
+class NodeIdentityManager(
+    private val keyFile: File,
+    private val deviceDisplayName: String = "SoSC Android Node (${Build.MANUFACTURER} ${Build.MODEL})",
+    private val cpuArchProvider: () -> String = { mapAndroidAbiToUdcaArch() }
+) {
+    constructor(context: Context) : this(
+        keyFile = File(context.filesDir, "udca_ed25519_identity.json")
+    )
+
+    data class SignatureVerificationResult(
+        val valid: Boolean,
+        val reason: String? = null
+    )
+
     private val sequence = AtomicInteger(0)
 
     val nodeId: String
@@ -40,8 +53,8 @@ class NodeIdentityManager(context: Context) {
     init {
         if (keyFile.exists()) {
             val saved = JSONObject(keyFile.readText(Charsets.UTF_8))
-            val privDer = Base64.decode(saved.getString("privateKeyDerBase64"), Base64.NO_WRAP)
-            val pubDer = Base64.decode(saved.getString("publicKeyDerBase64"), Base64.NO_WRAP)
+            val privDer = Base64.getDecoder().decode(saved.getString("privateKeyDerBase64"))
+            val pubDer = Base64.getDecoder().decode(saved.getString("publicKeyDerBase64"))
             privateKey = PrivateKeyFactory.createKey(PrivateKeyInfo.getInstance(privDer)) as Ed25519PrivateKeyParameters
             publicKey = PublicKeyFactory.createKey(SubjectPublicKeyInfo.getInstance(pubDer)) as Ed25519PublicKeyParameters
             publicKeyPem = toPem("PUBLIC KEY", pubDer)
@@ -57,12 +70,22 @@ class NodeIdentityManager(context: Context) {
             publicKeyPem = toPem("PUBLIC KEY", pubDer)
             nodeId = "udca:node:${sha256Hex(pubDer).substring(0, 24)}"
 
+            keyFile.parentFile?.mkdirs()
             val json = JSONObject()
                 .put("nodeId", nodeId)
-                .put("privateKeyDerBase64", Base64.encodeToString(privDer, Base64.NO_WRAP))
-                .put("publicKeyDerBase64", Base64.encodeToString(pubDer, Base64.NO_WRAP))
+                .put("privateKeyDerBase64", Base64.getEncoder().encodeToString(privDer))
+                .put("publicKeyDerBase64", Base64.getEncoder().encodeToString(pubDer))
                 .put("createdAt", Instant.now().toString())
-            keyFile.writeText(json.toString(2), Charsets.UTF_8)
+            val tmpFile = File(keyFile.parentFile, "${keyFile.name}.tmp")
+            tmpFile.writeText(json.toString(2), Charsets.UTF_8)
+            tmpFile.setReadable(false, false)
+            tmpFile.setReadable(true, true)
+            tmpFile.setWritable(false, false)
+            tmpFile.setWritable(true, true)
+            if (!tmpFile.renameTo(keyFile)) {
+                keyFile.writeText(json.toString(2), Charsets.UTF_8)
+                tmpFile.delete()
+            }
         }
     }
 
@@ -70,10 +93,10 @@ class NodeIdentityManager(context: Context) {
         val payload = JSONObject()
             .put("udcaVersion", "1.1.0")
             .put("nodeId", nodeId)
-            .put("displayName", "SoSC Android Node (${Build.MANUFACTURER} ${Build.MODEL})")
+            .put("displayName", deviceDisplayName)
             .put("domain", "mobile")
             .put("osClass", "android")
-            .put("cpuArch", mapAndroidAbiToUdcaArch())
+            .put("cpuArch", cpuArchProvider())
             .put("supportedProtocolVersions", JSONArray(listOf("1.1.0", "1.0.0")))
             .put("supportedTransports", JSONArray(listOf("http", "rest")))
             .put("supportedEncodings", JSONArray(listOf("json")))
@@ -90,7 +113,8 @@ class NodeIdentityManager(context: Context) {
     fun buildSignedStateSnapshot(
         hardware: AndroidHardwareReport,
         activeLeases: JSONArray = JSONArray(),
-        contendedResources: JSONArray = JSONArray()
+        contendedResources: JSONArray = JSONArray(),
+        verifiedPeerIds: JSONArray = JSONArray()
     ): JSONObject {
         val caps = JSONArray()
         for (capId in hardware.capabilityIds) {
@@ -120,7 +144,7 @@ class NodeIdentityManager(context: Context) {
         val payload = JSONObject()
             .put("udcaVersion", "1.1.0")
             .put("nodeId", nodeId)
-            .put("displayName", "SoSC Android Node (${Build.MANUFACTURER} ${Build.MODEL})")
+            .put("displayName", deviceDisplayName)
             .put("sequenceNumber", sequence.incrementAndGet())
             .put("capturedAt", Instant.now().toString())
             .put("operatingMode", "hybrid")
@@ -129,13 +153,13 @@ class NodeIdentityManager(context: Context) {
             .put("capabilities", caps)
             .put("activeLeases", activeLeases)
             .put("contendedResources", contendedResources)
-            .put("verifiedPeerIds", JSONArray())
+            .put("verifiedPeerIds", verifiedPeerIds)
             .put("publicKeyPem", publicKeyPem)
 
         return signCanonicalEnvelope(payload)
     }
 
-    private fun signCanonicalEnvelope(payload: JSONObject): JSONObject {
+    fun signCanonicalEnvelope(payload: JSONObject): JSONObject {
         val canonical = canonicalizeJson(payload)
         val payloadBytes = canonical.toByteArray(Charsets.UTF_8)
         val signer = Ed25519Signer()
@@ -145,11 +169,79 @@ class NodeIdentityManager(context: Context) {
 
         return JSONObject()
             .put("payload", payload)
-            .put("signatureBase64", Base64.encodeToString(signature, Base64.NO_WRAP))
+            .put("signatureBase64", Base64.getEncoder().encodeToString(signature))
             .put("payloadSha256", sha256Hex(payloadBytes))
     }
 
     companion object {
+        /**
+         * Cryptographically verifies any UDCA v1.0/v1.1 signed manifest or signed node state snapshot.
+         * Wire-identical to `verifySignedManifest` / `verifySignedNodeStateSnapshot` in SoSC Core.
+         */
+        fun verifySignedEnvelope(
+            envelope: JSONObject?,
+            expectedPublicKeyPem: String? = null
+        ): SignatureVerificationResult {
+            return try {
+                if (envelope == null) {
+                    return SignatureVerificationResult(false, "Signed envelope is missing.")
+                }
+                val payload = envelope.optJSONObject("payload")
+                    ?: return SignatureVerificationResult(false, "Envelope missing payload object.")
+                val sigB64 = envelope.optString("signatureBase64", "").trim()
+                val claimedSha = envelope.optString("payloadSha256", "").trim()
+                val pubPem = payload.optString("publicKeyPem", "").trim()
+                val claimedNodeId = payload.optString("nodeId", "").trim()
+
+                if (sigB64.isEmpty() || claimedSha.isEmpty() || pubPem.isEmpty() || claimedNodeId.isEmpty()) {
+                    return SignatureVerificationResult(
+                        false,
+                        "Envelope missing nodeId, publicKeyPem, signatureBase64, or payloadSha256."
+                    )
+                }
+
+                if (expectedPublicKeyPem != null && pubPem != expectedPublicKeyPem.trim()) {
+                    return SignatureVerificationResult(
+                        false,
+                        "Envelope publicKeyPem does not match enrolled peer's pinned key."
+                    )
+                }
+
+                val spkiDer = decodePem(pubPem)
+                    ?: return SignatureVerificationResult(false, "Invalid PEM encoding for Ed25519 public key.")
+                val expectedNodeId = "udca:node:${sha256Hex(spkiDer).substring(0, 24)}"
+                if (claimedNodeId != expectedNodeId) {
+                    return SignatureVerificationResult(
+                        false,
+                        "Envelope nodeId \"$claimedNodeId\" does not match SPKI fingerprint \"$expectedNodeId\"."
+                    )
+                }
+
+                val canonical = canonicalizeJson(payload)
+                val payloadBytes = canonical.toByteArray(Charsets.UTF_8)
+                val computedSha = sha256Hex(payloadBytes)
+                if (!MessageDigest.isEqual(computedSha.toByteArray(Charsets.UTF_8), claimedSha.toByteArray(Charsets.UTF_8))) {
+                    return SignatureVerificationResult(false, "Envelope payloadSha256 mismatch (payload tampered).")
+                }
+
+                val pubKeyParams = PublicKeyFactory.createKey(SubjectPublicKeyInfo.getInstance(spkiDer))
+                    as? Ed25519PublicKeyParameters
+                    ?: return SignatureVerificationResult(false, "Public key is not a valid Ed25519 key.")
+
+                val sigBytes = Base64.getDecoder().decode(sigB64)
+                val verifier = Ed25519Signer()
+                verifier.init(false, pubKeyParams)
+                verifier.update(payloadBytes, 0, payloadBytes.size)
+                if (!verifier.verifySignature(sigBytes)) {
+                    return SignatureVerificationResult(false, "Ed25519 cryptographic signature verification failed.")
+                }
+
+                SignatureVerificationResult(true)
+            } catch (e: Exception) {
+                SignatureVerificationResult(false, "Envelope verification error: ${e.message}")
+            }
+        }
+
         fun canonicalizeJson(value: Any?): String {
             return when (value) {
                 null, JSONObject.NULL -> "null"
@@ -170,13 +262,26 @@ class NodeIdentityManager(context: Context) {
             }
         }
 
-        private fun sha256Hex(bytes: ByteArray): String {
+        private fun decodePem(pem: String): ByteArray? {
+            val body = pem.lines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.startsWith("-----BEGIN ") && !it.startsWith("-----END ") }
+                .joinToString("")
+            if (body.isEmpty()) return null
+            return try {
+                Base64.getDecoder().decode(body)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun sha256Hex(bytes: ByteArray): String {
             val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
             return digest.joinToString("") { "%02x".format(it) }
         }
 
         private fun toPem(label: String, der: ByteArray): String {
-            val b64 = Base64.encodeToString(der, Base64.NO_WRAP)
+            val b64 = Base64.getEncoder().encodeToString(der)
             val lines = b64.chunked(64).joinToString("\n")
             return "-----BEGIN $label-----\n$lines\n-----END $label-----\n"
         }

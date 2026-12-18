@@ -2,19 +2,34 @@ package org.sosc.udca.agent
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.time.Instant
 import java.util.UUID
 
 /**
- * Stage 5 Unified Resource Coordination Arbitrator for Android Hardware Interfaces.
+ * Stage 5 & Stage 6 Unified Resource Coordination Arbitrator for Android Hardware Interfaces.
  *
- * Explicitly defines per-interface access policies:
- *  - SHARED: concurrent holders up to maxSharedHolders (e.g., read-only sensor array, GPS)
- *  - SERIALIZED: exclusive active holder with priority-ordered wait queue, wait timeouts,
- *    and automatic promotion on lease release or TTL expiry (e.g., USB OTG interface, BLE GATT)
- *  - EXCLUSIVE_REJECT: strict single-holder with immediate rejection on conflict (e.g., camera lock)
+ * Guarantees:
+ * 1. Explicit per-resource access policies: SHARED, SERIALIZED (priority wait queue + auto-promotion),
+ *    and EXCLUSIVE_REJECT.
+ * 2. Durable crash-safe persistence (atomic `.tmp` swap + `.bak` fallback against interrupted writes)
+ *    for policies, active & historical leases, priority queues, expiry timestamps, and federation
+ *    ownership records.
+ * 3. Canonical cross-node precedence byte-for-byte identical to SoSC Core
+ *    (`src/core/udca/coordination.ts::compareLeasePrecedence`):
+ *      (1) Higher priority wins
+ *      (2) Earlier acquiredAt timestamp wins
+ *      (3) Lexicographically smaller holderNodeId wins
+ *      (4) Identical leaseId is the same ownership record
+ *      (5) Expired, revoked, or yielded leases cannot retain ownership
+ * 4. Anti-split-brain hardware fencing: when a local exclusive lease yields to a higher-precedence
+ *    remote owner after partition/reconnect, the resource enters fail-safe `fenced_conflict` quarantine
+ *    until hardware release is explicitly acknowledged via `acknowledgeHardwareFence`.
+ * 5. Caller ownership validation on release & renewal (unauthorized actors are rejected).
  */
 class AndroidResourceArbitrator(
+    private val localNodeId: String = "udca:node:local",
+    private val storageFile: File? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
     enum class AccessPolicy(val wireValue: String) {
@@ -44,12 +59,22 @@ class AndroidResourceArbitrator(
             .put("policy", policy.wireValue)
             .put("maxSharedHolders", maxSharedHolders)
             .put("defaultWaitTimeoutSeconds", defaultWaitTimeoutSeconds)
+
+        companion object {
+            fun fromJson(obj: JSONObject): ResourcePolicy = ResourcePolicy(
+                resourceKey = obj.getString("resourceKey"),
+                policy = AccessPolicy.fromWire(obj.optString("policy")),
+                maxSharedHolders = obj.optInt("maxSharedHolders", 1),
+                defaultWaitTimeoutSeconds = obj.optInt("defaultWaitTimeoutSeconds", 30)
+            )
+        }
     }
 
     data class ResourceLease(
         val leaseId: String,
         val resourceKey: String,
         val holderSubsystem: String,
+        val holderNodeId: String,
         val mode: String,
         val priority: Int,
         val state: String,
@@ -57,22 +82,48 @@ class AndroidResourceArbitrator(
         val expiresAtMs: Long,
         val purpose: String
     ) {
+        fun acquiredAtIso(): String = Instant.ofEpochMilli(acquiredAtMs).toString()
+
         fun toJson(): JSONObject = JSONObject()
             .put("leaseId", leaseId)
             .put("resourceKey", resourceKey)
-            .put("holderNodeId", holderSubsystem)
+            .put("ownerSystemId", "sys.android.$holderNodeId")
+            .put("holderSystemId", holderSubsystem)
+            .put("holderNodeId", holderNodeId)
             .put("mode", mode)
             .put("priority", priority)
             .put("state", state)
-            .put("acquiredAt", Instant.ofEpochMilli(acquiredAtMs).toString())
+            .put("acquiredAt", acquiredAtIso())
             .put("expiresAt", Instant.ofEpochMilli(expiresAtMs).toString())
             .put("purpose", purpose)
+
+        companion object {
+            fun fromJson(obj: JSONObject, fallbackNodeId: String): ResourceLease {
+                val acqMs = AndroidPeerTrustStore.parseIsoTimestampMs(obj.optString("acquiredAt"))
+                    ?: obj.optLong("acquiredAtMs", System.currentTimeMillis())
+                val expMs = AndroidPeerTrustStore.parseIsoTimestampMs(obj.optString("expiresAt"))
+                    ?: obj.optLong("expiresAtMs", acqMs + 30_000L)
+                return ResourceLease(
+                    leaseId = obj.getString("leaseId"),
+                    resourceKey = obj.getString("resourceKey"),
+                    holderSubsystem = obj.optString("holderSystemId", obj.optString("holderNodeId", "unknown")),
+                    holderNodeId = obj.optString("holderNodeId", fallbackNodeId).ifBlank { fallbackNodeId },
+                    mode = obj.optString("mode", "exclusive"),
+                    priority = obj.optInt("priority", 50),
+                    state = obj.optString("state", "active"),
+                    acquiredAtMs = acqMs,
+                    expiresAtMs = expMs,
+                    purpose = obj.optString("purpose", "hardware_access")
+                )
+            }
+        }
     }
 
     data class WaitQueueEntry(
         val queueId: String,
         val resourceKey: String,
         val requesterSubsystem: String,
+        val holderNodeId: String,
         val priority: Int,
         val ttlSeconds: Int,
         val purpose: String,
@@ -83,14 +134,90 @@ class AndroidResourceArbitrator(
         fun toJson(): JSONObject = JSONObject()
             .put("queueId", queueId)
             .put("resourceKey", resourceKey)
-            .put("requesterNodeId", requesterSubsystem)
+            .put("requesterSystemId", requesterSubsystem)
+            .put("holderNodeId", holderNodeId)
             .put("priority", priority)
             .put("ttlSeconds", ttlSeconds)
             .put("purpose", purpose)
             .put("enqueuedAt", Instant.ofEpochMilli(enqueuedAtMs).toString())
             .put("waitExpiresAt", Instant.ofEpochMilli(waitExpiresAtMs).toString())
             .put("state", state)
+
+        companion object {
+            fun fromJson(obj: JSONObject, fallbackNodeId: String): WaitQueueEntry {
+                val enqMs = AndroidPeerTrustStore.parseIsoTimestampMs(obj.optString("enqueuedAt"))
+                    ?: System.currentTimeMillis()
+                val waitExpMs = AndroidPeerTrustStore.parseIsoTimestampMs(obj.optString("waitExpiresAt"))
+                    ?: (enqMs + 30_000L)
+                return WaitQueueEntry(
+                    queueId = obj.getString("queueId"),
+                    resourceKey = obj.getString("resourceKey"),
+                    requesterSubsystem = obj.optString("requesterSystemId", obj.optString("requesterNodeId", "unknown")),
+                    holderNodeId = obj.optString("holderNodeId", fallbackNodeId).ifBlank { fallbackNodeId },
+                    priority = obj.optInt("priority", 50),
+                    ttlSeconds = obj.optInt("ttlSeconds", 30),
+                    purpose = obj.optString("purpose", "hardware_access"),
+                    enqueuedAtMs = enqMs,
+                    waitExpiresAtMs = waitExpMs,
+                    state = obj.optString("state", "waiting")
+                )
+            }
+        }
     }
+
+    data class FederationOwnershipRecord(
+        val resourceKey: String,
+        val authoritativeNodeId: String,
+        val authoritativeLeaseId: String,
+        val mode: String,
+        val priority: Int,
+        val acquiredAtMs: Long,
+        val expiresAtMs: Long,
+        val verifiedAtMs: Long,
+        val splitBrainDetected: Boolean,
+        val fencedLocalLeaseId: String? = null,
+        val fenceAcknowledged: Boolean = true
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("resourceKey", resourceKey)
+            .put("authoritativeNodeId", authoritativeNodeId)
+            .put("authoritativeLeaseId", authoritativeLeaseId)
+            .put("mode", mode)
+            .put("priority", priority)
+            .put("acquiredAt", Instant.ofEpochMilli(acquiredAtMs).toString())
+            .put("expiresAt", Instant.ofEpochMilli(expiresAtMs).toString())
+            .put("verifiedAt", Instant.ofEpochMilli(verifiedAtMs).toString())
+            .put("splitBrainDetected", splitBrainDetected)
+            .put("fencedLocalLeaseId", fencedLocalLeaseId ?: JSONObject.NULL)
+            .put("fenceAcknowledged", fenceAcknowledged)
+
+        companion object {
+            fun fromJson(obj: JSONObject): FederationOwnershipRecord {
+                val acq = AndroidPeerTrustStore.parseIsoTimestampMs(obj.optString("acquiredAt")) ?: 0L
+                val exp = AndroidPeerTrustStore.parseIsoTimestampMs(obj.optString("expiresAt")) ?: 0L
+                val ver = AndroidPeerTrustStore.parseIsoTimestampMs(obj.optString("verifiedAt")) ?: 0L
+                val fencedId = if (obj.isNull("fencedLocalLeaseId")) null else obj.optString("fencedLocalLeaseId", "").ifBlank { null }
+                return FederationOwnershipRecord(
+                    resourceKey = obj.getString("resourceKey"),
+                    authoritativeNodeId = obj.getString("authoritativeNodeId"),
+                    authoritativeLeaseId = obj.getString("authoritativeLeaseId"),
+                    mode = obj.optString("mode", "exclusive"),
+                    priority = obj.optInt("priority", 50),
+                    acquiredAtMs = acq,
+                    expiresAtMs = exp,
+                    verifiedAtMs = ver,
+                    splitBrainDetected = obj.optBoolean("splitBrainDetected", false),
+                    fencedLocalLeaseId = fencedId,
+                    fenceAcknowledged = obj.optBoolean("fenceAcknowledged", true)
+                )
+            }
+        }
+    }
+
+    data class ReconciliationOutcome(
+        val yieldedLeaseIds: List<String>,
+        val splitBrainResources: List<String>
+    )
 
     data class ArbitrationResult(
         val granted: Boolean,
@@ -114,6 +241,20 @@ class AndroidResourceArbitrator(
         }
     }
 
+    data class LeaseOperationResult(
+        val allowed: Boolean,
+        val lease: ResourceLease? = null,
+        val promotedLease: ResourceLease? = null,
+        val errorCode: String? = null,
+        val message: String
+    )
+
+    data class PrecedenceKey(
+        val priority: Int,
+        val acquiredAtIso: String,
+        val holderNodeId: String
+    )
+
     private val policies = linkedMapOf(
         "usb.host.otg" to ResourcePolicy("usb.host.otg", AccessPolicy.SERIALIZED, 1, 30),
         "radio.ble_gatt" to ResourcePolicy("radio.ble_gatt", AccessPolicy.SERIALIZED, 1, 30),
@@ -126,6 +267,12 @@ class AndroidResourceArbitrator(
 
     private val leases = linkedMapOf<String, ResourceLease>()
     private val waitQueue = linkedMapOf<String, WaitQueueEntry>()
+    private val federationOwnership = linkedMapOf<String, FederationOwnershipRecord>()
+
+    init {
+        hydrateFromDisk()
+        sweepExpired()
+    }
 
     @Synchronized
     fun setPolicy(
@@ -138,6 +285,7 @@ class AndroidResourceArbitrator(
         val safeWait = defaultWaitTimeoutSeconds.coerceIn(1, 3600)
         val def = ResourcePolicy(resourceKey.trim(), policy, safeMax, safeWait)
         policies[def.resourceKey] = def
+        persistToDisk()
         return def
     }
 
@@ -147,26 +295,65 @@ class AndroidResourceArbitrator(
     }
 
     @Synchronized
+    fun isResourceFenced(resourceKey: String): Boolean {
+        val rec = federationOwnership[resourceKey] ?: return false
+        return !rec.fenceAcknowledged
+    }
+
+    /**
+     * Hardware subsystem explicitly acknowledges that the yielded local hardware handle
+     * (e.g. USB interface claim or BLE GATT session) has been physically closed and released.
+     */
+    @Synchronized
+    fun acknowledgeHardwareFence(resourceKey: String, leaseId: String? = null): Boolean {
+        val rec = federationOwnership[resourceKey] ?: return false
+        if (leaseId != null && rec.fencedLocalLeaseId != null && rec.fencedLocalLeaseId != leaseId) {
+            return false
+        }
+        federationOwnership[resourceKey] = rec.copy(fenceAcknowledged = true)
+        persistToDisk()
+        return true
+    }
+
+    @Synchronized
     fun sweepExpired(): List<ResourceLease> {
         val now = clockMs()
         val affectedResources = linkedSetOf<String>()
+        var mutated = false
 
         for ((id, lease) in leases.entries.toList()) {
             if (lease.state == "active" && lease.expiresAtMs <= now) {
                 leases[id] = lease.copy(state = "expired")
                 affectedResources.add(lease.resourceKey)
+                mutated = true
             }
         }
 
         for (entry in waitQueue.values) {
             if (entry.state == "waiting" && entry.waitExpiresAtMs <= now) {
                 entry.state = "timed_out"
+                mutated = true
+            }
+        }
+
+        // Prune expired remote federation ownership records only if hardware fence is already acknowledged
+        for ((resKey, owner) in federationOwnership.entries.toList()) {
+            if (owner.expiresAtMs <= now && owner.fenceAcknowledged) {
+                federationOwnership.remove(resKey)
+                affectedResources.add(resKey)
+                mutated = true
             }
         }
 
         val promoted = mutableListOf<ResourceLease>()
         for (resKey in affectedResources) {
-            promoteNextQueued(resKey)?.let { promoted.add(it) }
+            promoteNextQueued(resKey)?.let {
+                promoted.add(it)
+                mutated = true
+            }
+        }
+        if (mutated) {
+            persistToDisk()
         }
         return promoted
     }
@@ -179,12 +366,34 @@ class AndroidResourceArbitrator(
         ttlSeconds: Int = 30,
         purpose: String = "hardware_access",
         queueIfBusy: Boolean? = null,
-        waitTimeoutSeconds: Int? = null
+        waitTimeoutSeconds: Int? = null,
+        holderNodeId: String = localNodeId
     ): ArbitrationResult {
         sweepExpired()
         val now = clockMs()
         val policy = getPolicy(resourceKey)
         val safeTtl = ttlSeconds.coerceIn(1, 3600)
+        val safeNodeId = holderNodeId.ifBlank { localNodeId }
+
+        // Fail-safe anti-split-brain fence check: never grant exclusive access while hardware fence is unacknowledged
+        val fedOwner = federationOwnership[resourceKey]
+        if (fedOwner != null && !fedOwner.fenceAcknowledged) {
+            return ArbitrationResult(
+                granted = false,
+                outcome = "rejected",
+                effectivePolicy = policy.policy,
+                reason = "Resource $resourceKey is quarantined in split-brain hardware fence (local lease ${fedOwner.fencedLocalLeaseId} yielded to ${fedOwner.authoritativeNodeId}). Acknowledge physical hardware release before resuming."
+            )
+        }
+        if (fedOwner != null && fedOwner.authoritativeNodeId != localNodeId && fedOwner.expiresAtMs > now && fedOwner.mode == "exclusive") {
+            return ArbitrationResult(
+                granted = false,
+                outcome = "rejected",
+                effectivePolicy = policy.policy,
+                reason = "Authoritative federation ownership for $resourceKey is currently held by verified remote peer ${fedOwner.authoritativeNodeId} (lease ${fedOwner.authoritativeLeaseId})."
+            )
+        }
+
         val active = leases.values.filter { it.resourceKey == resourceKey && it.state == "active" }
 
         if (policy.policy == AccessPolicy.SHARED) {
@@ -193,6 +402,7 @@ class AndroidResourceArbitrator(
                     leaseId = "lease.and.${UUID.randomUUID().toString().substring(0, 8)}",
                     resourceKey = resourceKey,
                     holderSubsystem = holderSubsystem,
+                    holderNodeId = safeNodeId,
                     mode = "shared",
                     priority = priority,
                     state = "active",
@@ -201,6 +411,7 @@ class AndroidResourceArbitrator(
                     purpose = purpose
                 )
                 leases[lease.leaseId] = lease
+                persistToDisk()
                 return ArbitrationResult(
                     granted = true,
                     outcome = "granted",
@@ -222,6 +433,7 @@ class AndroidResourceArbitrator(
                 leaseId = "lease.and.${UUID.randomUUID().toString().substring(0, 8)}",
                 resourceKey = resourceKey,
                 holderSubsystem = holderSubsystem,
+                holderNodeId = safeNodeId,
                 mode = "exclusive",
                 priority = priority,
                 state = "active",
@@ -230,6 +442,7 @@ class AndroidResourceArbitrator(
                 purpose = purpose
             )
             leases[lease.leaseId] = lease
+            persistToDisk()
             return ArbitrationResult(
                 granted = true,
                 outcome = "granted",
@@ -265,6 +478,7 @@ class AndroidResourceArbitrator(
             queueId = "queue.and.${UUID.randomUUID().toString().substring(0, 8)}",
             resourceKey = resourceKey,
             requesterSubsystem = holderSubsystem,
+            holderNodeId = safeNodeId,
             priority = priority,
             ttlSeconds = safeTtl,
             purpose = purpose,
@@ -273,6 +487,7 @@ class AndroidResourceArbitrator(
             state = "waiting"
         )
         waitQueue[entry.queueId] = entry
+        persistToDisk()
         val ordered = waitingForResource(resourceKey)
         val position = ordered.indexOfFirst { it.queueId == entry.queueId } + 1
 
@@ -286,30 +501,124 @@ class AndroidResourceArbitrator(
         )
     }
 
+    /**
+     * Releases a lease ONLY if the caller holds the lease or is an authenticated operator admin.
+     */
     @Synchronized
-    fun releaseLease(leaseId: String): Pair<ResourceLease?, ResourceLease?> {
+    fun releaseLeaseAuthorized(
+        leaseId: String,
+        actorSubsystem: String?,
+        isOperatorAdmin: Boolean = false
+    ): LeaseOperationResult {
         sweepExpired()
-        val existing = leases[leaseId] ?: return null to null
+        val existing = leases[leaseId]
+            ?: return LeaseOperationResult(false, errorCode = "LEASE_NOT_FOUND", message = "Lease $leaseId not found.")
+        if (!isOperatorAdmin && (actorSubsystem.isNullOrBlank() || existing.holderSubsystem != actorSubsystem)) {
+            return LeaseOperationResult(
+                false,
+                errorCode = "UNAUTHORIZED_LEASE_RELEASE",
+                message = "Actor \"${actorSubsystem ?: "anonymous"}\" does not own lease $leaseId (holder=${existing.holderSubsystem})."
+            )
+        }
+        if (existing.state != "active") {
+            return LeaseOperationResult(
+                false,
+                lease = existing,
+                errorCode = "LEASE_NOT_ACTIVE",
+                message = "Lease $leaseId is already in state \"${existing.state}\" and cannot be released."
+            )
+        }
         val released = existing.copy(state = "released")
         leases[leaseId] = released
         val promoted = promoteNextQueued(existing.resourceKey)
-        return released to promoted
+        persistToDisk()
+        return LeaseOperationResult(true, lease = released, promotedLease = promoted, message = "Lease released.")
+    }
+
+    /**
+     * Convenience wrapper for authorized operator releases.
+     */
+    @Synchronized
+    fun releaseLease(leaseId: String): Pair<ResourceLease?, ResourceLease?> {
+        val res = releaseLeaseAuthorized(leaseId, actorSubsystem = null, isOperatorAdmin = true)
+        return res.lease to res.promotedLease
+    }
+
+    /**
+     * Renews an active lease ONLY if it is active (never expired/revoked/yielded),
+     * not quarantined in a hardware fence, and the caller is the owning subsystem or operator admin.
+     */
+    @Synchronized
+    fun renewLeaseAuthorized(
+        leaseId: String,
+        actorSubsystem: String?,
+        ttlSeconds: Int = 30,
+        isOperatorAdmin: Boolean = false
+    ): LeaseOperationResult {
+        sweepExpired()
+        val existing = leases[leaseId]
+            ?: return LeaseOperationResult(false, errorCode = "LEASE_NOT_FOUND", message = "Lease $leaseId not found.")
+        if (!isOperatorAdmin && (actorSubsystem.isNullOrBlank() || existing.holderSubsystem != actorSubsystem)) {
+            return LeaseOperationResult(
+                false,
+                errorCode = "UNAUTHORIZED_LEASE_RENEWAL",
+                message = "Actor \"${actorSubsystem ?: "anonymous"}\" is not authorized to renew lease $leaseId."
+            )
+        }
+        if (existing.state != "active") {
+            return LeaseOperationResult(
+                false,
+                lease = existing,
+                errorCode = "LEASE_NOT_ACTIVE",
+                message = "Lease $leaseId is in state \"${existing.state}\" and cannot be renewed."
+            )
+        }
+        if (isResourceFenced(existing.resourceKey)) {
+            return LeaseOperationResult(
+                false,
+                lease = existing,
+                errorCode = "RESOURCE_FENCED_CONFLICT",
+                message = "Resource ${existing.resourceKey} is in split-brain fence quarantine and cannot be renewed."
+            )
+        }
+        val safeTtl = ttlSeconds.coerceIn(1, 3600)
+        val renewed = existing.copy(expiresAtMs = clockMs() + safeTtl * 1000L)
+        leases[leaseId] = renewed
+        persistToDisk()
+        return LeaseOperationResult(true, lease = renewed, message = "Lease renewed for ${safeTtl}s.")
+    }
+
+    @Synchronized
+    fun cancelQueueEntry(queueId: String): WaitQueueEntry? {
+        sweepExpired()
+        val entry = waitQueue[queueId] ?: return null
+        if (entry.state == "waiting") {
+            entry.state = "cancelled"
+            persistToDisk()
+        }
+        return entry
     }
 
     @Synchronized
     fun revokeSubsystemLeases(subsystem: String): List<ResourceLease> {
         sweepExpired()
         val affected = linkedSetOf<String>()
+        var mutated = false
         for ((id, lease) in leases.entries.toList()) {
             if (lease.holderSubsystem == subsystem && lease.state == "active") {
                 leases[id] = lease.copy(state = "revoked")
                 affected.add(lease.resourceKey)
+                mutated = true
             }
         }
         val promoted = mutableListOf<ResourceLease>()
         for (resKey in affected) {
-            promoteNextQueued(resKey)?.let { promoted.add(it) }
+            promoteNextQueued(resKey)?.let {
+                promoted.add(it)
+                mutated = true
+            }
         }
+        if (mutated) persistToDisk()
         return promoted
     }
 
@@ -320,6 +629,11 @@ class AndroidResourceArbitrator(
     }
 
     private fun promoteNextQueued(resourceKey: String): ResourceLease? {
+        if (isResourceFenced(resourceKey)) return null
+        val fedOwner = federationOwnership[resourceKey]
+        if (fedOwner != null && fedOwner.authoritativeNodeId != localNodeId && fedOwner.expiresAtMs > clockMs()) {
+            return null
+        }
         val active = leases.values.filter { it.resourceKey == resourceKey && it.state == "active" }
         if (active.isNotEmpty()) return null
         val next = waitingForResource(resourceKey).firstOrNull() ?: return null
@@ -329,6 +643,7 @@ class AndroidResourceArbitrator(
             leaseId = "lease.and.${UUID.randomUUID().toString().substring(0, 8)}",
             resourceKey = resourceKey,
             holderSubsystem = next.requesterSubsystem,
+            holderNodeId = next.holderNodeId,
             mode = "exclusive",
             priority = next.priority,
             state = "active",
@@ -341,38 +656,138 @@ class AndroidResourceArbitrator(
     }
 
     /**
-     * Authoritative cross-node arbitration reconciliation:
-     * Prevents duplicate ownership across the federation. If a verified remote peer holds an active
-     * exclusive lease on the same resourceKey with higher priority (or equal priority and
-     * lexicographically smaller nodeId tie-breaker), the local active exclusive lease yields.
+     * Authoritative cross-node arbitration reconciliation using the EXACT canonical
+     * precedence rule shared with SoSC TypeScript Core (`compareLeasePrecedence`):
+     *  1. Higher `priority` wins.
+     *  2. Earlier `acquiredAt` timestamp wins.
+     *  3. Lexicographically smaller `holderNodeId` wins.
+     *  4. Identical `leaseId` is treated as the same ownership record.
+     *  5. Expired, revoked, or yielded leases cannot retain ownership.
+     *
+     * MUST only be called after cryptographic Ed25519 + enrolled-peer verification succeeds.
      */
+    @Synchronized
+    fun reconcileRemoteLeasesDetailed(
+        localNodeId: String,
+        remoteNodeId: String,
+        remoteActiveLeases: JSONArray
+    ): ReconciliationOutcome {
+        sweepExpired()
+        val now = clockMs()
+        val yieldedLeaseIds = mutableListOf<String>()
+        val splitBrainResources = linkedSetOf<String>()
+        var mutated = false
+
+        for (i in 0 until remoteActiveLeases.length()) {
+            val remote = remoteActiveLeases.optJSONObject(i) ?: continue
+            val resKey = remote.optString("resourceKey", "").trim()
+            if (resKey.isEmpty()) continue
+
+            // Expired, revoked, or yielded remote leases cannot claim ownership
+            val remoteState = remote.optString("state", "active")
+            if (remoteState != "active") continue
+            val remoteExpiresAtMs = AndroidPeerTrustStore.parseIsoTimestampMs(remote.optString("expiresAt"))
+            if (remoteExpiresAtMs != null && remoteExpiresAtMs <= now) continue
+
+            val remoteLeaseId = remote.optString("leaseId", "")
+            val remoteMode = remote.optString("mode", "exclusive")
+            val remotePriority = remote.optInt("priority", 50)
+            val remoteAcquiredAt = remote.optString("acquiredAt", "")
+            val remoteAcquiredAtMs = AndroidPeerTrustStore.parseIsoTimestampMs(remoteAcquiredAt) ?: now
+            val remoteHolderNodeId = remote.optString("holderNodeId", "").ifBlank { remoteNodeId }
+
+            val conflictingLocals = leases.entries.filter { (_, localLease) ->
+                localLease.resourceKey == resKey &&
+                    localLease.state == "active" &&
+                    !(remoteLeaseId.isNotEmpty() && localLease.leaseId == remoteLeaseId) &&
+                    (localLease.mode == "exclusive" || remoteMode == "exclusive")
+            }
+
+            if (conflictingLocals.isEmpty() && remoteMode == "exclusive") {
+                // Record verified remote ownership so local subsystems do not blindly acquire during active remote lease
+                federationOwnership[resKey] = FederationOwnershipRecord(
+                    resourceKey = resKey,
+                    authoritativeNodeId = remoteHolderNodeId,
+                    authoritativeLeaseId = remoteLeaseId.ifBlank { "remote.$remoteNodeId" },
+                    mode = remoteMode,
+                    priority = remotePriority,
+                    acquiredAtMs = remoteAcquiredAtMs,
+                    expiresAtMs = remoteExpiresAtMs ?: (now + 60_000L),
+                    verifiedAtMs = now,
+                    splitBrainDetected = false,
+                    fencedLocalLeaseId = null,
+                    fenceAcknowledged = true
+                )
+                mutated = true
+                continue
+            }
+
+            for ((id, localLease) in conflictingLocals) {
+                splitBrainResources.add(resKey)
+                val cmp = compareLeasePrecedence(
+                    PrecedenceKey(
+                        priority = localLease.priority,
+                        acquiredAtIso = localLease.acquiredAtIso(),
+                        holderNodeId = localLease.holderNodeId.ifBlank { localNodeId }
+                    ),
+                    PrecedenceKey(
+                        priority = remotePriority,
+                        acquiredAtIso = remoteAcquiredAt,
+                        holderNodeId = remoteHolderNodeId
+                    )
+                )
+
+                if (cmp < 0) {
+                    // Remote peer wins deterministically: yield local lease & enforce hardware fence quarantine
+                    leases[id] = localLease.copy(state = "yielded_remote_conflict")
+                    yieldedLeaseIds.add(id)
+                    federationOwnership[resKey] = FederationOwnershipRecord(
+                        resourceKey = resKey,
+                        authoritativeNodeId = remoteHolderNodeId,
+                        authoritativeLeaseId = remoteLeaseId.ifBlank { "remote.$remoteNodeId" },
+                        mode = remoteMode,
+                        priority = remotePriority,
+                        acquiredAtMs = remoteAcquiredAtMs,
+                        expiresAtMs = remoteExpiresAtMs ?: (now + 60_000L),
+                        verifiedAtMs = now,
+                        splitBrainDetected = true,
+                        fencedLocalLeaseId = localLease.leaseId,
+                        fenceAcknowledged = false
+                    )
+                    mutated = true
+                } else {
+                    // Local node wins deterministically; record split-brain detection transparently
+                    federationOwnership[resKey] = FederationOwnershipRecord(
+                        resourceKey = resKey,
+                        authoritativeNodeId = localLease.holderNodeId.ifBlank { localNodeId },
+                        authoritativeLeaseId = localLease.leaseId,
+                        mode = localLease.mode,
+                        priority = localLease.priority,
+                        acquiredAtMs = localLease.acquiredAtMs,
+                        expiresAtMs = localLease.expiresAtMs,
+                        verifiedAtMs = now,
+                        splitBrainDetected = true,
+                        fencedLocalLeaseId = null,
+                        fenceAcknowledged = true
+                    )
+                    mutated = true
+                }
+            }
+        }
+
+        if (mutated) {
+            persistToDisk()
+        }
+        return ReconciliationOutcome(yieldedLeaseIds, splitBrainResources.toList())
+    }
+
     @Synchronized
     fun reconcileRemoteLeases(
         localNodeId: String,
         remoteNodeId: String,
         remoteActiveLeases: JSONArray
     ): List<String> {
-        sweepExpired()
-        val yieldedLeaseIds = mutableListOf<String>()
-        for (i in 0 until remoteActiveLeases.length()) {
-            val remote = remoteActiveLeases.optJSONObject(i) ?: continue
-            if (remote.optString("mode", "exclusive") != "exclusive") continue
-            val resKey = remote.optString("resourceKey", "").trim()
-            if (resKey.isEmpty()) continue
-            val remotePriority = remote.optInt("priority", 50)
-
-            for ((id, localLease) in leases.entries.toList()) {
-                if (localLease.resourceKey != resKey || localLease.state != "active") continue
-                if (localLease.mode != "exclusive") continue
-                val remoteWins = remotePriority > localLease.priority ||
-                    (remotePriority == localLease.priority && remoteNodeId < localNodeId)
-                if (remoteWins) {
-                    leases[id] = localLease.copy(state = "yielded_remote_conflict")
-                    yieldedLeaseIds.add(id)
-                }
-            }
-        }
-        return yieldedLeaseIds
+        return reconcileRemoteLeasesDetailed(localNodeId, remoteNodeId, remoteActiveLeases).yieldedLeaseIds
     }
 
     @Synchronized
@@ -386,11 +801,12 @@ class AndroidResourceArbitrator(
     @Synchronized
     fun getContendedResourcesJson(): JSONArray {
         sweepExpired()
-        val contended = waitQueue.values
-            .filter { it.state == "waiting" }
-            .map { it.resourceKey }
-            .distinct()
-        return JSONArray(contended)
+        val contended = linkedSetOf<String>()
+        waitQueue.values.filter { it.state == "waiting" }.forEach { contended.add(it.resourceKey) }
+        federationOwnership.values.filter { !it.fenceAcknowledged || it.splitBrainDetected }.forEach {
+            contended.add(it.resourceKey)
+        }
+        return JSONArray(contended.toList())
     }
 
     @Synchronized
@@ -402,10 +818,108 @@ class AndroidResourceArbitrator(
         leases.values.forEach { leasesArr.put(it.toJson()) }
         val queueArr = JSONArray()
         waitQueue.values.forEach { queueArr.put(it.toJson()) }
+        val fedArr = JSONArray()
+        federationOwnership.values.forEach { fedArr.put(it.toJson()) }
 
         return JSONObject()
             .put("policies", policiesArr)
             .put("leases", leasesArr)
             .put("waitQueue", queueArr)
+            .put("federationOwnership", fedArr)
+    }
+
+    private fun hydrateFromDisk() {
+        val file = storageFile ?: return
+        val backup = File(file.parentFile, "${file.name}.bak")
+        val loadedRoot = readValidJsonObject(file) ?: readValidJsonObject(backup) ?: return
+
+        loadedRoot.optJSONArray("policies")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val pol = ResourcePolicy.fromJson(arr.getJSONObject(i))
+                policies[pol.resourceKey] = pol
+            }
+        }
+        loadedRoot.optJSONArray("leases")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val lease = ResourceLease.fromJson(arr.getJSONObject(i), localNodeId)
+                leases[lease.leaseId] = lease
+            }
+        }
+        loadedRoot.optJSONArray("waitQueue")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val entry = WaitQueueEntry.fromJson(arr.getJSONObject(i), localNodeId)
+                waitQueue[entry.queueId] = entry
+            }
+        }
+        loadedRoot.optJSONArray("federationOwnership")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val rec = FederationOwnershipRecord.fromJson(arr.getJSONObject(i))
+                federationOwnership[rec.resourceKey] = rec
+            }
+        }
+    }
+
+    private fun readValidJsonObject(file: File): JSONObject? {
+        if (!file.exists() || !file.isFile) return null
+        return try {
+            JSONObject(file.readText(Charsets.UTF_8))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun persistToDisk() {
+        val file = storageFile ?: return
+        val policiesArr = JSONArray()
+        policies.values.forEach { policiesArr.put(it.toJson()) }
+        val leasesArr = JSONArray()
+        leases.values.forEach { leasesArr.put(it.toJson()) }
+        val queueArr = JSONArray()
+        waitQueue.values.forEach { queueArr.put(it.toJson()) }
+        val fedArr = JSONArray()
+        federationOwnership.values.forEach { fedArr.put(it.toJson()) }
+
+        val snapshot = JSONObject()
+            .put("version", 2)
+            .put("updatedAt", Instant.ofEpochMilli(clockMs()).toString())
+            .put("policies", policiesArr)
+            .put("leases", leasesArr)
+            .put("waitQueue", queueArr)
+            .put("federationOwnership", fedArr)
+
+        val serialized = snapshot.toString(2)
+        // Preserve previous valid state in .bak before atomic replacement to survive interrupted writes
+        if (file.exists() && readValidJsonObject(file) != null) {
+            val bak = File(file.parentFile, "${file.name}.bak")
+            AndroidPeerTrustStore.writeAtomically(bak, file.readText(Charsets.UTF_8), ownerOnly = true)
+        }
+        AndroidPeerTrustStore.writeAtomically(file, serialized, ownerOnly = true)
+    }
+
+    companion object {
+        /**
+         * Canonical UDCA v1.1 Cross-Node Lease Precedence Specification
+         * (byte-for-byte identical to `src/core/udca/coordination.ts::compareLeasePrecedence`):
+         *
+         * Returns > 0 if [a] wins, < 0 if [b] wins, 0 if identical.
+         *  1. Higher `priority` wins (`a.priority - b.priority`).
+         *  2. Earlier `acquiredAt` timestamp wins (`tB - tA`, positive means `a` wins).
+         *  3. Lexicographically smaller `holderNodeId` wins (`a.holderNodeId < b.holderNodeId ? 1 : -1`).
+         */
+        fun compareLeasePrecedence(a: PrecedenceKey, b: PrecedenceKey): Int {
+            if (a.priority != b.priority) {
+                return a.priority - b.priority
+            }
+            val tA = AndroidPeerTrustStore.parseIsoTimestampMs(a.acquiredAtIso)
+            val tB = AndroidPeerTrustStore.parseIsoTimestampMs(b.acquiredAtIso)
+            if (tA != null && tB != null && tA != tB) {
+                return if (tA < tB) 1 else -1
+            }
+            val cmpId = a.holderNodeId.compareTo(b.holderNodeId)
+            if (cmpId != 0) {
+                return if (cmpId < 0) 1 else -1
+            }
+            return 0
+        }
     }
 }

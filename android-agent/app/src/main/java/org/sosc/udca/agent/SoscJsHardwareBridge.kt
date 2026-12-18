@@ -1,15 +1,19 @@
 package org.sosc.udca.agent
 
 import android.webkit.JavascriptInterface
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * WebView JavaScript bridge (`window.SoSCNativeAndroid`) exposing live Android hardware
- * capabilities and the device's Ed25519 UDCA v1.1 node manifest/state to the SoSC Console.
+ * capabilities, Ed25519 UDCA v1.1 node manifest/state, enrolled peer management,
+ * and durable hardware resource arbitration to the local SoSC Console.
  */
 class SoscJsHardwareBridge(
     private val identity: NodeIdentityManager,
     private val hardwareInspector: HardwareCapabilityInspector,
     private val resourceArbitrator: AndroidResourceArbitrator,
+    private val peerTrustStore: AndroidPeerTrustStore,
     private val localServerPort: Int
 ) {
     @JavascriptInterface
@@ -30,7 +34,8 @@ class SoscJsHardwareBridge(
         return identity.buildSignedStateSnapshot(
             hw,
             resourceArbitrator.getActiveLeasesJson(),
-            resourceArbitrator.getContendedResourcesJson()
+            resourceArbitrator.getContendedResourcesJson(),
+            peerTrustStore.listPeerIdsJson()
         ).toString()
     }
 
@@ -42,6 +47,23 @@ class SoscJsHardwareBridge(
     @JavascriptInterface
     fun getResourceArbitrationStateJson(): String {
         return resourceArbitrator.exportStateJson().toString()
+    }
+
+    @JavascriptInterface
+    fun listEnrolledPeersJson(): String {
+        val arr = JSONArray()
+        peerTrustStore.listPeers().forEach { arr.put(it.toJson()) }
+        return arr.toString()
+    }
+
+    @JavascriptInterface
+    fun enrollVerifiedPeerManifestJson(manifestJson: String): String {
+        return try {
+            val enrolled = peerTrustStore.enrollVerifiedPeer(JSONObject(manifestJson), identity.nodeId)
+            JSONObject().put("enrolled", true).put("peer", enrolled.toJson()).toString()
+        } catch (e: Exception) {
+            JSONObject().put("enrolled", false).put("error", e.message ?: "Enrollment failed").toString()
+        }
     }
 
     @JavascriptInterface
@@ -57,16 +79,30 @@ class SoscJsHardwareBridge(
             holderSubsystem = holderSubsystem,
             priority = priority,
             ttlSeconds = ttlSeconds,
-            purpose = purpose
+            purpose = purpose,
+            holderNodeId = identity.nodeId
         ).toJson().toString()
     }
 
     @JavascriptInterface
-    fun releaseHardwareLeaseJson(leaseId: String): String {
-        val (released, promoted) = resourceArbitrator.releaseLease(leaseId)
-        val obj = org.json.JSONObject()
-        if (released != null) obj.put("released", released.toJson())
-        if (promoted != null) obj.put("promotedLease", promoted.toJson())
+    fun releaseHardwareLeaseJson(leaseId: String, actorSubsystem: String): String {
+        val res = resourceArbitrator.releaseLeaseAuthorized(
+            leaseId = leaseId,
+            actorSubsystem = actorSubsystem.ifBlank { null },
+            isOperatorAdmin = false
+        )
+        val obj = JSONObject()
+            .put("allowed", res.allowed)
+            .put("message", res.message)
+        if (res.lease != null) obj.put("released", res.lease.toJson())
+        if (res.promotedLease != null) obj.put("promotedLease", res.promotedLease.toJson())
+        if (res.errorCode != null) obj.put("errorCode", res.errorCode)
         return obj.toString()
+    }
+
+    @JavascriptInterface
+    fun acknowledgeHardwareFenceJson(resourceKey: String, leaseId: String): String {
+        val ok = resourceArbitrator.acknowledgeHardwareFence(resourceKey, leaseId.ifBlank { null })
+        return JSONObject().put("acknowledged", ok).put("resourceKey", resourceKey).toString()
     }
 }

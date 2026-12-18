@@ -22,6 +22,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var identity: NodeIdentityManager
     private lateinit var hardwareInspector: HardwareCapabilityInspector
+    private lateinit var peerTrustStore: AndroidPeerTrustStore
     private lateinit var resourceArbitrator: AndroidResourceArbitrator
     private lateinit var localNodeServer: UdcaLocalNodeServer
     private lateinit var webView: WebView
@@ -42,8 +43,18 @@ class MainActivity : AppCompatActivity() {
 
         identity = NodeIdentityManager(applicationContext)
         hardwareInspector = HardwareCapabilityInspector(applicationContext)
-        resourceArbitrator = AndroidResourceArbitrator()
-        localNodeServer = UdcaLocalNodeServer(localPort, identity, hardwareInspector, resourceArbitrator)
+        peerTrustStore = AndroidPeerTrustStore(applicationContext)
+        resourceArbitrator = AndroidResourceArbitrator(
+            localNodeId = identity.nodeId,
+            storageFile = java.io.File(applicationContext.filesDir, "udca_arbitration_state.json")
+        )
+        localNodeServer = UdcaLocalNodeServer(
+            localPort,
+            identity,
+            hardwareInspector,
+            resourceArbitrator,
+            peerTrustStore
+        )
         localNodeServer.start()
 
         val prefs = getSharedPreferences("sosc_agent_prefs", Context.MODE_PRIVATE)
@@ -114,7 +125,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             addJavascriptInterface(
-                SoscJsHardwareBridge(identity, hardwareInspector, resourceArbitrator, localPort),
+                SoscJsHardwareBridge(identity, hardwareInspector, resourceArbitrator, peerTrustStore, localPort),
                 "SoSCNativeAndroid"
             )
         }

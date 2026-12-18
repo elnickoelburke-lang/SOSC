@@ -485,7 +485,14 @@ export class DistributedCoordinator {
 
     // 4. Cross-Node Resource Lease Contention Arbitration (Federation + Arbitration Integration!)
     const localActiveLeases = this.arbitrator.listLeases(false);
+    const nowMs = Date.now();
     for (const remoteLease of snapshot.payload.activeLeases) {
+      // Rule 5: Expired remote leases cannot retain or claim authoritative ownership
+      const remoteExpMs = Date.parse(remoteLease.expiresAt);
+      if (!Number.isNaN(remoteExpMs) && remoteExpMs <= nowMs) {
+        continue;
+      }
+
       const conflictingLocals = localActiveLeases.filter(
         (localLease) =>
           localLease.status === 'active' &&
@@ -522,11 +529,12 @@ export class DistributedCoordinator {
               kind: 'lease_conflict_arbitrated',
               severity: 'action_taken',
               sourceNodeId: peerNodeId,
-              summary: `Cross-node conflict on "${remoteLease.resourceKey}": yielded local lease ${localLease.leaseId} (p=${localLease.priority}) to peer ${peerNodeId} lease ${remoteLease.leaseId} (p=${remoteLease.priority}).`,
+              summary: `Split-brain conflict on "${remoteLease.resourceKey}": yielded local lease ${localLease.leaseId} (p=${localLease.priority}) to peer ${peerNodeId} lease ${remoteLease.leaseId} (p=${remoteLease.priority}).`,
               affectedResources: [remoteLease.resourceKey],
               affectedCapabilities: [],
               autonomousActionTaken: `Autonomously preempted local lease ${localLease.leaseId} so federation converges on ${peerNodeId}.`,
               details: {
+                splitBrainDetected: true,
                 resourceKey: remoteLease.resourceKey,
                 winnerNodeId: peerNodeId,
                 winnerLeaseId: remoteLease.leaseId,
