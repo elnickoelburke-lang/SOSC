@@ -25,6 +25,12 @@ import { OrchestrationEngine, ORCHESTRATOR_SYSTEM_ID } from './orchestration/eng
 import { CapabilityRegistry } from './registry/registry.js';
 import { SecurityEngine } from './security/engine.js';
 import { MemoryStorageAdapter, StorageAdapter } from './storage/storage.js';
+import { ResourceArbitrator } from './udca/arbitrator.js';
+import { NATIVE_AGENT_SPECIFICATIONS, runUdcaConformanceSuite } from './udca/conformance.js';
+import { DISCOVERY_ADAPTER_CATALOG, PeerFederationManager } from './udca/federation.js';
+import { UniversalNodeIdentityManager } from './udca/identity.js';
+import { CapabilityNegotiator } from './udca/negotiator.js';
+import { SignedUdcaNodeManifest, UDCA_SPEC_VERSION } from './udca/types.js';
 import { USIC_CURRENT_VERSION } from './usic/types.js';
 
 export interface PlatformSettings {
@@ -51,6 +57,10 @@ export class SoSCPlatform {
   readonly security: SecurityEngine;
   readonly orchestration: OrchestrationEngine;
   readonly hybrid: HybridCoordinator;
+  readonly nodeIdentity: UniversalNodeIdentityManager;
+  readonly negotiator: CapabilityNegotiator;
+  readonly arbitrator: ResourceArbitrator;
+  readonly federation: PeerFederationManager;
   readonly workspaceRoot: string;
 
   private readonly tcpTransport = new TcpSocketTransport();
@@ -84,6 +94,12 @@ export class SoSCPlatform {
       this.storage
     );
     this.hybrid = new HybridCoordinator(this.storage);
+    this.nodeIdentity = new UniversalNodeIdentityManager(this.storage);
+    this.negotiator = new CapabilityNegotiator(this.registry, this.bus, this.security, this.storage);
+    this.arbitrator = new ResourceArbitrator(this.storage);
+    this.federation = new PeerFederationManager(this.storage, (count) => {
+      this.hybrid.setVerifiedPeerCount(count);
+    });
 
     // Register genuine active OSI transports across Layer 4 and Layer 7
     this.bus.registerTransport(new InProcessBusTransport());
@@ -103,6 +119,10 @@ export class SoSCPlatform {
     await this.orchestration.hydrate();
     await this.connectors.hydrate();
     await this.hybrid.hydrate();
+    await this.nodeIdentity.initialize();
+    await this.negotiator.hydrate();
+    await this.arbitrator.hydrate();
+    await this.federation.hydrate();
 
     // Provision core orchestrator cryptographic identity and active session
     const { issuedSecret } = await this.security.registerIdentity(
@@ -709,6 +729,48 @@ export class SoSCPlatform {
     };
   }
 
+  getSignedNodeManifest(): SignedUdcaNodeManifest {
+    const activeTransports = this.bus
+      .getLiveTransportCatalog()
+      .filter((t) => t.status === 'active_bus_transport')
+      .map((t) => t.protocol);
+    return this.nodeIdentity.buildSignedManifest({
+      supportedTransports: activeTransports,
+      supportedEncodings: ['json', 'gzip+json'],
+      registeredSystemCount: this.registry.listSystems(false).length,
+      registeredCapabilityIds: this.registry.listCapabilities().map((c) => c.capability.capabilityId),
+    });
+  }
+
+  getUdcaSnapshot() {
+    const manifest = this.getSignedNodeManifest();
+    const peers = this.federation.listPeers();
+    const leases = this.arbitrator.listLeases(true);
+    return {
+      architecture: 'SoSC Universal Distributed Coordination Architecture (UDCA)',
+      udcaVersion: UDCA_SPEC_VERSION,
+      localNode: manifest,
+      peers,
+      verifiedPeerCount: this.federation.getVerifiedPeerCount(),
+      negotiations: this.negotiator.listNegotiations(50),
+      leases,
+      activeLeasesCount: leases.filter((l) => l.status === 'active').length,
+      discoveryAdapters: DISCOVERY_ADAPTER_CATALOG,
+      nativeAgentSpecs: NATIVE_AGENT_SPECIFICATIONS,
+    };
+  }
+
+  async runUdcaConformance() {
+    return runUdcaConformanceSuite({
+      identity: this.nodeIdentity,
+      registry: this.registry,
+      bus: this.bus,
+      security: this.security,
+      negotiator: this.negotiator,
+      arbitrator: this.arbitrator,
+    });
+  }
+
   getDeveloperDocs() {
     return getDeveloperDocumentation();
   }
@@ -739,3 +801,9 @@ export * from './orchestration/engine.js';
 export * from './hybrid/types.js';
 export * from './hybrid/coordinator.js';
 export * from './storage/storage.js';
+export * from './udca/types.js';
+export * from './udca/identity.js';
+export * from './udca/negotiator.js';
+export * from './udca/arbitrator.js';
+export * from './udca/federation.js';
+export * from './udca/conformance.js';

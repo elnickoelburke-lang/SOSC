@@ -6,6 +6,7 @@ import {
   Database,
   Layers,
   MessageSquareShare,
+  Network,
   Plug,
   Settings,
   ShieldCheck,
@@ -30,6 +31,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'communication', label: 'Communication Centre', group: 'Infrastructure', icon: MessageSquareShare },
   { id: 'security', label: 'Security and Trust', group: 'Infrastructure', icon: ShieldCheck },
   { id: 'orchestration', label: 'Orchestration Centre', group: 'Infrastructure', icon: Cpu },
+  { id: 'udca', label: 'UDCA Federation', group: 'Infrastructure', icon: Network },
   { id: 'developer', label: 'Developer Environment', group: 'Platform', icon: Code2 },
   { id: 'settings', label: 'Settings', group: 'Platform', icon: Settings },
 ];
@@ -102,12 +104,12 @@ export function Sidebar({ active, onSelect, mobileOpen, onCloseMobile, operation
       <div className="px-5 py-3.5 border-t border-slate-200 bg-white text-xs text-slate-500 space-y-1">
         <div className="flex items-center justify-between">
           <span>Specification</span>
-          <span className="font-mono text-slate-800">UIF v1.0</span>
+          <span className="font-mono text-slate-800">UIF / UDCA v1.0</span>
         </div>
         <div className="flex items-center justify-between">
           <span>Coordination</span>
           <span className={`font-mono ${operationalMode === 'local_fallback' ? 'text-amber-700' : 'text-slate-800'}`}>
-            {operationalMode === 'local_fallback' ? 'Local fallback' : 'Hybrid active'}
+            {operationalMode === 'local_fallback' ? 'Local fallback' : 'Active'}
           </span>
         </div>
       </div>

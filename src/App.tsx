@@ -13,6 +13,7 @@ import { OverviewView } from './client/views/OverviewView';
 import { RegistryView } from './client/views/RegistryView';
 import { SecurityView } from './client/views/SecurityView';
 import { SettingsView } from './client/views/SettingsView';
+import { UdcaView } from './client/views/UdcaView';
 
 export default function App() {
   const [active, setActive] = useState<NavSectionId>('overview');
@@ -32,6 +33,7 @@ export default function App() {
   const [orchestrationData, setOrchestrationData] = useState<any>(null);
   const [developerData, setDeveloperData] = useState<any>(null);
   const [settingsData, setSettingsData] = useState<any>(null);
+  const [udcaData, setUdcaData] = useState<any>(null);
 
   const refreshAll = useCallback(async () => {
     setRefreshing(true);
@@ -49,6 +51,7 @@ export default function App() {
         orchRes,
         devRes,
         setRes,
+        udcaRes,
       ] = await Promise.all([
         soscApi.getAuthStatus(),
         soscApi.getOverview(),
@@ -61,6 +64,7 @@ export default function App() {
         soscApi.getOrchestration(),
         soscApi.getDeveloperDocs(),
         soscApi.getSettings(),
+        soscApi.getUdcaOverview(),
       ]);
 
       setAuthStatus(authRes);
@@ -74,6 +78,7 @@ export default function App() {
       setOrchestrationData(orchRes);
       setDeveloperData(devRes);
       setSettingsData(setRes);
+      setUdcaData(udcaRes);
     } catch (err) {
       setLoadError((err as Error).message);
     } finally {
@@ -158,6 +163,10 @@ export default function App() {
 
           {active === 'orchestration' ? (
             <OrchestrationView data={orchestrationData} systems={systems} onRefresh={refreshAll} />
+          ) : null}
+
+          {active === 'udca' ? (
+            <UdcaView data={udcaData} systems={systems} onRefresh={refreshAll} />
           ) : null}
 
           {active === 'developer' ? (

@@ -13,6 +13,7 @@ export type NavSectionId =
   | 'communication'
   | 'security'
   | 'orchestration'
+  | 'udca'
   | 'developer'
   | 'settings';
 
@@ -271,5 +272,60 @@ export const soscApi = {
     apiRequest<any>('/hybrid/mode', {
       method: 'POST',
       body: JSON.stringify({ localOnly }),
+    }),
+
+  getUdcaOverview: () => apiRequest<any>('/udca/overview'),
+  getUdcaNodeManifest: () => apiRequest<any>('/udca/node-manifest'),
+  probeUdcaPeer: (endpointUrl: string) =>
+    apiRequest<any>('/udca/peers/probe', {
+      method: 'POST',
+      body: JSON.stringify({ endpointUrl }),
+    }),
+  registerUdcaPeer: (body: {
+    manifest: unknown;
+    endpointUrl?: string;
+    rttMs?: number | null;
+    discoveryMethod?: string;
+  }) =>
+    apiRequest<any>('/udca/peers/register', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  removeUdcaPeer: (nodeId: string) =>
+    apiRequest<any>(`/udca/peers/${encodeURIComponent(nodeId)}`, { method: 'DELETE' }),
+  negotiateUdcaCapabilities: (body: {
+    initiatorSystemId: string;
+    targetSystemId: string;
+    requiredCapabilities: string[];
+    optionalCapabilities?: string[];
+    requireVerifiedCapabilities?: boolean;
+  }) =>
+    apiRequest<any>('/udca/negotiate', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  requestUdcaLease: (body: {
+    resourceKey: string;
+    ownerSystemId: string;
+    requesterSystemId: string;
+    mode: 'exclusive' | 'shared';
+    priority?: number;
+    ttlSeconds?: number;
+    purpose: string;
+    allowPreemption?: boolean;
+  }) =>
+    apiRequest<any>('/udca/leases', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  releaseUdcaLease: (leaseId: string) =>
+    apiRequest<any>(`/udca/leases/${encodeURIComponent(leaseId)}/release`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  runUdcaConformance: () =>
+    apiRequest<any>('/udca/conformance/run', {
+      method: 'POST',
+      body: '{}',
     }),
 };

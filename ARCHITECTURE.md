@@ -46,11 +46,22 @@ SoSC is a modular, vendor-independent Systems-of-Systems Coordination platform i
 
 8. **Domain 7 — Distributed & Hybrid Coordination (`src/core/hybrid/`)**
    - *Dependencies*: `storage`.
-   - *Responsibility*: Persistent single-node hybrid vs. local-standalone operating mode (`hybrid` / `local_fallback`), preserving local subsystem operation, persisted offline mutation queueing, and honest single-node local queue reconciliation (`scope: 'single_node_local_queue'`, `peerNodesCount: 0`).
+   - *Responsibility*: Persistent hybrid vs. local-standalone operating mode (`hybrid` / `local_fallback`), preserving autonomous local subsystem operation during connectivity loss, persisted offline mutation queueing, local reconciliation, and synchronized `peerNodesCount` driven strictly by Ed25519-verified UDCA peer nodes (`0` when no remote peers are federated).
 
 9. **Domain 8 — Developer Integration Framework (`src/core/developer/`)**
    - *Dependencies*: Domains 1, 2, 4.
    - *Responsibility*: Machine-readable SDK lifecycle documentation, compatibility guidance, and reference third-party adapter examples (`ExternalTextProcessorConnector`) requiring zero core modifications.
 
-10. **Backend HTTP API (`src/server/`, `server.ts`) & Frontend Console (`src/client/`, `src/App.tsx`)**
-    - *Dependencies*: Backend wraps `SoSCPlatform` behind `/api/v1/*` with verified operator authentication (`OperatorSessionGuard` supporting `SOSC_OPERATOR_PASSCODE` or an atomic one-time first-run `scrypt` password claim, rate limiting, and audit logging; Bearer tokens held strictly in JS memory, never `localStorage`). Frontend renders live `/api/v1/*` state or explicitly reports `Not available` / empty state with zero simulated data.
+10. **UDCA v1.0 — Universal Distributed Coordination Architecture (`src/core/udca/`)**
+    - *Dependencies*: Domains 1–7, `storage`, Node `crypto`, `os`.
+    - *Core Principles*: Hardware independence (zero OS/manufacturer assumptions across `mobile`, `computing`, `embedded`, `infrastructure`, `communications`, and `specialised_hardware`), distributed autonomy, and independent execution verification (advertising a capability never proves execution readiness).
+    - *Modules*:
+      - **Universal Node Identity (`identity.ts`)**: Persistent Ed25519 keypair (`udca:node:<sha256-prefix>`) stored via `StorageAdapter`, canonical JSON serialization, and cryptographic `SignedUdcaNodeManifest` signing & verification.
+      - **Capability Negotiation & Graceful Degradation (`negotiator.ts`)**: SemVer protocol compatibility negotiation, active OSI transport and Layer 6 encoding selection, `SecurityEngine` trust/grant verification, independent `executionValidated` enforcement (`requireVerifiedCapabilities`), and explicit `GracefulDegradationEntry` plans when optional capabilities are unavailable.
+      - **Resource Arbitration (`arbitrator.ts`)**: Distributed resource ownership tracking with `exclusive` and `shared` leases, contention detection, optional higher-priority preemption, explicit release, and automatic TTL expiration sweeping.
+      - **Peer Federation & Discovery Catalog (`federation.ts`)**: SSRF-hardened remote `/api/v1/udca/node-manifest` probing (`safeOutboundFetch`), Ed25519 peer manifest enrollment with self-peering and incompatible-major rejection, and an honest runtime discovery adapter catalog distinguishing live adapters (`active_live`) from unattached hardware radios/buses (`not_available`).
+      - **Native Agent Specifications & Live Conformance (`conformance.ts`)**: Cross-ecosystem native agent contracts (honestly reporting `active_host_runtime` vs `specification_only_no_device_attached`) and a deterministic 7-check live conformance runner reporting `pass`, `fail`, or `not_available` with zero fabricated results.
+
+11. **Backend HTTP API (`src/server/`, `server.ts`) & Frontend Console (`src/client/`, `src/App.tsx`)**
+    - *Dependencies*: Backend wraps `SoSCPlatform` behind `/api/v1/*` (including `/api/v1/udca/*`) with verified operator authentication (`OperatorSessionGuard` supporting `SOSC_OPERATOR_PASSCODE` or an atomic one-time first-run `scrypt` password claim, rate limiting, and audit logging; Bearer tokens held strictly in JS memory, never `localStorage`). Frontend renders live `/api/v1/*` state — including the **UDCA Federation** console — or explicitly reports `Not available` / empty state with zero simulated data.
+

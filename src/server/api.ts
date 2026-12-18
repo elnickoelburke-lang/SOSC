@@ -608,5 +608,212 @@ export function createApiRouter(
     }
   });
 
+  // 11. UDCA — UNIVERSAL DISTRIBUTED COORDINATION ARCHITECTURE
+  router.get('/udca/node-manifest', (_req, res) => {
+    try {
+      res.json(platform.getSignedNodeManifest());
+    } catch (err) {
+      sendError(res, 500, 'UDCA_MANIFEST_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/udca/overview', (_req, res) => {
+    try {
+      res.json(platform.getUdcaSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'UDCA_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udca/peers/probe', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const endpointUrl = typeof req.body?.endpointUrl === 'string' ? req.body.endpointUrl.trim() : '';
+      if (!endpointUrl) {
+        sendError(res, 400, 'INVALID_ENDPOINT', 'endpointUrl is required.');
+        return;
+      }
+      const activeTransports = platform.bus
+        .getLiveTransportCatalog()
+        .filter((t) => t.status === 'active_bus_transport')
+        .map((t) => t.protocol);
+      const probe = await platform.federation.probeRemotePeer(
+        endpointUrl,
+        platform.nodeIdentity.getNodeId(),
+        activeTransports
+      );
+      res.json(probe);
+    } catch (err) {
+      sendError(res, 400, 'UDCA_PEER_PROBE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udca/peers/register', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const { manifest, endpointUrl, rttMs, discoveryMethod } = req.body ?? {};
+      const activeTransports = platform.bus
+        .getLiveTransportCatalog()
+        .filter((t) => t.status === 'active_bus_transport')
+        .map((t) => t.protocol);
+      const registered = await platform.federation.registerVerifiedPeer({
+        manifest,
+        localNodeId: platform.nodeIdentity.getNodeId(),
+        localTransports: activeTransports,
+        endpointUrl: typeof endpointUrl === 'string' && endpointUrl.trim() ? endpointUrl.trim() : undefined,
+        rttMs: typeof rttMs === 'number' ? rttMs : null,
+        discoveryMethod:
+          discoveryMethod === 'http_manifest_probe' || discoveryMethod === 'udp_lan_beacon'
+            ? discoveryMethod
+            : 'direct_signed_manifest',
+      });
+      await platform.security.recordAudit({
+        category: 'hybrid_event',
+        actorId: getOperatorId(req),
+        action: 'udca_peer_registered',
+        targetSystemId: registered.nodeId,
+        outcome: 'allowed',
+        details: {
+          negotiatedProtocolVersion: registered.negotiatedProtocolVersion,
+          compatibleTransports: registered.compatibleTransports,
+        },
+      });
+      res.status(201).json(registered);
+    } catch (err) {
+      sendError(res, 400, 'UDCA_PEER_REGISTER_ERROR', (err as Error).message);
+    }
+  });
+
+  router.delete('/udca/peers/:nodeId', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const nodeId = String(req.params.nodeId);
+      const removed = await platform.federation.removePeer(nodeId);
+      if (!removed) {
+        sendError(res, 404, 'PEER_NOT_FOUND', `Peer "${nodeId}" not found.`);
+        return;
+      }
+      await platform.security.recordAudit({
+        category: 'hybrid_event',
+        actorId: getOperatorId(req),
+        action: 'udca_peer_removed',
+        targetSystemId: nodeId,
+        outcome: 'recorded',
+        details: { verifiedPeerCount: platform.federation.getVerifiedPeerCount() },
+      });
+      res.json({ removed: true, nodeId });
+    } catch (err) {
+      sendError(res, 400, 'UDCA_PEER_REMOVE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udca/negotiate', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const {
+        initiatorSystemId,
+        targetSystemId,
+        requiredCapabilities,
+        optionalCapabilities,
+        preferredTransports,
+        preferredEncodings,
+        supportedContractVersions,
+        requireVerifiedCapabilities,
+      } = req.body ?? {};
+      if (typeof initiatorSystemId !== 'string' || typeof targetSystemId !== 'string' || !Array.isArray(requiredCapabilities)) {
+        sendError(res, 400, 'INVALID_NEGOTIATION_REQUEST', 'initiatorSystemId, targetSystemId, and requiredCapabilities[] are required.');
+        return;
+      }
+      const result = await platform.negotiator.negotiate({
+        initiatorSystemId,
+        targetSystemId,
+        requiredCapabilities: requiredCapabilities.map(String),
+        optionalCapabilities: Array.isArray(optionalCapabilities) ? optionalCapabilities.map(String) : [],
+        preferredTransports: Array.isArray(preferredTransports) ? preferredTransports : undefined,
+        preferredEncodings: Array.isArray(preferredEncodings) ? preferredEncodings : undefined,
+        supportedContractVersions: Array.isArray(supportedContractVersions) ? supportedContractVersions.map(String) : undefined,
+        requireVerifiedCapabilities: Boolean(requireVerifiedCapabilities),
+      });
+      await platform.security.recordAudit({
+        category: 'orchestration',
+        actorId: getOperatorId(req),
+        action: 'udca_capability_negotiation',
+        targetSystemId,
+        outcome: result.status === 'incompatible' ? 'denied' : 'allowed',
+        details: {
+          negotiationId: result.negotiationId,
+          status: result.status,
+          selectedTransport: result.selectedTransport,
+          degradedCount: result.degradedOptional.length,
+        },
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      sendError(res, 400, 'UDCA_NEGOTIATION_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udca/leases', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const { resourceKey, ownerSystemId, requesterSystemId, mode, priority, ttlSeconds, purpose, allowPreemption } = req.body ?? {};
+      if (typeof resourceKey !== 'string' || typeof ownerSystemId !== 'string' || typeof requesterSystemId !== 'string') {
+        sendError(res, 400, 'INVALID_LEASE_REQUEST', 'resourceKey, ownerSystemId, and requesterSystemId are required.');
+        return;
+      }
+      const decision = await platform.arbitrator.requestLease({
+        resourceKey,
+        ownerSystemId,
+        requesterSystemId,
+        mode: mode === 'shared' ? 'shared' : 'exclusive',
+        priority: typeof priority === 'number' ? priority : 50,
+        ttlSeconds: typeof ttlSeconds === 'number' ? ttlSeconds : 300,
+        purpose: typeof purpose === 'string' ? purpose : 'Operator arbitration request',
+        allowPreemption: Boolean(allowPreemption),
+      });
+      await platform.security.recordAudit({
+        category: 'orchestration',
+        actorId: getOperatorId(req),
+        action: 'udca_resource_lease_request',
+        targetSystemId: ownerSystemId,
+        outcome: decision.granted ? 'allowed' : 'denied',
+        details: {
+          resourceKey,
+          mode: mode === 'shared' ? 'shared' : 'exclusive',
+          leaseId: decision.lease?.leaseId,
+          preempted: decision.preemptedLeaseIds.length,
+        },
+      });
+      res.status(decision.granted ? 201 : 409).json(decision);
+    } catch (err) {
+      sendError(res, 400, 'UDCA_LEASE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udca/leases/:leaseId/release', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const leaseId = String(req.params.leaseId);
+      const released = await platform.arbitrator.releaseLease(leaseId);
+      if (!released) {
+        sendError(res, 404, 'LEASE_NOT_FOUND', `Lease "${leaseId}" not found.`);
+        return;
+      }
+      res.json(released);
+    } catch (err) {
+      sendError(res, 400, 'UDCA_LEASE_RELEASE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udca/conformance/run', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const report = await platform.runUdcaConformance();
+      await platform.security.recordAudit({
+        category: 'orchestration',
+        actorId: getOperatorId(req),
+        action: 'udca_conformance_run',
+        outcome: report.summary.failed === 0 ? 'success' : 'failure',
+        details: report.summary,
+      });
+      res.json(report);
+    } catch (err) {
+      sendError(res, 500, 'UDCA_CONFORMANCE_ERROR', (err as Error).message);
+    }
+  });
+
   return { router, sessionGuard };
 }
