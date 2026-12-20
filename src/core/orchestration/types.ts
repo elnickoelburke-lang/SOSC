@@ -1,5 +1,7 @@
 import { IntegrationOrigin } from '../usic/types.js';
 
+export const ORCHESTRATOR_SYSTEM_ID = 'sosc.orchestrator.core';
+
 /**
  * DOMAIN 6: Systems Orchestration Engine Types
  * Strictly separates AI-assisted objective interpretation from
@@ -70,6 +72,10 @@ export interface ValidatedPlanStep {
   systemId: string;
   systemName: string;
   systemOrigin: IntegrationOrigin;
+  targetNodeId?: string;
+  targetType?: 'local' | 'remote';
+  saieScore?: number;
+  negotiationStatus?: string;
   capabilityId: string;
   operationId: string;
   dependsOn: string[];
@@ -91,6 +97,9 @@ export interface StepExecutionResult {
   stepId: string;
   systemId: string;
   operationId: string;
+  executedOnNodeId?: string;
+  leaseId?: string;
+  failoverUsed?: boolean;
   status: 'pending' | 'running' | 'completed' | 'failed' | 'skipped' | 'recovered';
   startedAt?: string;
   completedAt?: string;

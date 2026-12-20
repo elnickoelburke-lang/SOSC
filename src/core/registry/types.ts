@@ -64,7 +64,14 @@ export interface RegisteredSystemRecord {
 
 export interface DiscoveryEvent {
   discoveryId: string;
-  mode: 'local_host' | 'remote_http';
+  mode:
+    | 'local_host'
+    | 'remote_http'
+    | 'lan_mdns'
+    | 'socket_probe'
+    | 'udca_peer'
+    | 'browser_hardware'
+    | 'reverse_hotspot';
   source: string;
   probeSucceeded: boolean;
   discoveredSystems: Array<{

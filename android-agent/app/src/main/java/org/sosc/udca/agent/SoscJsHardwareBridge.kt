@@ -29,6 +29,11 @@ class SoscJsHardwareBridge(
     }
 
     @JavascriptInterface
+    fun getSdimSummaryJson(): String {
+        return identity.buildSdimSummaryJson().toString()
+    }
+
+    @JavascriptInterface
     fun getSignedNodeStateJson(): String {
         val hw = hardwareInspector.inspectLiveHardware()
         return identity.buildSignedStateSnapshot(
@@ -101,8 +106,20 @@ class SoscJsHardwareBridge(
     }
 
     @JavascriptInterface
-    fun acknowledgeHardwareFenceJson(resourceKey: String, leaseId: String): String {
-        val ok = resourceArbitrator.acknowledgeHardwareFence(resourceKey, leaseId.ifBlank { null })
-        return JSONObject().put("acknowledged", ok).put("resourceKey", resourceKey).toString()
+    fun acknowledgeHardwareFenceJson(
+        resourceKey: String,
+        leaseId: String,
+        physicalHandleReleased: Boolean
+    ): String {
+        val ok = resourceArbitrator.acknowledgeHardwareFence(
+            resourceKey = resourceKey,
+            leaseId = leaseId.ifBlank { null },
+            physicalHandleReleased = physicalHandleReleased
+        )
+        return JSONObject()
+            .put("acknowledged", ok)
+            .put("resourceKey", resourceKey)
+            .put("physicalHandleReleased", physicalHandleReleased)
+            .toString()
     }
 }

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { CentralApplicationBrain } from '../brain/central-brain.js';
 import { ConnectorManager } from '../connectors/manager.js';
 import { CommunicationBus } from '../messaging/bus.js';
 import { CapabilityRegistry } from '../registry/registry.js';
@@ -8,6 +9,7 @@ import { checkUSICVersionCompatibility } from '../usic/schema.js';
 import { DeterministicRulePlanner, GeminiStrategyPlanner } from './ai-provider.js';
 import {
   ExecutionPlan,
+  ORCHESTRATOR_SYSTEM_ID,
   OrchestrationAIProvider,
   OrchestrationObjectiveInput,
   StepExecutionResult,
@@ -15,8 +17,9 @@ import {
   ValidatedPlanStep,
 } from './types.js';
 
+export { ORCHESTRATOR_SYSTEM_ID };
+
 const PLANS_NS = 'orchestration_plans';
-export const ORCHESTRATOR_SYSTEM_ID = 'sosc.orchestrator.core';
 
 /**
  * DOMAIN 6: Deterministic Systems Orchestration Engine.
@@ -26,9 +29,23 @@ export const ORCHESTRATOR_SYSTEM_ID = 'sosc.orchestrator.core';
  * - Deterministic SecurityEngine permission checks (AI NEVER bypasses security)
  * - Dependency ordering, data-plane vs control-plane routing, recovery, and result verification.
  */
+export interface OrchestrationStepOutcomeEvent {
+  planId: string;
+  stepId: string;
+  systemId: string;
+  capabilityId: string;
+  operationId: string;
+  succeeded: boolean;
+  durationMs: number;
+  errorCode?: string;
+  handledByBrain?: boolean;
+}
+
 export class OrchestrationEngine {
   private plans = new Map<string, ExecutionPlan>();
   private aiProviders = new Map<string, OrchestrationAIProvider>();
+  private stepOutcomeListener?: (event: OrchestrationStepOutcomeEvent) => void | Promise<void>;
+  private brain?: CentralApplicationBrain;
 
   constructor(
     private readonly registry: CapabilityRegistry,
@@ -54,6 +71,25 @@ export class OrchestrationEngine {
     this.aiProviders.set(provider.providerId, provider);
   }
 
+  setStepOutcomeListener(
+    listener?: (event: OrchestrationStepOutcomeEvent) => void | Promise<void>
+  ): void {
+    this.stepOutcomeListener = listener;
+  }
+
+  setBrain(brain: CentralApplicationBrain): void {
+    this.brain = brain;
+  }
+
+  private async emitStepOutcome(event: OrchestrationStepOutcomeEvent): Promise<void> {
+    if (!this.stepOutcomeListener) return;
+    try {
+      await this.stepOutcomeListener(event);
+    } catch {
+      // Learning telemetry must never disrupt deterministic orchestration execution
+    }
+  }
+
   listAIProviders() {
     return Array.from(this.aiProviders.values()).map((p) => ({
       providerId: p.providerId,
@@ -69,7 +105,7 @@ export class OrchestrationEngine {
    * availability, and SecurityEngine permissions.
    */
   async createExecutionPlan(objective: OrchestrationObjectiveInput): Promise<ExecutionPlan> {
-    const allCaps = this.registry.listCapabilities().map((c) => ({
+    const localCaps = this.registry.listCapabilities().map((c) => ({
       systemId: c.systemId,
       systemName: c.systemName,
       capabilityId: c.capability.capabilityId,
@@ -77,6 +113,18 @@ export class OrchestrationEngine {
       description: c.capability.description,
       verificationStatus: c.verificationStatus,
     }));
+    const localKeys = new Set(localCaps.map((c) => `${c.systemId}::${c.capabilityId}`));
+    const remoteCaps = (this.brain?.listFederatedCapabilities() ?? [])
+      .filter((rc) => !localKeys.has(`${rc.systemId}::${rc.capabilityId}`))
+      .map((rc) => ({
+        systemId: rc.systemId,
+        systemName: rc.systemName,
+        capabilityId: rc.capabilityId,
+        operations: rc.operations,
+        description: rc.description,
+        verificationStatus: rc.verificationStatus,
+      }));
+    const allCaps = [...localCaps, ...remoteCaps];
 
     let provider: OrchestrationAIProvider;
     if (objective.preferredPlanner === 'gemini') {
@@ -113,7 +161,51 @@ export class OrchestrationEngine {
     let approvalRequired = false;
 
     for (const rec of recommendation.steps) {
-      // 1. Discover compatible system providing the required capability
+      // 1. Discover optimal local OR federated remote system via CAB (SDIM + Negotiator + SAIE)
+      const cabSelection = this.brain
+        ? await this.brain.selectOptimalTarget({
+            capabilityId: rec.requiredCapabilityId,
+            operationId: rec.operationId,
+            preferredSystemId: rec.preferredSystemId,
+            allowRemote: true,
+            requireVerified: false,
+          })
+        : undefined;
+
+      // Handle federated remote peer execution steps transparently
+      if (
+        cabSelection?.found &&
+        cabSelection.targetType === 'remote' &&
+        cabSelection.nodeId &&
+        cabSelection.systemId
+      ) {
+        validatedSteps.push({
+          stepId: rec.stepId,
+          title: rec.title,
+          systemId: cabSelection.systemId,
+          systemName: cabSelection.systemName ?? cabSelection.systemId,
+          systemOrigin: 'remote_network',
+          targetNodeId: cabSelection.nodeId,
+          targetType: 'remote',
+          saieScore: cabSelection.selectedScore,
+          capabilityId: rec.requiredCapabilityId,
+          operationId: rec.operationId,
+          dependsOn: rec.dependsOn,
+          plane: rec.plane,
+          requiredPermissions: [],
+          requiresApproval: false,
+          permissionStatus: 'authorized',
+          inputTemplate: rec.inputTemplate,
+          compatibilityCheck: {
+            compatible: true,
+            usicVersion: '1.0.0',
+            availability: cabSelection.verificationStatus ?? 'VERIFIED',
+            note: `Federated remote target ${cabSelection.nodeId}/${cabSelection.systemId} selected via CAB+SAIE (${cabSelection.rationale}).`,
+          },
+        });
+        continue;
+      }
+
       const matchingSystems = this.registry.searchSystems({
         capabilityId: rec.requiredCapabilityId,
         includeExpired: false,
@@ -122,7 +214,11 @@ export class OrchestrationEngine {
       const selectedSystem =
         (rec.preferredSystemId
           ? matchingSystems.find((s) => s.systemId === rec.preferredSystemId)
-          : undefined) ?? matchingSystems[0];
+          : undefined) ??
+        (cabSelection?.found && cabSelection.targetType === 'local' && cabSelection.systemId
+          ? matchingSystems.find((s) => s.systemId === cabSelection.systemId)
+          : undefined) ??
+        matchingSystems[0];
 
       if (!selectedSystem) {
         throw new Error(
@@ -193,6 +289,10 @@ export class OrchestrationEngine {
         systemId: selectedSystem.systemId,
         systemName: selectedSystem.contract.name,
         systemOrigin: selectedSystem.contract.origin,
+        targetNodeId: cabSelection?.targetType === 'local' ? cabSelection.nodeId ?? undefined : undefined,
+        targetType: 'local',
+        saieScore: cabSelection?.selectedScore,
+        negotiationStatus: cabSelection?.negotiation?.status,
         capabilityId: rec.requiredCapabilityId,
         operationId: rec.operationId,
         dependsOn: rec.dependsOn,
@@ -353,103 +453,153 @@ export class OrchestrationEngine {
       resultSlot.correlationId = plan.correlationId;
       const stepStartedMs = Date.now();
 
-      // Re-check deterministic security immediately prior to execution
-      const auth = await this.security.authorize({
-        subjectSystemId: ORCHESTRATOR_SYSTEM_ID,
-        targetSystemId: step.systemId,
-        capabilityId: step.capabilityId,
-        operationId: step.operationId,
-        requiredScopes: step.requiredPermissions,
-        sessionToken: orchestratorSessionToken,
-        correlationId: plan.correlationId,
-      });
-      resultSlot.auditRecordId = auth.auditRecordId;
+      // Re-check deterministic security immediately prior to execution for local steps
+      if (step.targetType !== 'remote') {
+        const auth = await this.security.authorize({
+          subjectSystemId: ORCHESTRATOR_SYSTEM_ID,
+          targetSystemId: step.systemId,
+          capabilityId: step.capabilityId,
+          operationId: step.operationId,
+          requiredScopes: step.requiredPermissions,
+          sessionToken: orchestratorSessionToken,
+          correlationId: plan.correlationId,
+        });
+        resultSlot.auditRecordId = auth.auditRecordId;
 
-      if (!auth.allowed) {
-        anyFailed = true;
-        step.permissionStatus = 'denied';
-        resultSlot.status = 'failed';
-        resultSlot.completedAt = new Date().toISOString();
-        resultSlot.durationMs = Math.max(1, Date.now() - stepStartedMs);
-        resultSlot.error = { code: 'PERMISSION_DENIED', message: auth.reason };
-        plan.failureSummary = `Step "${step.stepId}" denied by SecurityEngine: ${auth.reason}`;
-        continue;
+        if (!auth.allowed) {
+          anyFailed = true;
+          step.permissionStatus = 'denied';
+          resultSlot.status = 'failed';
+          resultSlot.completedAt = new Date().toISOString();
+          resultSlot.durationMs = Math.max(1, Date.now() - stepStartedMs);
+          resultSlot.error = { code: 'PERMISSION_DENIED', message: auth.reason };
+          plan.failureSummary = `Step "${step.stepId}" denied by SecurityEngine: ${auth.reason}`;
+          continue;
+        }
       }
 
       // Resolve $ref:stepId.field bindings from prior step outputs
       const resolvedInput = this.resolveInputTemplate(step.inputTemplate, stepOutputs);
 
-      // Route invocation through the CommunicationBus (Control or Data plane)
-      const busResult =
-        step.plane === 'data'
-          ? await this.bus.sendDataMessage({
-              sourceSystemId: ORCHESTRATOR_SYSTEM_ID,
-              targetSystemId: step.systemId,
-              payloadType: 'file_transfer',
-              contentType: 'application/json',
-              correlationId: plan.correlationId,
-              payload: {
-                operationId: step.operationId,
-                input: resolvedInput,
-              },
-            })
-          : await this.bus.sendControlMessage({
-              sourceSystemId: ORCHESTRATOR_SYSTEM_ID,
-              targetSystemId: step.systemId,
-              messageType: 'operational_instruction',
-              correlationId: plan.correlationId,
-              payload: {
-                operationId: step.operationId,
-                input: resolvedInput,
-              },
-            });
+      let opOutput: Record<string, unknown> | undefined;
+      let stepError: { code: string; message: string } | undefined;
+      let handledByBrain = false;
 
-      resultSlot.deliveryReceiptId = busResult.receipt.messageId;
-
-      if (busResult.receipt.status !== 'acknowledged') {
-        // Attempt connector recovery once if endpoint failed transiently
-        const connector = this.connectors.getConnectorBySystemId(step.systemId);
-        let recovered = false;
-        if (connector && busResult.receipt.error?.retryable) {
-          const rec = await connector.recover();
-          recovered = rec.recovered;
+      if (this.brain) {
+        // Unified Central Application Brain execution (URAL lease + Bus/Remote + Auto-Failover + SAIE feedback)
+        handledByBrain = true;
+        const cabRes = await this.brain.executeCoordinatedOperation({
+          actorId: plan.objective.requestedBy,
+          sourcePath: 'orchestration',
+          capabilityId: step.capabilityId,
+          operationId: step.operationId,
+          input: resolvedInput,
+          plane: step.plane,
+          priority: 60,
+          correlationId: plan.correlationId,
+          preferredSystemId: step.systemId,
+          preferredNodeId: step.targetNodeId,
+          allowRemote: true,
+          allowFailover: true,
+          skipSecurityCheck: true,
+        });
+        resultSlot.deliveryReceiptId = cabRes.deliveryReceiptId;
+        resultSlot.executedOnNodeId = cabRes.executedOnNodeId;
+        resultSlot.leaseId = cabRes.leaseId;
+        resultSlot.failoverUsed = cabRes.failoverUsed;
+        if (cabRes.succeeded && cabRes.output) {
+          opOutput = cabRes.output;
+        } else {
+          stepError = cabRes.error ?? {
+            code: 'CAB_EXECUTION_FAILED',
+            message: 'Central Application Brain did not confirm successful operation execution.',
+          };
         }
-        anyFailed = true;
-        resultSlot.status = 'failed';
-        resultSlot.completedAt = new Date().toISOString();
-        resultSlot.durationMs = Math.max(1, Date.now() - stepStartedMs);
-        resultSlot.error = {
-          code: busResult.receipt.error?.code ?? 'BUS_DELIVERY_FAILED',
-          message: `${busResult.receipt.error?.message ?? 'Delivery failed'}${recovered ? ' (Connector recovered for subsequent retry)' : ''}`,
-        };
-        plan.failureSummary = `Step "${step.stepId}" delivery failed: ${resultSlot.error.message}`;
-        continue;
+      } else {
+        // Standalone fallback when OrchestrationEngine is instantiated without full SoSCPlatform CAB
+        const busResult =
+          step.plane === 'data'
+            ? await this.bus.sendDataMessage({
+                sourceSystemId: ORCHESTRATOR_SYSTEM_ID,
+                targetSystemId: step.systemId,
+                payloadType: 'file_transfer',
+                contentType: 'application/json',
+                correlationId: plan.correlationId,
+                payload: {
+                  operationId: step.operationId,
+                  input: resolvedInput,
+                },
+              })
+            : await this.bus.sendControlMessage({
+                sourceSystemId: ORCHESTRATOR_SYSTEM_ID,
+                targetSystemId: step.systemId,
+                messageType: 'operational_instruction',
+                correlationId: plan.correlationId,
+                payload: {
+                  operationId: step.operationId,
+                  input: resolvedInput,
+                },
+              });
+
+        resultSlot.deliveryReceiptId = busResult.receipt.messageId;
+
+        if (busResult.receipt.status !== 'acknowledged') {
+          const connector = this.connectors.getConnectorBySystemId(step.systemId);
+          let recovered = false;
+          if (connector && busResult.receipt.error?.retryable) {
+            const rec = await connector.recover();
+            recovered = rec.recovered;
+          }
+          stepError = {
+            code: busResult.receipt.error?.code ?? 'BUS_DELIVERY_FAILED',
+            message: `${busResult.receipt.error?.message ?? 'Delivery failed'}${recovered ? ' (Connector recovered for subsequent retry)' : ''}`,
+          };
+        } else {
+          const opOutcome = busResult.receipt.responsePayload as
+            | { success?: boolean; output?: Record<string, unknown>; error?: { code: string; message: string } }
+            | undefined;
+          if (!opOutcome || opOutcome.success !== true || !opOutcome.output) {
+            stepError = opOutcome?.error ?? {
+              code: 'OPERATION_FAILED',
+              message: 'Target endpoint did not confirm successful operation execution.',
+            };
+          } else {
+            opOutput = opOutcome.output;
+          }
+        }
       }
 
-      const opOutcome = busResult.receipt.responsePayload as
-        | { success?: boolean; output?: Record<string, unknown>; error?: { code: string; message: string } }
-        | undefined;
-
-      if (!opOutcome || opOutcome.success !== true || !opOutcome.output) {
+      if (stepError || !opOutput) {
         anyFailed = true;
         resultSlot.status = 'failed';
         resultSlot.completedAt = new Date().toISOString();
         resultSlot.durationMs = Math.max(1, Date.now() - stepStartedMs);
-        resultSlot.error = opOutcome?.error ?? {
+        resultSlot.error = stepError ?? {
           code: 'OPERATION_FAILED',
           message: 'Target endpoint did not confirm successful operation execution.',
         };
         plan.failureSummary = `Step "${step.stepId}" failed on "${step.systemId}": ${resultSlot.error.message}`;
+        await this.emitStepOutcome({
+          planId: plan.planId,
+          stepId: step.stepId,
+          systemId: step.systemId,
+          capabilityId: step.capabilityId,
+          operationId: step.operationId,
+          succeeded: false,
+          durationMs: resultSlot.durationMs,
+          errorCode: resultSlot.error.code,
+          handledByBrain,
+        });
         continue;
       }
 
       // Verify explicit integrityMatch field when present
-      if ('integrityMatch' in opOutcome.output && opOutcome.output.integrityMatch !== true) {
+      if ('integrityMatch' in opOutput && opOutput.integrityMatch !== true) {
         anyFailed = true;
         resultSlot.status = 'failed';
         resultSlot.completedAt = new Date().toISOString();
         resultSlot.durationMs = Math.max(1, Date.now() - stepStartedMs);
-        resultSlot.output = opOutcome.output;
+        resultSlot.output = opOutput;
         resultSlot.verificationPassed = false;
         resultSlot.verificationDetail = 'Integrity verification returned false.';
         resultSlot.error = {
@@ -457,16 +607,41 @@ export class OrchestrationEngine {
           message: 'Post-operation integrity verification failed.',
         };
         plan.failureSummary = `Step "${step.stepId}" failed integrity verification.`;
+        await this.emitStepOutcome({
+          planId: plan.planId,
+          stepId: step.stepId,
+          systemId: step.systemId,
+          capabilityId: step.capabilityId,
+          operationId: step.operationId,
+          succeeded: false,
+          durationMs: resultSlot.durationMs,
+          errorCode: resultSlot.error.code,
+          handledByBrain,
+        });
         continue;
       }
 
-      stepOutputs.set(step.stepId, opOutcome.output);
+      stepOutputs.set(step.stepId, opOutput);
       resultSlot.status = 'completed';
       resultSlot.completedAt = new Date().toISOString();
       resultSlot.durationMs = Math.max(1, Date.now() - stepStartedMs);
-      resultSlot.output = opOutcome.output;
+      resultSlot.output = opOutput;
       resultSlot.verificationPassed = true;
-      resultSlot.verificationDetail = `Verified response from ${step.systemId} via ${step.plane} plane.`;
+      resultSlot.verificationDetail =
+        step.targetType === 'remote' || resultSlot.failoverUsed
+          ? `Verified response from ${resultSlot.executedOnNodeId ?? step.targetNodeId}/${step.systemId} via CAB${resultSlot.failoverUsed ? ' (automatic failover)' : ' federated dispatch'}.`
+          : `Verified response from ${step.systemId} via ${step.plane} plane.`;
+
+      await this.emitStepOutcome({
+        planId: plan.planId,
+        stepId: step.stepId,
+        systemId: step.systemId,
+        capabilityId: step.capabilityId,
+        operationId: step.operationId,
+        succeeded: true,
+        durationMs: resultSlot.durationMs,
+        handledByBrain,
+      });
 
       await this.security.recordAudit({
         category: 'operation_execution',
@@ -479,6 +654,9 @@ export class OrchestrationEngine {
           planId: plan.planId,
           stepId: step.stepId,
           plane: step.plane,
+          executedOnNodeId: resultSlot.executedOnNodeId,
+          leaseId: resultSlot.leaseId,
+          failoverUsed: Boolean(resultSlot.failoverUsed),
           durationMs: resultSlot.durationMs,
         },
       });
@@ -499,8 +677,9 @@ export class OrchestrationEngine {
         details: `All ${plan.steps.length} workflow step(s) executed, acknowledged, and verified.`,
         checkedAt: now,
       };
-      // Promote exercised capabilities to endToEndVerified = true based on genuine workflow execution
+      // Promote exercised local capabilities to endToEndVerified = true based on genuine workflow execution
       for (const step of plan.steps) {
+        if (step.targetType === 'remote') continue;
         try {
           await this.registry.setCapabilityVerificationStatus(
             step.systemId,

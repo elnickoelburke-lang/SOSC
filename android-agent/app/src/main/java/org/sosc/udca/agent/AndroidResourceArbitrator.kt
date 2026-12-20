@@ -226,6 +226,7 @@ class AndroidResourceArbitrator(
         val lease: ResourceLease? = null,
         val queueEntry: WaitQueueEntry? = null,
         val queuePosition: Int? = null,
+        val preemptedLeaseIds: List<String> = emptyList(),
         val reason: String
     ) {
         fun toJson(): JSONObject {
@@ -233,12 +234,65 @@ class AndroidResourceArbitrator(
                 .put("granted", granted)
                 .put("outcome", outcome)
                 .put("effectivePolicy", effectivePolicy.wireValue)
+                .put("preemptedLeaseIds", JSONArray(preemptedLeaseIds))
                 .put("reason", reason)
             if (lease != null) obj.put("lease", lease.toJson())
             if (queueEntry != null) obj.put("queueEntry", queueEntry.toJson())
             if (queuePosition != null) obj.put("queuePosition", queuePosition)
             return obj
         }
+    }
+
+    data class HandoffRecord(
+        val handoffId: String,
+        val resourceKey: String,
+        val sourceLeaseId: String,
+        val fromSubsystem: String,
+        val toSubsystem: String,
+        val toNodeId: String,
+        val reason: String,
+        var status: String, // "pending_drain" | "completed" | "cancelled" | "failed"
+        val initiatedAtMs: Long,
+        var completedAtMs: Long? = null,
+        var newLeaseId: String? = null
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("handoffId", handoffId)
+            .put("resourceKey", resourceKey)
+            .put("sourceLeaseId", sourceLeaseId)
+            .put("fromSubsystem", fromSubsystem)
+            .put("toSubsystem", toSubsystem)
+            .put("toNodeId", toNodeId)
+            .put("reason", reason)
+            .put("status", status)
+            .put("initiatedAt", Instant.ofEpochMilli(initiatedAtMs).toString())
+            .put("completedAt", completedAtMs?.let { Instant.ofEpochMilli(it).toString() } ?: JSONObject.NULL)
+            .put("newLeaseId", newLeaseId ?: JSONObject.NULL)
+    }
+
+    data class ReservationRecord(
+        val reservationId: String,
+        val resourceKey: String,
+        val requesterSubsystem: String,
+        val holderNodeId: String,
+        val priority: Int,
+        val purpose: String,
+        val startsAtMs: Long,
+        val endsAtMs: Long,
+        var status: String, // "scheduled" | "active" | "completed" | "cancelled" | "expired"
+        var activatedLeaseId: String? = null
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("reservationId", reservationId)
+            .put("resourceKey", resourceKey)
+            .put("requesterSubsystem", requesterSubsystem)
+            .put("holderNodeId", holderNodeId)
+            .put("priority", priority)
+            .put("purpose", purpose)
+            .put("startsAt", Instant.ofEpochMilli(startsAtMs).toString())
+            .put("endsAt", Instant.ofEpochMilli(endsAtMs).toString())
+            .put("status", status)
+            .put("activatedLeaseId", activatedLeaseId ?: JSONObject.NULL)
     }
 
     data class LeaseOperationResult(
@@ -268,6 +322,8 @@ class AndroidResourceArbitrator(
     private val leases = linkedMapOf<String, ResourceLease>()
     private val waitQueue = linkedMapOf<String, WaitQueueEntry>()
     private val federationOwnership = linkedMapOf<String, FederationOwnershipRecord>()
+    private val handoffs = linkedMapOf<String, HandoffRecord>()
+    private val reservations = linkedMapOf<String, ReservationRecord>()
 
     init {
         hydrateFromDisk()
@@ -303,11 +359,17 @@ class AndroidResourceArbitrator(
     /**
      * Hardware subsystem explicitly acknowledges that the yielded local hardware handle
      * (e.g. USB interface claim or BLE GATT session) has been physically closed and released.
+     * Requires both `physicalHandleReleased == true` and matching `leaseId` when a fenced local lease exists.
      */
     @Synchronized
-    fun acknowledgeHardwareFence(resourceKey: String, leaseId: String? = null): Boolean {
+    fun acknowledgeHardwareFence(
+        resourceKey: String,
+        leaseId: String? = null,
+        physicalHandleReleased: Boolean = true
+    ): Boolean {
+        if (!physicalHandleReleased) return false
         val rec = federationOwnership[resourceKey] ?: return false
-        if (leaseId != null && rec.fencedLocalLeaseId != null && rec.fencedLocalLeaseId != leaseId) {
+        if (rec.fencedLocalLeaseId != null && (leaseId.isNullOrBlank() || rec.fencedLocalLeaseId != leaseId)) {
             return false
         }
         federationOwnership[resourceKey] = rec.copy(fenceAcknowledged = true)
@@ -321,7 +383,7 @@ class AndroidResourceArbitrator(
         val affectedResources = linkedSetOf<String>()
         var mutated = false
 
-        for ((id, lease) in leases.entries.toList()) {
+        for ((id, lease) in leases.entries.map { it.key to it.value }) {
             if (lease.state == "active" && lease.expiresAtMs <= now) {
                 leases[id] = lease.copy(state = "expired")
                 affectedResources.add(lease.resourceKey)
@@ -337,7 +399,7 @@ class AndroidResourceArbitrator(
         }
 
         // Prune expired remote federation ownership records only if hardware fence is already acknowledged
-        for ((resKey, owner) in federationOwnership.entries.toList()) {
+        for ((resKey, owner) in federationOwnership.entries.map { it.key to it.value }) {
             if (owner.expiresAtMs <= now && owner.fenceAcknowledged) {
                 federationOwnership.remove(resKey)
                 affectedResources.add(resKey)
@@ -367,7 +429,8 @@ class AndroidResourceArbitrator(
         purpose: String = "hardware_access",
         queueIfBusy: Boolean? = null,
         waitTimeoutSeconds: Int? = null,
-        holderNodeId: String = localNodeId
+        holderNodeId: String = localNodeId,
+        allowPreemption: Boolean = false
     ): ArbitrationResult {
         sweepExpired()
         val now = clockMs()
@@ -453,6 +516,38 @@ class AndroidResourceArbitrator(
         }
 
         val currentHolder = active.first()
+
+        // Local priority preemption parity with TypeScript ResourceArbitrator
+        if (allowPreemption && active.all { priority > it.priority }) {
+            val preemptedIds = mutableListOf<String>()
+            for (holder in active) {
+                leases[holder.leaseId] = holder.copy(state = "preempted")
+                preemptedIds.add(holder.leaseId)
+            }
+            val lease = ResourceLease(
+                leaseId = "lease.and.${UUID.randomUUID().toString().substring(0, 8)}",
+                resourceKey = resourceKey,
+                holderSubsystem = holderSubsystem,
+                holderNodeId = safeNodeId,
+                mode = "exclusive",
+                priority = priority,
+                state = "active",
+                acquiredAtMs = now,
+                expiresAtMs = now + safeTtl * 1000L,
+                purpose = purpose
+            )
+            leases[lease.leaseId] = lease
+            persistToDisk()
+            return ArbitrationResult(
+                granted = true,
+                outcome = "granted",
+                effectivePolicy = policy.policy,
+                lease = lease,
+                preemptedLeaseIds = preemptedIds,
+                reason = "Granted exclusive lease on $resourceKey by priority preemption (p=$priority) over ${preemptedIds.size} lower-priority lease(s)."
+            )
+        }
+
         if (policy.policy == AccessPolicy.EXCLUSIVE_REJECT) {
             return ArbitrationResult(
                 granted = false,
@@ -604,7 +699,7 @@ class AndroidResourceArbitrator(
         sweepExpired()
         val affected = linkedSetOf<String>()
         var mutated = false
-        for ((id, lease) in leases.entries.toList()) {
+        for ((id, lease) in leases.entries.map { it.key to it.value }) {
             if (lease.holderSubsystem == subsystem && lease.state == "active") {
                 leases[id] = lease.copy(state = "revoked")
                 affected.add(lease.resourceKey)
@@ -622,10 +717,121 @@ class AndroidResourceArbitrator(
         return promoted
     }
 
+    private fun effectivePriority(entry: WaitQueueEntry, nowMs: Long): Int {
+        val waitedSec = ((nowMs - entry.enqueuedAtMs).coerceAtLeast(0L)) / 1000L
+        val agingBoost = (waitedSec / 30L).toInt() * 5
+        return (entry.priority + agingBoost).coerceAtMost(100)
+    }
+
     private fun waitingForResource(resourceKey: String): List<WaitQueueEntry> {
+        val now = clockMs()
         return waitQueue.values
             .filter { it.resourceKey == resourceKey && it.state == "waiting" }
-            .sortedWith(compareByDescending<WaitQueueEntry> { it.priority }.thenBy { it.enqueuedAtMs })
+            .sortedWith(
+                compareByDescending<WaitQueueEntry> { effectivePriority(it, now) }
+                    .thenBy { it.enqueuedAtMs }
+            )
+    }
+
+    @Synchronized
+    fun initiateHandoff(
+        leaseId: String,
+        toSubsystem: String,
+        toNodeId: String = localNodeId,
+        reason: String = "Cooperative Android resource handoff"
+    ): HandoffRecord? {
+        sweepExpired()
+        val lease = leases[leaseId] ?: return null
+        if (lease.state != "active") return null
+        val rec = HandoffRecord(
+            handoffId = "hoff.and.${UUID.randomUUID().toString().substring(0, 8)}",
+            resourceKey = lease.resourceKey,
+            sourceLeaseId = lease.leaseId,
+            fromSubsystem = lease.holderSubsystem,
+            toSubsystem = toSubsystem.trim(),
+            toNodeId = toNodeId.ifBlank { localNodeId },
+            reason = reason,
+            status = "pending_drain",
+            initiatedAtMs = clockMs()
+        )
+        handoffs[rec.handoffId] = rec
+        persistToDisk()
+        return rec
+    }
+
+    @Synchronized
+    fun completeHandoff(handoffId: String, drainConfirmed: Boolean): Pair<HandoffRecord?, ResourceLease?> {
+        sweepExpired()
+        val rec = handoffs[handoffId] ?: return null to null
+        if (rec.status != "pending_drain") return rec to null
+        val now = clockMs()
+        if (!drainConfirmed) {
+            rec.status = "cancelled"
+            rec.completedAtMs = now
+            persistToDisk()
+            return rec to null
+        }
+        val source = leases[rec.sourceLeaseId]
+        if (source == null || source.state != "active") {
+            rec.status = "failed"
+            rec.completedAtMs = now
+            persistToDisk()
+            return rec to null
+        }
+        leases[source.leaseId] = source.copy(state = "released")
+        val newLease = ResourceLease(
+            leaseId = "lease.and.${UUID.randomUUID().toString().substring(0, 8)}",
+            resourceKey = source.resourceKey,
+            holderSubsystem = rec.toSubsystem,
+            holderNodeId = rec.toNodeId,
+            mode = source.mode,
+            priority = source.priority,
+            state = "active",
+            acquiredAtMs = now,
+            expiresAtMs = source.expiresAtMs,
+            purpose = "${source.purpose} (handoff from ${source.holderSubsystem})"
+        )
+        leases[newLease.leaseId] = newLease
+        rec.status = "completed"
+        rec.completedAtMs = now
+        rec.newLeaseId = newLease.leaseId
+        persistToDisk()
+        return rec to newLease
+    }
+
+    @Synchronized
+    fun scheduleReservation(
+        resourceKey: String,
+        requesterSubsystem: String,
+        startsAtMs: Long,
+        endsAtMs: Long,
+        priority: Int = 50,
+        purpose: String = "Scheduled reservation",
+        holderNodeId: String = localNodeId
+    ): ReservationRecord? {
+        sweepExpired()
+        if (endsAtMs <= startsAtMs || endsAtMs <= clockMs()) return null
+        val conflict = reservations.values.any {
+            it.resourceKey == resourceKey &&
+                (it.status == "scheduled" || it.status == "active") &&
+                it.startsAtMs < endsAtMs &&
+                it.endsAtMs > startsAtMs
+        }
+        if (conflict) return null
+        val rec = ReservationRecord(
+            reservationId = "resv.and.${UUID.randomUUID().toString().substring(0, 8)}",
+            resourceKey = resourceKey.trim(),
+            requesterSubsystem = requesterSubsystem.trim(),
+            holderNodeId = holderNodeId.ifBlank { localNodeId },
+            priority = priority.coerceIn(0, 100),
+            purpose = purpose,
+            startsAtMs = startsAtMs,
+            endsAtMs = endsAtMs,
+            status = "scheduled"
+        )
+        reservations[rec.reservationId] = rec
+        persistToDisk()
+        return rec
     }
 
     private fun promoteNextQueued(resourceKey: String): ResourceLease? {
@@ -696,12 +902,14 @@ class AndroidResourceArbitrator(
             val remoteAcquiredAtMs = AndroidPeerTrustStore.parseIsoTimestampMs(remoteAcquiredAt) ?: now
             val remoteHolderNodeId = remote.optString("holderNodeId", "").ifBlank { remoteNodeId }
 
-            val conflictingLocals = leases.entries.filter { (_, localLease) ->
-                localLease.resourceKey == resKey &&
-                    localLease.state == "active" &&
-                    !(remoteLeaseId.isNotEmpty() && localLease.leaseId == remoteLeaseId) &&
-                    (localLease.mode == "exclusive" || remoteMode == "exclusive")
-            }
+            val conflictingLocals = leases.entries
+                .map { it.key to it.value }
+                .filter { (_, localLease) ->
+                    localLease.resourceKey == resKey &&
+                        localLease.state == "active" &&
+                        !(remoteLeaseId.isNotEmpty() && localLease.leaseId == remoteLeaseId) &&
+                        (localLease.mode == "exclusive" || remoteMode == "exclusive")
+                }
 
             if (conflictingLocals.isEmpty() && remoteMode == "exclusive") {
                 // Record verified remote ownership so local subsystems do not blindly acquire during active remote lease

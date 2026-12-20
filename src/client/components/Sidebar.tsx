@@ -1,15 +1,18 @@
 import {
   Activity,
+  BrainCircuit,
   Code2,
   Compass,
   Cpu,
   Database,
+  KeyRound,
   Layers,
   MessageSquareShare,
   Network,
   Plug,
   Settings,
   ShieldCheck,
+  Terminal,
   X,
 } from 'lucide-react';
 import React from 'react';
@@ -24,14 +27,18 @@ export interface NavItem {
 
 export const NAV_ITEMS: NavItem[] = [
   { id: 'overview', label: 'System Overview', group: 'Core', icon: Activity },
+  { id: 'eac', label: 'Actions Console', group: 'Core', icon: Terminal },
   { id: 'discovery', label: 'System Discovery', group: 'Core', icon: Compass },
   { id: 'registry', label: 'System Registry', group: 'Core', icon: Database },
   { id: 'capabilities', label: 'Capability Explorer', group: 'Core', icon: Layers },
   { id: 'connectors', label: 'Connector Management', group: 'Infrastructure', icon: Plug },
   { id: 'communication', label: 'Communication Centre', group: 'Infrastructure', icon: MessageSquareShare },
+  { id: 'upf', label: '7-Layer Protocol Fabric', group: 'Infrastructure', icon: Layers },
   { id: 'security', label: 'Security and Trust', group: 'Infrastructure', icon: ShieldCheck },
   { id: 'orchestration', label: 'Orchestration Centre', group: 'Infrastructure', icon: Cpu },
   { id: 'udca', label: 'UDCA Federation', group: 'Infrastructure', icon: Network },
+  { id: 'sdim', label: 'Device Identity (SDIM)', group: 'Infrastructure', icon: KeyRound },
+  { id: 'saie', label: 'Adaptive Intelligence', group: 'Infrastructure', icon: BrainCircuit },
   { id: 'developer', label: 'Developer Environment', group: 'Platform', icon: Code2 },
   { id: 'settings', label: 'Settings', group: 'Platform', icon: Settings },
 ];

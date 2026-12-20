@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
 import { PresentationEncoding, TransportProtocol } from '../messaging/types.js';
+import type { SdimSecurityKernel } from '../sdim/engine.js';
 import { MemoryStorageAdapter, StorageAdapter } from '../storage/storage.js';
 import {
   CpuArchitecture,
@@ -93,10 +94,14 @@ export function canonicalizeJson(value: unknown): string {
 }
 
 /**
- * Cryptographically verifies any UDCA SignedUdcaNodeManifest using its embedded Ed25519 public key
- * and checks that its nodeId matches the SHA-256 fingerprint of that public key.
+ * Cryptographically verifies any UDCA SignedUdcaNodeManifest using its embedded Ed25519 public key.
+ * For genesis keys (keyVersion 1 or omitted), verifies nodeId === SHA-256 fingerprint of SPKI DER.
+ * For SDIM-rotated keys (keyVersion > 1), verifies pinned key equality & logicalNodeId continuity.
  */
-export function verifySignedNodeManifest(manifest: SignedUdcaNodeManifest): {
+export function verifySignedNodeManifest(
+  manifest: SignedUdcaNodeManifest,
+  expectedPinnedPublicKeyPem?: string
+): {
   valid: boolean;
   reason?: string;
 } {
@@ -104,14 +109,29 @@ export function verifySignedNodeManifest(manifest: SignedUdcaNodeManifest): {
     if (!manifest?.payload || !manifest.signatureBase64 || !manifest.payload.publicKeyPem) {
       return { valid: false, reason: 'Manifest is missing payload, signatureBase64, or publicKeyPem.' };
     }
+    if (
+      expectedPinnedPublicKeyPem &&
+      manifest.payload.publicKeyPem.trim() !== expectedPinnedPublicKeyPem.trim()
+    ) {
+      return { valid: false, reason: 'Manifest publicKeyPem does not match pinned peer key.' };
+    }
+
     const pubKey = crypto.createPublicKey(manifest.payload.publicKeyPem);
-    const spkiDer = pubKey.export({ type: 'spki', format: 'der' });
-    const expectedFingerprint = crypto.createHash('sha256').update(spkiDer).digest('hex').slice(0, 24);
-    const expectedNodeId = `udca:node:${expectedFingerprint}`;
-    if (manifest.payload.nodeId !== expectedNodeId) {
+    const keyVersion = manifest.payload.sdim?.keyVersion ?? 1;
+    if (keyVersion <= 1) {
+      const spkiDer = pubKey.export({ type: 'spki', format: 'der' });
+      const expectedFingerprint = crypto.createHash('sha256').update(spkiDer).digest('hex').slice(0, 24);
+      const expectedNodeId = `udca:node:${expectedFingerprint}`;
+      if (manifest.payload.nodeId !== expectedNodeId) {
+        return {
+          valid: false,
+          reason: `nodeId "${manifest.payload.nodeId}" does not match Ed25519 public key fingerprint "${expectedNodeId}".`,
+        };
+      }
+    } else if (manifest.payload.sdim?.logicalNodeId !== manifest.payload.nodeId) {
       return {
         valid: false,
-        reason: `nodeId "${manifest.payload.nodeId}" does not match Ed25519 public key fingerprint "${expectedNodeId}".`,
+        reason: 'Rotated manifest logicalNodeId does not match payload.nodeId.',
       };
     }
 
@@ -135,7 +155,7 @@ export function verifySignedNodeManifest(manifest: SignedUdcaNodeManifest): {
 
 /**
  * Cryptographically verifies any UDCA v1.1 SignedNodeStateSnapshot using Ed25519.
- * Optionally pins verification against an already-enrolled peer's publicKeyPem.
+ * Pins verification against an already-enrolled peer's publicKeyPem (supporting SDIM rotated keys).
  */
 export function verifySignedNodeStateSnapshot(
   snapshot: SignedNodeStateSnapshot,
@@ -150,13 +170,21 @@ export function verifySignedNodeStateSnapshot(
     }
 
     const pubKey = crypto.createPublicKey(snapshot.payload.publicKeyPem);
-    const spkiDer = pubKey.export({ type: 'spki', format: 'der' });
-    const expectedFingerprint = crypto.createHash('sha256').update(spkiDer).digest('hex').slice(0, 24);
-    const expectedNodeId = `udca:node:${expectedFingerprint}`;
-    if (snapshot.payload.nodeId !== expectedNodeId) {
+    const keyVersion = snapshot.payload.sdimKeyVersion ?? 1;
+    if (keyVersion <= 1) {
+      const spkiDer = pubKey.export({ type: 'spki', format: 'der' });
+      const expectedFingerprint = crypto.createHash('sha256').update(spkiDer).digest('hex').slice(0, 24);
+      const expectedNodeId = `udca:node:${expectedFingerprint}`;
+      if (snapshot.payload.nodeId !== expectedNodeId) {
+        return {
+          valid: false,
+          reason: `State snapshot nodeId "${snapshot.payload.nodeId}" does not match public key fingerprint "${expectedNodeId}".`,
+        };
+      }
+    } else if (!expectedPublicKeyPem) {
       return {
         valid: false,
-        reason: `State snapshot nodeId "${snapshot.payload.nodeId}" does not match public key fingerprint "${expectedNodeId}".`,
+        reason: 'Rotated state snapshot (sdimKeyVersion > 1) requires pinned peer publicKeyPem.',
       };
     }
 
@@ -180,16 +208,32 @@ export function verifySignedNodeStateSnapshot(
 
 /**
  * Hardware-independent Universal Device Identity Manager backed by genuine Ed25519 keys.
+ * When attached to `SdimSecurityKernel`, stores keys via encrypted AES-256-GCM vault / hardware
+ * key provider and supports lossless in-place key rotation while preserving `nodeId`.
  */
 export class UniversalNodeIdentityManager {
   private readonly storage: StorageAdapter;
+  private readonly sdim?: SdimSecurityKernel;
   private record: PersistedNodeKeypair | null = null;
 
-  constructor(storage?: StorageAdapter) {
+  constructor(storage?: StorageAdapter, sdim?: SdimSecurityKernel) {
     this.storage = storage ?? new MemoryStorageAdapter();
+    this.sdim = sdim;
   }
 
   async initialize(): Promise<void> {
+    if (this.sdim) {
+      const legacy = await this.storage.get<PersistedNodeKeypair>(UDCA_IDENTITY_NS, NODE_KEYPAIR_KEY);
+      await this.sdim.initialize(
+        legacy && legacy.nodeId && legacy.publicKeyPem && legacy.privateKeyPem ? legacy : undefined
+      );
+      // Remove legacy plaintext key file once migrated safely into SDIM encrypted vault
+      if (legacy) {
+        await this.storage.delete(UDCA_IDENTITY_NS, NODE_KEYPAIR_KEY);
+      }
+      return;
+    }
+
     if (this.record) return;
     const saved = await this.storage.get<PersistedNodeKeypair>(UDCA_IDENTITY_NS, NODE_KEYPAIR_KEY);
     if (saved && saved.nodeId && saved.publicKeyPem && saved.privateKeyPem) {
@@ -210,31 +254,37 @@ export class UniversalNodeIdentityManager {
     this.record = created;
   }
 
-  getNodeId(): string {
+  private getActiveMaterial(): { nodeId: string; publicKeyPem: string; privateKeyPem: string } {
+    if (this.sdim) {
+      return {
+        nodeId: this.sdim.getLogicalNodeId(),
+        publicKeyPem: this.sdim.getActivePublicKeyPem(),
+        privateKeyPem: this.sdim.getActivePrivateKeyPemForCoreBridge(),
+      };
+    }
     if (!this.record) {
       throw new Error('UniversalNodeIdentityManager has not been initialized.');
     }
-    return this.record.nodeId;
+    return this.record;
+  }
+
+  getNodeId(): string {
+    return this.getActiveMaterial().nodeId;
   }
 
   getPublicKeyPem(): string {
-    if (!this.record) {
-      throw new Error('UniversalNodeIdentityManager has not been initialized.');
-    }
-    return this.record.publicKeyPem;
+    return this.getActiveMaterial().publicKeyPem;
   }
 
   signChallenge(nonce: string): { nodeId: string; nonce: string; signatureBase64: string; verified: boolean } {
-    if (!this.record) {
-      throw new Error('UniversalNodeIdentityManager has not been initialized.');
-    }
-    const privKey = crypto.createPrivateKey(this.record.privateKeyPem);
-    const pubKey = crypto.createPublicKey(this.record.publicKeyPem);
+    const mat = this.getActiveMaterial();
+    const privKey = crypto.createPrivateKey(mat.privateKeyPem);
+    const pubKey = crypto.createPublicKey(mat.publicKeyPem);
     const data = Buffer.from(nonce, 'utf8');
     const sig = crypto.sign(null, data, privKey);
     const verified = crypto.verify(null, data, pubKey, sig);
     return {
-      nodeId: this.record.nodeId,
+      nodeId: mat.nodeId,
       nonce,
       signatureBase64: sig.toString('base64'),
       verified,
@@ -250,13 +300,11 @@ export class UniversalNodeIdentityManager {
     registeredCapabilityIds: string[];
     domain?: DeviceDomain;
   }): SignedUdcaNodeManifest {
-    if (!this.record) {
-      throw new Error('UniversalNodeIdentityManager has not been initialized.');
-    }
+    const mat = this.getActiveMaterial();
 
     const payload: UdcaNodeManifestPayload = {
       udcaVersion: UDCA_SPEC_VERSION,
-      nodeId: this.record.nodeId,
+      nodeId: mat.nodeId,
       displayName: context.displayName ?? `SoSC Node (${os.hostname()})`,
       domain: context.domain ?? 'infrastructure',
       osClass: mapProcessPlatformToOsClass(),
@@ -269,14 +317,15 @@ export class UniversalNodeIdentityManager {
       advertisedInterfaces: detectLiveHostInterfaces(),
       registeredSystemCount: context.registeredSystemCount,
       registeredCapabilityIds: context.registeredCapabilityIds,
-      publicKeyPem: this.record.publicKeyPem,
+      publicKeyPem: mat.publicKeyPem,
       keyAlgorithm: 'Ed25519',
       issuedAt: new Date().toISOString(),
+      ...(this.sdim ? { sdim: this.sdim.buildManifestExtension() } : {}),
     };
 
     const canonical = canonicalizeJson(payload);
     const payloadBuf = Buffer.from(canonical, 'utf8');
-    const privKey = crypto.createPrivateKey(this.record.privateKeyPem);
+    const privKey = crypto.createPrivateKey(mat.privateKeyPem);
     const sig = crypto.sign(null, payloadBuf, privKey);
 
     return {
@@ -289,20 +338,24 @@ export class UniversalNodeIdentityManager {
   signNodeState(
     payloadInput: Omit<UdcaNodeStatePayload, 'nodeId' | 'publicKeyPem' | 'udcaVersion'>
   ): SignedNodeStateSnapshot {
-    if (!this.record) {
-      throw new Error('UniversalNodeIdentityManager has not been initialized.');
-    }
+    const mat = this.getActiveMaterial();
 
     const payload: UdcaNodeStatePayload = {
       udcaVersion: UDCA_SPEC_VERSION,
-      nodeId: this.record.nodeId,
-      publicKeyPem: this.record.publicKeyPem,
+      nodeId: mat.nodeId,
+      publicKeyPem: mat.publicKeyPem,
+      ...(this.sdim
+        ? {
+            sdimKeyVersion: this.sdim.getKeyVersion(),
+            sdimRevocationEpoch: this.sdim.getRevocationEpoch(),
+          }
+        : {}),
       ...payloadInput,
     };
 
     const canonical = canonicalizeJson(payload);
     const payloadBuf = Buffer.from(canonical, 'utf8');
-    const privKey = crypto.createPrivateKey(this.record.privateKeyPem);
+    const privKey = crypto.createPrivateKey(mat.privateKeyPem);
     const sig = crypto.sign(null, payloadBuf, privKey);
 
     return {
@@ -312,3 +365,4 @@ export class UniversalNodeIdentityManager {
     };
   }
 }
+

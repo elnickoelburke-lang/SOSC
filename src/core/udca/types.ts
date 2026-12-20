@@ -1,4 +1,5 @@
 import { PresentationEncoding, TransportProtocol } from '../messaging/types.js';
+import type { SdimAssuranceTier, SdimLocator, SdimManifestExtension } from '../sdim/types.js';
 
 export const UDCA_SPEC_VERSION = '1.1.0';
 export const UDCA_SUPPORTED_VERSIONS: readonly string[] = ['1.1.0', '1.0.0'];
@@ -79,6 +80,7 @@ export interface UdcaNodeManifestPayload {
   publicKeyPem: string;
   keyAlgorithm: 'Ed25519';
   issuedAt: string;
+  sdim?: SdimManifestExtension;
 }
 
 export interface SignedUdcaNodeManifest {
@@ -129,6 +131,8 @@ export interface UdcaNodeStatePayload {
   contendedResources: string[];
   verifiedPeerIds: string[];
   publicKeyPem: string;
+  sdimKeyVersion?: number;
+  sdimRevocationEpoch?: number;
 }
 
 export interface SignedNodeStateSnapshot {
@@ -151,7 +155,16 @@ export interface VerifiedPeerNode {
   consecutiveFailures?: number;
   lastError?: string;
   lastStateSnapshot?: SignedNodeStateSnapshot;
-  status: 'verified_online' | 'degraded' | 'signature_invalid' | 'version_incompatible' | 'unreachable';
+  keyVersion?: number;
+  previousPublicKeyPem?: string;
+  assuranceTier?: SdimAssuranceTier;
+  hardwareBacked?: boolean;
+  revoked?: boolean;
+  revokedAt?: string;
+  revokedReason?: string;
+  locators?: SdimLocator[];
+  lastChallengeVerifiedAt?: string;
+  status: 'verified_online' | 'degraded' | 'signature_invalid' | 'version_incompatible' | 'unreachable' | 'revoked';
 }
 
 export interface CapabilityNegotiationRequest {
@@ -275,6 +288,106 @@ export interface ResourceArbitrationDecision {
   reason: string;
 }
 
+export interface RegisteredResourceRecord {
+  resourceKey: string;
+  ownerNodeId: string;
+  ownerSystemId: string;
+  resourceClass: HardwareInterfaceClass | 'compute' | 'storage' | 'network' | 'capability' | 'custom';
+  displayName: string;
+  accessPolicy: ResourceAccessPolicy;
+  capacity: number;
+  discoveredBy: 'local_host_discovery' | 'peer_snapshot' | 'explicit_registration' | 'connector_binding';
+  available: boolean;
+  metadata?: Record<string, unknown>;
+  registeredAt: string;
+  updatedAt: string;
+}
+
+export interface ResourceReservationRecord {
+  reservationId: string;
+  resourceKey: string;
+  ownerSystemId: string;
+  requesterSystemId: string;
+  holderNodeId?: string;
+  mode: ResourceLeaseMode;
+  priority: number;
+  purpose: string;
+  startsAt: string;
+  endsAt: string;
+  status: 'scheduled' | 'active' | 'completed' | 'cancelled' | 'expired';
+  activatedLeaseId?: string;
+  createdAt: string;
+}
+
+export interface ResourceHandoffRecord {
+  handoffId: string;
+  resourceKey: string;
+  sourceLeaseId: string;
+  fromSystemId: string;
+  fromNodeId?: string;
+  toSystemId: string;
+  toNodeId?: string;
+  reason: string;
+  status: 'pending_drain' | 'completed' | 'cancelled' | 'failed';
+  initiatedAt: string;
+  completedAt?: string;
+  newLeaseId?: string;
+}
+
+export interface FederationOwnershipRecord {
+  resourceKey: string;
+  winningLeaseId: string;
+  winningNodeId: string;
+  priority: number;
+  acquiredAt: string;
+  expiresAt: string;
+  fencedLocalLeaseId?: string;
+  fenceCleared?: boolean;
+  recordedAt: string;
+}
+
+export interface RemoteStepExecutionPayload {
+  requestId: string;
+  nonce: string;
+  issuedAt: string;
+  expiresAt: string;
+  initiatorNodeId: string;
+  targetNodeId: string;
+  targetSystemId?: string;
+  capabilityId: string;
+  operationId: string;
+  input: Record<string, unknown>;
+  plane: 'control' | 'data';
+  priority: number;
+  correlationId: string;
+  resourceKey?: string;
+}
+
+export interface SignedRemoteStepExecutionEnvelope {
+  domain: 'sdim.fed.v1';
+  nodeId: string;
+  keyVersion: number;
+  publicKeyPem: string;
+  payload: RemoteStepExecutionPayload;
+  payloadSha256: string;
+  signatureBase64: string;
+  hwBindingSignatureBase64?: string;
+}
+
+export interface RemoteStepExecutionResult {
+  requestId: string;
+  executedOnNodeId: string;
+  targetSystemId: string;
+  capabilityId: string;
+  operationId: string;
+  succeeded: boolean;
+  durationMs: number;
+  leaseId?: string;
+  deliveryReceiptId?: string;
+  output?: Record<string, unknown>;
+  error?: { code: string; message: string };
+}
+
 export type CoordinationEventKind =
   | 'state_snapshot_ingested'
   | 'capability_change_detected'
@@ -284,6 +397,12 @@ export type CoordinationEventKind =
   | 'peer_unreachable_fault'
   | 'peer_recovered'
   | 'capability_failover_evaluated'
+  | 'capability_failover_executed'
+  | 'remote_step_dispatched'
+  | 'remote_step_executed'
+  | 'resource_handoff_completed'
+  | 'lease_migrated'
+  | 'hybrid_mutations_replayed'
   | 'federation_sync_dispatched'
   | 'workload_pressure_detected';
 
@@ -308,6 +427,13 @@ export interface CapabilityFailoverPlan {
   candidateNodeId: string | null;
   candidateSystemId: string | null;
   reason: string;
+  saieCompositeScore?: number;
+  sdimAssuranceTier?: SdimAssuranceTier;
+  executed?: boolean;
+  executedAt?: string;
+  executionSucceeded?: boolean;
+  executionDurationMs?: number;
+  executionSummary?: string;
 }
 
 export type DiscoveryAdapterAvailability = 'active_live' | 'not_available';

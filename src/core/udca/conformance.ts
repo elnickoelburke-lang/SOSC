@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import { CommunicationBus } from '../messaging/bus.js';
 import { CapabilityRegistry } from '../registry/registry.js';
+import { AdaptiveIntelligenceEngine } from '../saie/engine.js';
+import { SdimSecurityKernel, verifyDomainSignedEnvelope } from '../sdim/engine.js';
 import { SecurityEngine } from '../security/engine.js';
 import { validateUSICContract } from '../usic/schema.js';
 import { ResourceArbitrator } from './arbitrator.js';
@@ -112,6 +114,8 @@ export async function runUdcaConformanceSuite(deps: {
   security: SecurityEngine;
   negotiator: CapabilityNegotiator;
   arbitrator: ResourceArbitrator;
+  sdim?: SdimSecurityKernel;
+  saie?: AdaptiveIntelligenceEngine;
 }): Promise<ConformanceReport> {
   const checks: ConformanceCheckResult[] = [];
   const nodeId = deps.identity.getNodeId();
@@ -372,6 +376,101 @@ export async function runUdcaConformanceSuite(deps: {
         ? `Confirmed unregistered caller denied by SecurityEngine (${authz.reason}).`
         : 'SecurityEngine failed to deny an unauthenticated/unregistered caller.',
     });
+  }
+
+  // 8. Live SDIM Protected Identity, Mutual Challenge-Response & Domain Separation Check
+  if (deps.sdim) {
+    const t0 = Date.now();
+    try {
+      const challenge = deps.sdim.issueChallenge({ expectedResponderNodeId: nodeId, ttlSeconds: 30 });
+      const response = deps.sdim.respondToChallenge(challenge);
+      const firstVerify = deps.sdim.verifyChallengeResponse(response, deps.sdim.getActivePublicKeyPem());
+      const replayVerify = deps.sdim.verifyChallengeResponse(response, deps.sdim.getActivePublicKeyPem());
+      const hwEnv = deps.sdim.signDomainPayload('sdim.hw.v1', { probe: 'domain_check' });
+      const crossDomain = verifyDomainSignedEnvelope(hwEnv, 'sdim.fed.v1', deps.sdim.getActivePublicKeyPem());
+      const att = deps.sdim.getAttestation();
+      const ok = firstVerify.verified && !replayVerify.verified && !crossDomain.valid;
+      checks.push({
+        checkId: 'udca.sdim.protected_identity_and_challenge',
+        category: 'security',
+        title: 'SDIM Protected Key Vault, Mutual Challenge-Response & Domain Separation',
+        status: ok ? 'pass' : 'fail',
+        durationMs: Date.now() - t0,
+        evidence: ok
+          ? `Verified tier=${att.assuranceTier} (${att.attestationFormat}), challenge verified, nonce replay rejected, and cross-domain envelope rejected.`
+          : `SDIM check failed: first=${firstVerify.verified}, replay=${replayVerify.verified}, crossDomain=${crossDomain.valid}.`,
+      });
+    } catch (err) {
+      checks.push({
+        checkId: 'udca.sdim.protected_identity_and_challenge',
+        category: 'security',
+        title: 'SDIM Protected Key Vault, Mutual Challenge-Response & Domain Separation',
+        status: 'fail',
+        durationMs: Date.now() - t0,
+        evidence: (err as Error).message,
+      });
+    }
+  }
+
+  // 9. Live SAIE Advisory Security Boundary & Rank Assigner Check
+  if (deps.saie) {
+    const t0 = Date.now();
+    try {
+      const rank = deps.saie.rankCandidates([
+        {
+          nodeId: 'conf.revoked',
+          systemId: 'sys.revoked',
+          capabilityId: 'cap.probe',
+          verificationStatus: 'VERIFIED',
+          authorized: true,
+          revoked: true,
+          memoryUtilizationPct: 5,
+        },
+        {
+          nodeId: 'conf.unauth',
+          systemId: 'sys.unauth',
+          capabilityId: 'cap.probe',
+          verificationStatus: 'VERIFIED',
+          authorized: false,
+          memoryUtilizationPct: 5,
+        },
+        {
+          nodeId: 'conf.valid',
+          systemId: 'sys.valid',
+          capabilityId: 'cap.probe',
+          verificationStatus: 'VERIFIED',
+          authorized: true,
+          memoryUtilizationPct: 45,
+          assuranceTier: 'tier2_tee',
+          hardwareBacked: true,
+        },
+      ]);
+      const ok =
+        deps.saie.securityPolicy.advisoryOnly &&
+        rank.advisoryOnly &&
+        rank.ranked.length === 1 &&
+        rank.ranked[0].nodeId === 'conf.valid' &&
+        rank.excluded.length === 2;
+      checks.push({
+        checkId: 'udca.saie.advisory_boundary_and_ranking',
+        category: 'security',
+        title: 'SAIE Non-Override Security Boundary & Adaptive Rank Assigner',
+        status: ok ? 'pass' : 'fail',
+        durationMs: Date.now() - t0,
+        evidence: ok
+          ? `Confirmed advisoryOnly=true, 2/2 revoked/unauthorized candidates hard-excluded, valid candidate ranked in ${rank.inferenceLatencyMs}ms.`
+          : `SAIE boundary check failed: ranked=${rank.ranked.length}, excluded=${rank.excluded.length}.`,
+      });
+    } catch (err) {
+      checks.push({
+        checkId: 'udca.saie.advisory_boundary_and_ranking',
+        category: 'security',
+        title: 'SAIE Non-Override Security Boundary & Adaptive Rank Assigner',
+        status: 'fail',
+        durationMs: Date.now() - t0,
+        evidence: (err as Error).message,
+      });
+    }
   }
 
   return {

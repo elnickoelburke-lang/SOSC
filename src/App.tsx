@@ -8,12 +8,16 @@ import { CommunicationView } from './client/views/CommunicationView';
 import { ConnectorsView } from './client/views/ConnectorsView';
 import { DeveloperView } from './client/views/DeveloperView';
 import { DiscoveryView } from './client/views/DiscoveryView';
+import { EacView } from './client/views/EacView';
 import { OrchestrationView } from './client/views/OrchestrationView';
 import { OverviewView } from './client/views/OverviewView';
 import { RegistryView } from './client/views/RegistryView';
+import { SaieView } from './client/views/SaieView';
+import { SdimView } from './client/views/SdimView';
 import { SecurityView } from './client/views/SecurityView';
 import { SettingsView } from './client/views/SettingsView';
 import { UdcaView } from './client/views/UdcaView';
+import { UpfView } from './client/views/UpfView';
 
 export default function App() {
   const [active, setActive] = useState<NavSectionId>('overview');
@@ -34,6 +38,13 @@ export default function App() {
   const [developerData, setDeveloperData] = useState<any>(null);
   const [settingsData, setSettingsData] = useState<any>(null);
   const [udcaData, setUdcaData] = useState<any>(null);
+  const [sdimData, setSdimData] = useState<any>(null);
+  const [secureElementData, setSecureElementData] = useState<any>(null);
+  const [upfData, setUpfData] = useState<any>(null);
+  const [udcrData, setUdcrData] = useState<any>(null);
+  const [ecosystemData, setEcosystemData] = useState<any>(null);
+  const [saieData, setSaieData] = useState<any>(null);
+  const [eacData, setEacData] = useState<any>(null);
 
   const refreshAll = useCallback(async () => {
     setRefreshing(true);
@@ -52,6 +63,13 @@ export default function App() {
         devRes,
         setRes,
         udcaRes,
+        sdimRes,
+        seRes,
+        upfRes,
+        udcrRes,
+        ecoRes,
+        saieRes,
+        eacRes,
       ] = await Promise.all([
         soscApi.getAuthStatus(),
         soscApi.getOverview(),
@@ -65,6 +83,13 @@ export default function App() {
         soscApi.getDeveloperDocs(),
         soscApi.getSettings(),
         soscApi.getUdcaOverview(),
+        soscApi.getSdimOverview(),
+        soscApi.getSecureElementOverview(),
+        soscApi.getUpfOverview(),
+        soscApi.getUdcrOverview(),
+        soscApi.getEcosystemOverview(),
+        soscApi.getSaieOverview(),
+        soscApi.getEacOverview(),
       ]);
 
       setAuthStatus(authRes);
@@ -79,6 +104,13 @@ export default function App() {
       setDeveloperData(devRes);
       setSettingsData(setRes);
       setUdcaData(udcaRes);
+      setSdimData(sdimRes);
+      setSecureElementData(seRes);
+      setUpfData(upfRes);
+      setUdcrData(udcrRes);
+      setEcosystemData(ecoRes);
+      setSaieData(saieRes);
+      setEacData(eacRes);
     } catch (err) {
       setLoadError((err as Error).message);
     } finally {
@@ -137,6 +169,10 @@ export default function App() {
             />
           ) : null}
 
+          {active === 'eac' ? (
+            <EacView data={eacData} onRefresh={refreshAll} />
+          ) : null}
+
           {active === 'discovery' ? (
             <DiscoveryView history={discoveryHistory} systems={systems} onRefresh={refreshAll} />
           ) : null}
@@ -157,6 +193,15 @@ export default function App() {
             <CommunicationView data={commData} systems={systems} onRefresh={refreshAll} />
           ) : null}
 
+          {active === 'upf' ? (
+            <UpfView
+              upfData={upfData}
+              udcrData={udcrData}
+              ecosystemData={ecosystemData}
+              onRefresh={refreshAll}
+            />
+          ) : null}
+
           {active === 'security' ? (
             <SecurityView data={securityData} onRefresh={refreshAll} />
           ) : null}
@@ -167,6 +212,14 @@ export default function App() {
 
           {active === 'udca' ? (
             <UdcaView data={udcaData} systems={systems} onRefresh={refreshAll} />
+          ) : null}
+
+          {active === 'sdim' ? (
+            <SdimView data={sdimData} secureElementData={secureElementData} onRefresh={refreshAll} />
+          ) : null}
+
+          {active === 'saie' ? (
+            <SaieView data={saieData} onRefresh={refreshAll} />
           ) : null}
 
           {active === 'developer' ? (

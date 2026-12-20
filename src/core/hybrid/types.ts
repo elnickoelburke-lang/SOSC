@@ -22,6 +22,9 @@ export interface PendingSyncMutation {
   operation: 'upsert' | 'delete';
   queuedAt: string;
   synced: boolean;
+  replayedToPeers?: string[];
+  replayedAt?: string;
+  replayError?: string;
 }
 
 export interface HybridTopologyState {

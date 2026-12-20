@@ -98,6 +98,10 @@ export function UdcaView({ data, systems, onRefresh }: UdcaViewProps) {
     negotiations = [],
     leases = [],
     resourcePolicies = [],
+    resources = [],
+    reservations = [],
+    handoffs = [],
+    federationOwnership = [],
     leaseWaitQueue = [],
     contendedResources = [],
     coordinationEvents = [],
@@ -1215,6 +1219,88 @@ export function UdcaView({ data, systems, onRefresh }: UdcaViewProps) {
           ) : (
             <div className="text-slate-500">Loading Android packaging status...</div>
           )}
+        </div>
+      </section>
+
+      {/* URAL Extended State: Resource Registry, Reservations, Handoffs & Split-Brain Fences */}
+      <section className="border border-slate-200 rounded-lg bg-white p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">
+              URAL Resource Registry, Reservations, Handoffs &amp; Split-Brain Fencing
+            </h2>
+            <p className="text-xs text-slate-500">
+              Live persisted URAL registry ({resources.length} resource(s)), time-window reservations ({reservations.length}),
+              cooperative handoffs ({handoffs.length}), and split-brain fences ({federationOwnership.length}).
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+          <div className="border border-slate-200 rounded-md p-3.5 space-y-2">
+            <div className="font-semibold text-slate-900">Registered Resources ({resources.length})</div>
+            {resources.length === 0 ? (
+              <div className="text-slate-500">No resources registered yet.</div>
+            ) : (
+              <div className="divide-y divide-slate-100 max-h-48 overflow-y-auto">
+                {resources.map((r: any) => (
+                  <div key={r.resourceKey} className="py-1.5 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-mono text-slate-900 truncate">{r.resourceKey}</div>
+                      <div className="text-[11px] text-slate-500">
+                        {r.displayName} · {r.category} · owner={r.ownerNodeId}
+                      </div>
+                    </div>
+                    <span className="font-mono text-[11px] text-slate-600 shrink-0">
+                      {r.exclusiveByDefault ? 'exclusive' : 'shared'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="border border-slate-200 rounded-md p-3.5 space-y-2">
+            <div className="font-semibold text-slate-900">Split-Brain Fences &amp; Reservations</div>
+            {federationOwnership.filter((f: any) => f.fencedLocalLeaseId && !f.fenceCleared).length > 0 ? (
+              <div className="space-y-2">
+                {federationOwnership
+                  .filter((f: any) => f.fencedLocalLeaseId && !f.fenceCleared)
+                  .map((f: any) => (
+                    <div
+                      key={f.resourceKey}
+                      className="p-2.5 border border-amber-200 bg-amber-50/50 rounded flex items-center justify-between gap-2"
+                    >
+                      <div className="font-mono text-[11px] text-amber-950">
+                        FENCED: {f.resourceKey} (winner={f.authoritativeNodeId})
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await soscApi.acknowledgeUdcaFence(f.resourceKey);
+                          await onRefresh();
+                        }}
+                        className="px-2.5 py-1 text-[11px] font-medium text-white bg-amber-700 hover:bg-amber-800 rounded shrink-0"
+                      >
+                        Ack Hardware Fence
+                      </button>
+                    </div>
+                  ))}
+              </div>
+            ) : (
+              <div className="text-slate-500">No active split-brain hardware fences.</div>
+            )}
+            {reservations.length > 0 ? (
+              <div className="pt-2 border-t border-slate-100 space-y-1">
+                <div className="font-medium text-slate-700">Scheduled Reservations</div>
+                {reservations.slice(0, 5).map((res: any) => (
+                  <div key={res.reservationId} className="font-mono text-[11px] text-slate-600">
+                    {res.resourceKey} · {res.status} · {res.requesterSystemId}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
         </div>
       </section>
     </div>

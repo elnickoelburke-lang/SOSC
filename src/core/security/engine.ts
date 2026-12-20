@@ -30,11 +30,18 @@ export class SecurityEngine {
   private requests = new Map<string, PermissionRequest>();
   private auditLog: AuditRecord[] = [];
   private readonly hmacSecret: Buffer;
+  private onGrantRevoked?: (grant: PermissionGrant, reason: string) => void | Promise<void>;
 
   constructor(private readonly storage: StorageAdapter, signingSecret?: string) {
     // Use provided secret, environment secret, or ephemeral cryptographically random key
     const raw = signingSecret ?? process.env.SOSC_SIGNING_SECRET;
     this.hmacSecret = raw ? crypto.createHash('sha256').update(raw).digest() : crypto.randomBytes(32);
+  }
+
+  setGrantRevocationListener(
+    listener: (grant: PermissionGrant, reason: string) => void | Promise<void>
+  ): void {
+    this.onGrantRevoked = listener;
   }
 
   async hydrate(): Promise<void> {
@@ -398,6 +405,10 @@ export class SecurityEngine {
         reason,
       },
     });
+
+    if (this.onGrantRevoked) {
+      await this.onGrantRevoked(grant, reason);
+    }
 
     return grant;
   }

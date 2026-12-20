@@ -12,7 +12,7 @@ export function OverviewView({ data, onNavigate }: OverviewViewProps) {
     return <div className="py-12 text-sm text-slate-500">Loading framework state from backend...</div>;
   }
 
-  const { framework, counts, communication, security, orchestration, hybrid, recentAudits, recentPlans } = data;
+  const { framework, counts, communication, security, orchestration, hybrid, cab, recentAudits, recentPlans } = data;
 
   const metrics = [
     {
@@ -150,6 +150,61 @@ export function OverviewView({ data, onNavigate }: OverviewViewProps) {
           </button>
         ))}
       </div>
+
+      {/* Central Application Brain (CAB) Live Environment & Anticipatory Posture */}
+      {cab ? (
+        <section className="border border-slate-200 rounded-lg bg-white p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Central Application Brain (CAB) — Live Operational Environment
+              </h2>
+              <p className="text-xs text-slate-500">
+                Observed host &amp; URAL telemetry (<span className="font-mono">live_measured</span>) separated from SAIE predictive risk (<span className="font-mono">predicted</span>).
+              </p>
+            </div>
+            <span className="text-xs font-mono text-slate-500">
+              node={cab.localNodeId} · mode={cab.operatingMode}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div className="border border-slate-100 rounded p-2.5 bg-slate-50/60">
+              <div className="text-slate-500">Host Load / Memory</div>
+              <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                {cab.observedEnvironment.localCpuLoad1m} ({cab.observedEnvironment.localCpuCount}c) · {cab.observedEnvironment.localMemoryUtilizationPct}%
+              </div>
+            </div>
+            <div className="border border-slate-100 rounded p-2.5 bg-slate-50/60">
+              <div className="text-slate-500">URAL Resources &amp; Leases</div>
+              <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                {cab.observedEnvironment.registeredResources} res · {cab.observedEnvironment.activeLeases} active · {cab.observedEnvironment.queuedWaiters} queued
+              </div>
+            </div>
+            <div className="border border-slate-100 rounded p-2.5 bg-slate-50/60">
+              <div className="text-slate-500">Federation &amp; Fences</div>
+              <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                {cab.observedEnvironment.onlinePeers} online · {cab.observedEnvironment.fencedResources.length} fenced
+              </div>
+            </div>
+            <div className="border border-slate-100 rounded p-2.5 bg-slate-50/60">
+              <div className="text-slate-500">SAIE Predicted Risk Peak</div>
+              <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                conn {Math.round(cab.predictiveIntelligence.highestConnectivityRisk * 100)}% · short {Math.round(cab.predictiveIntelligence.highestShortageRisk * 100)}%
+              </div>
+            </div>
+          </div>
+          {cab.anticipatoryRecommendations?.length > 0 ? (
+            <div className="space-y-1.5 pt-1">
+              {cab.anticipatoryRecommendations.slice(0, 3).map((rec: any) => (
+                <div key={rec.recommendationId} className="text-xs px-3 py-2 rounded border border-amber-200 bg-amber-50/50 text-amber-950">
+                  <span className="font-semibold uppercase text-[10px] mr-2">[{rec.category}]</span>
+                  {rec.summary} <span className="text-amber-800">{rec.recommendedAction}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </section>
+      ) : null}
 
       {/* Recent Orchestration Plans & Audit Log */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">

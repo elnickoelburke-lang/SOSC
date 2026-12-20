@@ -2,6 +2,8 @@ import net from 'node:net';
 import { safeOutboundFetch } from '../connectors/adapters/generic-rest.js';
 import { TransportProtocol } from '../messaging/types.js';
 import { MemoryStorageAdapter, StorageAdapter } from '../storage/storage.js';
+import { verifyDomainSignedEnvelope, verifyKeyRotationRecord } from '../sdim/engine.js';
+import type { SdimAssuranceTier, SdimKeyRotationRecord, SignedSdimRoamingUpdate } from '../sdim/types.js';
 import { verifySignedNodeManifest } from './identity.js';
 import { negotiateProtocolVersion } from './negotiator.js';
 import {
@@ -225,7 +227,7 @@ export class PeerFederationManager {
 
   getVerifiedPeerCount(): number {
     return Array.from(this.peers.values()).filter(
-      (p) => (p.status === 'verified_online' || p.status === 'degraded') && p.signatureVerified
+      (p) => !p.revoked && (p.status === 'verified_online' || p.status === 'degraded') && p.signatureVerified
     ).length;
   }
 
@@ -373,6 +375,9 @@ export class PeerFederationManager {
 
     const nowIso = new Date().toISOString();
     const existing = this.peers.get(manifest.payload.nodeId);
+    if (existing?.revoked) {
+      throw new Error(`Peer "${manifest.payload.nodeId}" is revoked and cannot be re-enrolled.`);
+    }
     const normalizedEndpoint = PeerFederationManager.normalizePeerBaseUrl(endpointUrl) ?? existing?.endpointUrl;
 
     const peer: VerifiedPeerNode = {
@@ -389,6 +394,12 @@ export class PeerFederationManager {
       consecutiveFailures: 0,
       lastError: undefined,
       lastStateSnapshot: existing?.lastStateSnapshot,
+      keyVersion: manifest.payload.sdim?.keyVersion ?? existing?.keyVersion ?? 1,
+      assuranceTier: manifest.payload.sdim?.assuranceTier ?? existing?.assuranceTier ?? 'tier0_software',
+      hardwareBacked: manifest.payload.sdim?.hardwareBacked ?? existing?.hardwareBacked ?? false,
+      locators: manifest.payload.sdim?.locators ?? existing?.locators ?? [],
+      lastChallengeVerifiedAt: existing?.lastChallengeVerifiedAt,
+      revoked: false,
       status: 'verified_online',
     };
 
@@ -460,5 +471,116 @@ export class PeerFederationManager {
       this.notifyCount();
     }
     return existed;
+  }
+
+  /**
+   * SDIM: Applies a verified dual-signed chained KeyRotationRecord for an enrolled peer,
+   * updating its pinned publicKeyPem and keyVersion while preserving logical nodeId and anti-replay state.
+   */
+  async applyPeerKeyRotation(record: SdimKeyRotationRecord): Promise<VerifiedPeerNode> {
+    const nodeId = record?.payload?.logicalNodeId;
+    if (!nodeId) {
+      throw new Error('Key rotation record missing logicalNodeId.');
+    }
+    const peer = this.peers.get(nodeId);
+    if (!peer) {
+      throw new Error(`Peer "${nodeId}" is not enrolled in federation.`);
+    }
+    if (peer.revoked || peer.status === 'revoked') {
+      throw new Error(`Peer "${nodeId}" is revoked and cannot rotate credentials.`);
+    }
+
+    const currentVersion = peer.keyVersion ?? 1;
+    const pinnedHwRoot = peer.manifest.payload.sdim?.attestation?.hwRootPublicKeyPem;
+    const check = verifyKeyRotationRecord(
+      record,
+      peer.manifest.payload.publicKeyPem,
+      currentVersion,
+      pinnedHwRoot
+    );
+    if (!check.valid) {
+      throw new Error(`Key rotation verification failed: ${check.reason}`);
+    }
+
+    peer.previousPublicKeyPem = peer.manifest.payload.publicKeyPem;
+    peer.manifest = {
+      ...peer.manifest,
+      payload: {
+        ...peer.manifest.payload,
+        publicKeyPem: record.payload.newPublicKeyPem,
+        sdim: peer.manifest.payload.sdim
+          ? { ...peer.manifest.payload.sdim, keyVersion: record.payload.toKeyVersion }
+          : undefined,
+      },
+    };
+    peer.keyVersion = record.payload.toKeyVersion;
+    peer.lastVerifiedAt = new Date().toISOString();
+
+    await this.storage.set(PEERS_NS, peer.nodeId, peer);
+    return peer;
+  }
+
+  /**
+   * SDIM: Marks an enrolled peer revoked fail-closed, excluding it from active federation.
+   */
+  async revokePeer(nodeId: string, reason: string): Promise<VerifiedPeerNode | null> {
+    const peer = this.peers.get(nodeId);
+    if (!peer) return null;
+
+    peer.revoked = true;
+    peer.revokedAt = new Date().toISOString();
+    peer.revokedReason = reason;
+    peer.status = 'revoked';
+
+    await this.storage.set(PEERS_NS, peer.nodeId, peer);
+    this.notifyCount();
+    return peer;
+  }
+
+  /**
+   * SDIM: Applies a signed roaming locator update from an enrolled peer so its identity
+   * survives Wi-Fi/cellular/LAN IP changes without re-enrollment.
+   */
+  async applyPeerRoamingUpdate(update: SignedSdimRoamingUpdate): Promise<VerifiedPeerNode> {
+    const nodeId = update?.payload?.nodeId;
+    const peer = nodeId ? this.peers.get(nodeId) : undefined;
+    if (!peer) {
+      throw new Error(`Peer "${nodeId ?? 'unknown'}" is not enrolled in federation.`);
+    }
+    if (peer.revoked || peer.status === 'revoked') {
+      throw new Error(`Peer "${peer.nodeId}" is revoked.`);
+    }
+    const sig = verifyDomainSignedEnvelope(update, 'sdim.fed.v1', peer.manifest.payload.publicKeyPem);
+    if (!sig.valid) {
+      throw new Error(`Roaming locator update verification failed: ${sig.reason}`);
+    }
+
+    peer.locators = [...update.payload.locators].sort((a, b) => b.priority - a.priority);
+    const bestHttp = peer.locators.find(
+      (l) => (l.transport === 'http' || l.transport === 'rest') && /^https?:\/\//i.test(l.uri)
+    );
+    if (bestHttp) {
+      peer.endpointUrl = PeerFederationManager.normalizePeerBaseUrl(bestHttp.uri);
+    }
+    peer.lastVerifiedAt = new Date().toISOString();
+    await this.storage.set(PEERS_NS, peer.nodeId, peer);
+    return peer;
+  }
+
+  /**
+   * SDIM: Records verified live challenge-response liveness & hardware assurance posture for an enrolled peer.
+   */
+  async recordPeerChallengeLiveness(
+    nodeId: string,
+    assuranceTier: SdimAssuranceTier,
+    hardwareBacked: boolean
+  ): Promise<VerifiedPeerNode | null> {
+    const peer = this.peers.get(nodeId);
+    if (!peer || peer.revoked) return null;
+    peer.lastChallengeVerifiedAt = new Date().toISOString();
+    peer.assuranceTier = assuranceTier;
+    peer.hardwareBacked = hardwareBacked;
+    await this.storage.set(PEERS_NS, peer.nodeId, peer);
+    return peer;
   }
 }

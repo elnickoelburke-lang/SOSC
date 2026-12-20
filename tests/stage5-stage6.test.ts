@@ -503,9 +503,11 @@ required = [
 for r in required:
   assert r in names, f"Missing {r}"
 gradle_txt = z.read("android-agent/app/build.gradle.kts").decode()
-assert "SOSC_KEYSTORE_PATH" in gradle_txt and "bundle {" in gradle_txt
+assert "SOSC_KEYSTORE_PATH" in gradle_txt and "bundle {" in gradle_txt and "isReturnDefaultValues = true" in gradle_txt
+trust_txt = z.read("android-agent/app/src/main/java/org/sosc/udca/agent/AndroidPeerTrustStore.kt").decode()
+assert "seq <= enrolled.lastSequenceNumber || capturedAtMs <= enrolled.lastCapturedAtMs" in trust_txt and ".bak" in trust_txt
 srv_txt = z.read("android-agent/app/src/main/java/org/sosc/udca/agent/UdcaLocalNodeServer.kt").decode()
-assert "verifyEnrolledPeerStateSnapshot" in srv_txt and "verifyBearerToken" in srv_txt
+assert "verifyEnrolledPeerStateSnapshot" in srv_txt and "verifyBearerToken" in srv_txt and "physicalHandleReleased" in srv_txt
 arb_txt = z.read("android-agent/app/src/main/java/org/sosc/udca/agent/AndroidResourceArbitrator.kt").decode()
 assert "compareLeasePrecedence" in arb_txt and "acknowledgeHardwareFence" in arb_txt and "hydrateFromDisk" in arb_txt
 wf_txt = z.read(".github/workflows/build-android-apk.yml").decode()
@@ -642,6 +644,40 @@ print(len(names))`,
       const expiredIngest = await nodeA.coordinator.ingestPeerStateSnapshot(expiredSnap);
       assert.equal(expiredIngest.localLeasesYielded.length, 0);
       assert.equal(nodeA.arbitrator.listLeases(false).length, 1);
+
+      // Strict anti-replay enforcement on TypeScript core:
+      // 1) Reject non-positive sequenceNumber
+      const zeroSeqSnap = nodeB.nodeIdentity.signNodeState({
+        ...expiredSnap.payload,
+        sequenceNumber: 0,
+        capturedAt: new Date(Date.now() + 5000).toISOString(),
+      });
+      await assert.rejects(
+        () => nodeA.coordinator.ingestPeerStateSnapshot(zeroSeqSnap),
+        /Invalid state snapshot sequenceNumber/i
+      );
+
+      // 2) Reject repeated sequenceNumber even when capturedAt is strictly newer
+      const sameSeqNewerTs = nodeB.nodeIdentity.signNodeState({
+        ...expiredSnap.payload,
+        sequenceNumber: expiredSnap.payload.sequenceNumber,
+        capturedAt: new Date(Date.now() + 5000).toISOString(),
+      });
+      await assert.rejects(
+        () => nodeA.coordinator.ingestPeerStateSnapshot(sameSeqNewerTs),
+        /Stale or replayed state snapshot rejected/i
+      );
+
+      // 3) Reject non-advancing capturedAt even when sequenceNumber is higher
+      const higherSeqOldTs = nodeB.nodeIdentity.signNodeState({
+        ...expiredSnap.payload,
+        sequenceNumber: expiredSnap.payload.sequenceNumber + 1,
+        capturedAt: expiredSnap.payload.capturedAt,
+      });
+      await assert.rejects(
+        () => nodeA.coordinator.ingestPeerStateSnapshot(higherSeqOldTs),
+        /Stale or replayed state snapshot rejected/i
+      );
     } finally {
       await nodeA.close();
       await nodeB.close();

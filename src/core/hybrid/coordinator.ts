@@ -140,7 +140,7 @@ export class HybridCoordinator {
   }
 
   /**
-   * Local queue reconciliation when central coordination mode is restored.
+   * Local queue reconciliation when central coordination mode is restored in single-node mode.
    */
   reconcilePendingMutations(): { reconciledCount: number; remaining: number; scope: 'single_node_local_queue' } {
     if (!this.centralReachable) {
@@ -151,14 +151,96 @@ export class HybridCoordinator {
       };
     }
     let reconciled = 0;
+    const now = new Date().toISOString();
     for (const m of this.syncQueue) {
       if (!m.synced) {
         m.synced = true;
+        m.replayedAt = now;
         reconciled += 1;
       }
     }
     this.persist();
     return { reconciledCount: reconciled, remaining: 0, scope: 'single_node_local_queue' };
+  }
+
+  /**
+   * Federated offline-mutation replay across verified enrolled peer nodes.
+   * Only marks mutations synced when at least one online peer genuinely acknowledges state sync;
+   * if all peers fail or are unreachable, mutations remain pending (never simulated).
+   */
+  async reconcileWithPeers(
+    replayFn: (
+      mutations: PendingSyncMutation[]
+    ) => Promise<{ syncedPeers: string[]; failedPeers: string[]; error?: string }>
+  ): Promise<{
+    reconciledCount: number;
+    remaining: number;
+    scope: 'federated_peer_replay' | 'single_node_local_queue';
+    replayedToPeers: string[];
+    failedPeers: string[];
+  }> {
+    const unsynced = this.syncQueue.filter((m) => !m.synced);
+    if (!this.centralReachable) {
+      return {
+        reconciledCount: 0,
+        remaining: unsynced.length,
+        scope: this.verifiedPeerCount > 0 ? 'federated_peer_replay' : 'single_node_local_queue',
+        replayedToPeers: [],
+        failedPeers: [],
+      };
+    }
+
+    if (this.verifiedPeerCount === 0) {
+      const local = this.reconcilePendingMutations();
+      return {
+        ...local,
+        replayedToPeers: [],
+        failedPeers: [],
+      };
+    }
+
+    if (unsynced.length === 0) {
+      return {
+        reconciledCount: 0,
+        remaining: 0,
+        scope: 'federated_peer_replay',
+        replayedToPeers: [],
+        failedPeers: [],
+      };
+    }
+
+    const replayResult = await replayFn(unsynced);
+    const now = new Date().toISOString();
+
+    if (replayResult.syncedPeers.length > 0) {
+      for (const m of unsynced) {
+        m.synced = true;
+        m.replayedToPeers = [...replayResult.syncedPeers];
+        m.replayedAt = now;
+        m.replayError = undefined;
+      }
+      await this.flush();
+      return {
+        reconciledCount: unsynced.length,
+        remaining: 0,
+        scope: 'federated_peer_replay',
+        replayedToPeers: replayResult.syncedPeers,
+        failedPeers: replayResult.failedPeers,
+      };
+    }
+
+    // All peer sync attempts failed — keep mutations unsynced honestly
+    for (const m of unsynced) {
+      m.replayError = replayResult.error ?? 'No verified remote peer acknowledged synchronization.';
+    }
+    await this.flush();
+    return {
+      reconciledCount: 0,
+      remaining: unsynced.length,
+      scope: 'federated_peer_replay',
+      replayedToPeers: [],
+      failedPeers: replayResult.failedPeers,
+    };
   }
 
   canSubsystemOperate(systemId: string): { allowed: boolean; mode: CoordinationMode; reason: string } {

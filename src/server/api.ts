@@ -4,10 +4,14 @@ import {
   CONNECTOR_CATEGORY_CATALOG,
   EXAMPLE_CONTRACTS,
   PresentationEncoding,
+  SaieCandidateInput,
+  SdimAssuranceTier,
   SoSCPlatform,
   TransportProtocol,
   USICContract,
   validateUSICContract,
+  verifyDomainSignedEnvelope,
+  verifyKeyRotationRecord,
 } from '../core/index.js';
 import { createAndroidProjectZipBundle, inspectAndroidPackagingStatus } from './android-packager.js';
 import { OperatorSessionGuard } from './auth-middleware.js';
@@ -175,6 +179,83 @@ export function createApiRouter(
       res.status(201).json(result);
     } catch (err) {
       sendError(res, 400, 'REGISTRATION_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/discovery/lan-mdns', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const timeoutMs = typeof req.body?.timeoutMs === 'number' ? req.body.timeoutMs : 1200;
+      const event = await platform.discoverLanMdnsServices(timeoutMs);
+      res.json(event);
+    } catch (err) {
+      sendError(res, 400, 'LAN_DISCOVERY_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/discovery/reverse-hotspot', sessionGuard.requireOperatorSession, async (_req, res) => {
+    try {
+      const event = await platform.discoverReverseHotspotAndGateways();
+      res.json(event);
+    } catch (err) {
+      sendError(res, 400, 'REVERSE_HOTSPOT_DISCOVERY_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/discovery/socket-probe', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const host = typeof req.body?.host === 'string' ? req.body.host.trim() : '';
+      const port = Number(req.body?.port);
+      const allowedProtos = ['tcp', 'udp', 'websocket', 'mqtt', 'coap', 'http'] as const;
+      const protocol = allowedProtos.includes(req.body?.protocol) ? req.body.protocol : 'tcp';
+      const path = typeof req.body?.path === 'string' ? req.body.path.trim() : undefined;
+      if (!host || !Number.isInteger(port)) {
+        sendError(res, 400, 'INVALID_SOCKET_PROBE', 'host and integer port are required.');
+        return;
+      }
+      const event = await platform.discoverSocketEndpoint({ host, port, protocol, path });
+      res.json(event);
+    } catch (err) {
+      sendError(res, 400, 'SOCKET_PROBE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/discovery/browser-hardware', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const { channel, source, notes, devices } = req.body ?? {};
+      const allowedChannels = [
+        'web_bluetooth',
+        'web_usb',
+        'web_serial',
+        'web_hid',
+        'media_devices',
+        'browser_client',
+      ] as const;
+      if (!allowedChannels.includes(channel) || !Array.isArray(devices)) {
+        sendError(res, 400, 'INVALID_BROWSER_HARDWARE', 'Valid channel and devices[] array are required.');
+        return;
+      }
+      const sanitizedDevices = devices.slice(0, 32).map((d: any) => ({
+        systemId: String(d.systemId || '').trim().slice(0, 140),
+        name: String(d.name || 'Browser Device').trim().slice(0, 140),
+        classification: (['hardware_device', 'network_interface', 'software_application'].includes(
+          d.classification
+        )
+          ? d.classification
+          : 'hardware_device') as 'hardware_device' | 'network_interface' | 'software_application',
+        connectorCategory: String(d.connectorCategory || channel).slice(0, 60),
+        endpointUri: String(d.endpointUri || `browser://${channel}`).slice(0, 240),
+        liveDetails: d.liveDetails && typeof d.liveDetails === 'object' ? d.liveDetails : undefined,
+      })).filter((d: { systemId: string }) => d.systemId.length > 0);
+
+      const event = await platform.recordBrowserHardwareDiscovery({
+        channel,
+        source: typeof source === 'string' && source.trim() ? source.trim().slice(0, 160) : `Browser ${channel}`,
+        notes: typeof notes === 'string' ? notes.slice(0, 400) : `Discovered ${sanitizedDevices.length} browser-attached device(s).`,
+        devices: sanitizedDevices,
+      });
+      res.status(201).json(event);
+    } catch (err) {
+      sendError(res, 400, 'BROWSER_HARDWARE_ERROR', (err as Error).message);
     }
   });
 
@@ -590,10 +671,11 @@ export function createApiRouter(
     try {
       const localOnly = Boolean(req.body?.localOnly);
       const state = platform.hybrid.reportCentralServiceAvailability(!localOnly);
+      let reconciliation: unknown = undefined;
       if (localOnly) {
         platform.hybrid.enqueueOfflineMutation('registry', 'local-subsystem-state', 'upsert');
       } else {
-        platform.hybrid.reconcilePendingMutations();
+        reconciliation = await platform.reconcileHybridMutations();
       }
       await platform.hybrid.flush();
       await platform.security.recordAudit({
@@ -603,9 +685,98 @@ export function createApiRouter(
         outcome: 'recorded',
         details: { mode: state.mode, localSubsystems: state.localSubsystems.length },
       });
-      res.json({ hybrid: platform.hybrid.getState() });
+      res.json({ hybrid: platform.hybrid.getState(), reconciliation });
     } catch (err) {
       sendError(res, 500, 'HYBRID_MODE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/hybrid/reconcile', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const reconciliation = await platform.reconcileHybridMutations();
+      await platform.security.recordAudit({
+        category: 'hybrid_event',
+        actorId: getOperatorId(req),
+        action: 'hybrid_mutations_reconcile',
+        outcome: reconciliation.remaining === 0 ? 'success' : 'recorded',
+        details: reconciliation,
+      });
+      res.json({ hybrid: platform.hybrid.getState(), reconciliation });
+    } catch (err) {
+      sendError(res, 500, 'HYBRID_RECONCILE_ERROR', (err as Error).message);
+    }
+  });
+
+  // 10b. CAB — CENTRAL APPLICATION BRAIN (Unified Decision, Target Selection & Execution Core)
+  router.get('/cab/overview', (_req, res) => {
+    try {
+      res.json(platform.getCabSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'CAB_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/cab/unified-intelligence', async (req, res) => {
+    try {
+      const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : undefined;
+      const androidCtx = deviceId
+        ? platform.eac.privilegeRouter.deriveAndroidContextFromUdcr(platform.udcr.getDevice(deviceId))
+        : undefined;
+      res.json(await platform.brain.getUnifiedOperationalIntelligence(androidCtx));
+    } catch (err) {
+      sendError(res, 500, 'CAB_UNIFIED_INTELLIGENCE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/cab/stage2-validation', async (req, res) => {
+    try {
+      const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : undefined;
+      const androidCtx = deviceId
+        ? platform.eac.privilegeRouter.deriveAndroidContextFromUdcr(platform.udcr.getDevice(deviceId))
+        : undefined;
+      res.json(await platform.brain.runStage2ValidationReport(androidCtx));
+    } catch (err) {
+      sendError(res, 500, 'CAB_STAGE2_VALIDATION_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/cab/execute', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const {
+        capabilityId,
+        operationId,
+        input,
+        plane,
+        priority,
+        preferredSystemId,
+        preferredNodeId,
+        resourceKey,
+        allowRemote,
+        allowFailover,
+        requireVerified,
+      } = req.body ?? {};
+      if (typeof capabilityId !== 'string' || !capabilityId.trim() || typeof operationId !== 'string' || !operationId.trim()) {
+        sendError(res, 400, 'INVALID_CAB_REQUEST', 'capabilityId and operationId are required.');
+        return;
+      }
+      const result = await platform.brain.executeCoordinatedOperation({
+        actorId: getOperatorId(req),
+        sourcePath: 'direct_cab',
+        capabilityId: capabilityId.trim(),
+        operationId: operationId.trim(),
+        input: input && typeof input === 'object' ? (input as Record<string, unknown>) : {},
+        plane: plane === 'data' ? 'data' : 'control',
+        priority: typeof priority === 'number' ? priority : 50,
+        preferredSystemId: typeof preferredSystemId === 'string' && preferredSystemId.trim() ? preferredSystemId.trim() : undefined,
+        preferredNodeId: typeof preferredNodeId === 'string' && preferredNodeId.trim() ? preferredNodeId.trim() : undefined,
+        resourceKey: typeof resourceKey === 'string' && resourceKey.trim() ? resourceKey.trim() : undefined,
+        allowRemote: allowRemote !== false,
+        allowFailover: allowFailover !== false,
+        requireVerified: Boolean(requireVerified),
+      });
+      res.status(result.succeeded ? 200 : 422).json(result);
+    } catch (err) {
+      sendError(res, 400, 'CAB_EXECUTION_ERROR', (err as Error).message);
     }
   });
 
@@ -862,10 +1033,130 @@ export function createApiRouter(
     }
   });
 
+  router.get('/udca/resources', (_req, res) => {
+    try {
+      res.json({
+        resources: platform.arbitrator.listResources(),
+        reservations: platform.arbitrator.listReservations(true),
+        handoffs: platform.arbitrator.listHandoffs(),
+        federationOwnership: platform.arbitrator.listFederationOwnership(),
+      });
+    } catch (err) {
+      sendError(res, 500, 'UDCA_RESOURCES_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udca/resources/register', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const {
+        resourceKey,
+        displayName,
+        category,
+        resourceClass,
+        ownerNodeId,
+        ownerSystemId,
+        exclusiveByDefault,
+        accessPolicy,
+        capacity,
+        tags,
+        metadata,
+      } = req.body ?? {};
+      if (typeof resourceKey !== 'string' || !resourceKey.trim()) {
+        sendError(res, 400, 'INVALID_RESOURCE_REGISTRATION', 'resourceKey is required.');
+        return;
+      }
+      const allowedClasses = [
+        'local_cpu',
+        'local_memory',
+        'local_storage',
+        'network_interface',
+        'hardware_peripheral',
+        'connector_endpoint',
+        'remote_peer_capability',
+        'custom_lock',
+      ] as const;
+      const categoryToClass: Record<string, (typeof allowedClasses)[number]> = {
+        hardware: 'hardware_peripheral',
+        sensor: 'hardware_peripheral',
+        storage: 'local_storage',
+        network: 'network_interface',
+        compute: 'local_cpu',
+        software_lock: 'custom_lock',
+      };
+      const resolvedClass = allowedClasses.includes(resourceClass)
+        ? resourceClass
+        : categoryToClass[String(category ?? '')] ?? 'custom_lock';
+      const resolvedPolicy =
+        accessPolicy === 'shared' || accessPolicy === 'serialized' || accessPolicy === 'exclusive_reject'
+          ? accessPolicy
+          : exclusiveByDefault === false
+            ? 'shared'
+            : 'serialized';
+
+      const registered = await platform.arbitrator.registerResource({
+        resourceKey: resourceKey.trim(),
+        displayName: typeof displayName === 'string' && displayName.trim() ? displayName.trim() : resourceKey.trim(),
+        resourceClass: resolvedClass,
+        ownerNodeId:
+          typeof ownerNodeId === 'string' && ownerNodeId.trim()
+            ? ownerNodeId.trim()
+            : platform.nodeIdentity.getNodeId(),
+        ownerSystemId:
+          typeof ownerSystemId === 'string' && ownerSystemId.trim()
+            ? ownerSystemId.trim()
+            : 'sosc.operator',
+        accessPolicy: resolvedPolicy,
+        capacity: typeof capacity === 'number' && capacity >= 1 ? capacity : undefined,
+        metadata: {
+          ...(metadata && typeof metadata === 'object' ? (metadata as Record<string, unknown>) : {}),
+          ...(Array.isArray(tags) ? { tags: tags.map(String) } : {}),
+        },
+      });
+      res.status(201).json(registered);
+    } catch (err) {
+      sendError(res, 400, 'UDCA_RESOURCE_REGISTER_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udca/leases/:leaseId/renew', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const leaseId = String(req.params.leaseId);
+      const { actorSystemId, ttlSeconds, operatorOverride } = req.body ?? {};
+      const result = await platform.arbitrator.renewLease(leaseId, {
+        actorSystemId: typeof actorSystemId === 'string' ? actorSystemId : undefined,
+        ttlSeconds: typeof ttlSeconds === 'number' ? ttlSeconds : undefined,
+        operatorOverride: typeof actorSystemId === 'string' ? Boolean(operatorOverride) : true,
+      });
+      if (!result.allowed) {
+        const status =
+          result.errorCode === 'LEASE_NOT_FOUND'
+            ? 404
+            : result.errorCode === 'UNAUTHORIZED_LEASE_RENEWAL'
+              ? 403
+              : 409;
+        sendError(res, status, result.errorCode ?? 'UDCA_LEASE_RENEW_DENIED', result.message);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      sendError(res, 400, 'UDCA_LEASE_RENEW_ERROR', (err as Error).message);
+    }
+  });
+
   router.post('/udca/leases/:leaseId/release', sessionGuard.requireOperatorSession, async (req, res) => {
     try {
       const leaseId = String(req.params.leaseId);
-      const { released, promotedLeases } = await platform.arbitrator.releaseLeaseWithPromotion(leaseId);
+      const actorSystemId = typeof req.body?.actorSystemId === 'string' ? req.body.actorSystemId : undefined;
+      const operatorOverride =
+        typeof req.body?.operatorOverride === 'boolean' ? req.body.operatorOverride : !actorSystemId;
+      const { released, promotedLeases, unauthorized, errorMessage } = await platform.arbitrator.releaseLeaseWithPromotion(leaseId, {
+        actorSystemId,
+        operatorOverride,
+      });
+      if (unauthorized) {
+        sendError(res, 403, 'LEASE_OWNERSHIP_DENIED', errorMessage ?? 'Actor is not the lease holder.');
+        return;
+      }
       if (!released) {
         sendError(res, 404, 'LEASE_NOT_FOUND', `Lease "${leaseId}" not found.`);
         return;
@@ -873,6 +1164,166 @@ export function createApiRouter(
       res.json({ ...released, promotedLeases });
     } catch (err) {
       sendError(res, 400, 'UDCA_LEASE_RELEASE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udca/leases/fence-ack', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const resourceKey = typeof req.body?.resourceKey === 'string' ? req.body.resourceKey.trim() : '';
+      if (!resourceKey) {
+        sendError(res, 400, 'INVALID_FENCE_ACK', 'resourceKey is required.');
+        return;
+      }
+      const existing = platform.arbitrator
+        .listFederationOwnership()
+        .find((r) => r.resourceKey === resourceKey);
+      const leaseId =
+        typeof req.body?.leaseId === 'string' && req.body.leaseId.trim()
+          ? req.body.leaseId.trim()
+          : existing?.fencedLocalLeaseId ?? '';
+      const physicalHandleReleased = req.body?.physicalHandleReleased !== false;
+      const cleared = leaseId
+        ? await platform.arbitrator.acknowledgeHardwareFence(resourceKey, leaseId, physicalHandleReleased)
+        : false;
+      if (!cleared) {
+        sendError(res, 404, 'FENCE_NOT_FOUND', `No split-brain ownership fence found for "${resourceKey}".`);
+        return;
+      }
+      res.json({
+        cleared: true,
+        resourceKey,
+        leaseId,
+        acknowledgedBy: getOperatorId(req),
+      });
+    } catch (err) {
+      sendError(res, 400, 'UDCA_FENCE_ACK_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udca/leases/:leaseId/handoff', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const leaseId = String(req.params.leaseId);
+      const { toSystemId, toNodeId, purpose, reason } = req.body ?? {};
+      if (typeof toSystemId !== 'string' || !toSystemId.trim()) {
+        sendError(res, 400, 'INVALID_HANDOFF_REQUEST', 'toSystemId is required.');
+        return;
+      }
+      const handoff = await platform.arbitrator.initiateHandoff({
+        leaseId,
+        toSystemId: toSystemId.trim(),
+        toNodeId:
+          typeof toNodeId === 'string' && toNodeId.trim() ? toNodeId.trim() : platform.nodeIdentity.getNodeId(),
+        reason:
+          typeof reason === 'string' && reason.trim()
+            ? reason.trim()
+            : typeof purpose === 'string' && purpose.trim()
+              ? purpose.trim()
+              : 'Cooperative lease handoff',
+      });
+      res.status(201).json({ initiated: true, handoff });
+    } catch (err) {
+      sendError(res, 409, 'UDCA_HANDOFF_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udca/leases/handoffs/:handoffId/complete', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const handoffId = String(req.params.handoffId);
+      const drainConfirmed = req.body?.drainConfirmed !== false;
+      const result = await platform.arbitrator.completeHandoff(handoffId, drainConfirmed);
+      res.json({ completed: result.handoff.status === 'completed', ...result });
+    } catch (err) {
+      sendError(res, 409, 'UDCA_HANDOFF_COMPLETE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udca/leases/:leaseId/migrate', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const leaseId = String(req.params.leaseId);
+      const { targetNodeId, targetSystemId, reason } = req.body ?? {};
+      if (typeof targetNodeId !== 'string' || !targetNodeId.trim()) {
+        sendError(res, 400, 'INVALID_MIGRATE_REQUEST', 'targetNodeId is required.');
+        return;
+      }
+      const existingLease = platform.arbitrator.listLeases(true).find((l) => l.leaseId === leaseId);
+      const result = await platform.arbitrator.migrateLease({
+        leaseId,
+        targetNodeId: targetNodeId.trim(),
+        targetSystemId:
+          typeof targetSystemId === 'string' && targetSystemId.trim()
+            ? targetSystemId.trim()
+            : existingLease?.holderSystemId ?? 'sosc.operator',
+        reason: typeof reason === 'string' && reason.trim() ? reason.trim() : 'Operator lease migration',
+      });
+      res.json({ migrated: true, ...result });
+    } catch (err) {
+      sendError(res, 409, 'UDCA_MIGRATE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udca/reservations', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const {
+        resourceKey,
+        ownerSystemId,
+        requesterSystemId,
+        holderNodeId,
+        mode,
+        priority,
+        startAt,
+        startsAt,
+        endAt,
+        endsAt,
+        purpose,
+      } = req.body ?? {};
+      const resolvedStartsAt = typeof startsAt === 'string' ? startsAt : startAt;
+      const resolvedEndsAt = typeof endsAt === 'string' ? endsAt : endAt;
+      if (
+        typeof resourceKey !== 'string' ||
+        typeof ownerSystemId !== 'string' ||
+        typeof requesterSystemId !== 'string' ||
+        typeof resolvedStartsAt !== 'string' ||
+        typeof resolvedEndsAt !== 'string'
+      ) {
+        sendError(
+          res,
+          400,
+          'INVALID_RESERVATION_REQUEST',
+          'resourceKey, ownerSystemId, requesterSystemId, startsAt, and endsAt are required.'
+        );
+        return;
+      }
+      const result = await platform.arbitrator.scheduleReservation({
+        resourceKey,
+        ownerSystemId,
+        requesterSystemId,
+        holderNodeId:
+          typeof holderNodeId === 'string' && holderNodeId.trim()
+            ? holderNodeId.trim()
+            : platform.nodeIdentity.getNodeId(),
+        mode: mode === 'shared' ? 'shared' : 'exclusive',
+        priority: typeof priority === 'number' ? priority : 50,
+        startsAt: resolvedStartsAt,
+        endsAt: resolvedEndsAt,
+        purpose: typeof purpose === 'string' ? purpose : 'Scheduled reservation',
+      });
+      res.status(result.accepted ? 201 : 409).json({ ...result, scheduled: result.accepted });
+    } catch (err) {
+      sendError(res, 400, 'UDCA_RESERVATION_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udca/reservations/:reservationId/cancel', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const reservationId = String(req.params.reservationId);
+      const cancelled = await platform.arbitrator.cancelReservation(reservationId);
+      if (!cancelled) {
+        sendError(res, 404, 'RESERVATION_NOT_FOUND', `Reservation "${reservationId}" not found.`);
+        return;
+      }
+      res.json(cancelled);
+    } catch (err) {
+      sendError(res, 400, 'UDCA_RESERVATION_CANCEL_ERROR', (err as Error).message);
     }
   });
 
@@ -919,7 +1370,11 @@ export function createApiRouter(
     } catch (err) {
       const message = (err as Error).message;
       const status =
-        message.includes('not registered') || message.includes('verification failed') ? 403 : 400;
+        message.includes('not registered') ||
+        message.includes('verification failed') ||
+        message.includes('revoked')
+          ? 403
+          : 400;
       sendError(res, status, 'UDCA_STATE_SYNC_REJECTED', message);
     }
   });
@@ -955,6 +1410,77 @@ export function createApiRouter(
     }
   });
 
+  // UDCA Peer-to-Peer Cryptographically Authenticated Remote Step Execution.
+  // Fail-closed: verifies enrolled peer, SDIM revocation status, Ed25519 signature, targetNodeId,
+  // expiry, and single-use nonce anti-replay, then executes through local CentralApplicationBrain.
+  router.post('/udca/federation/execute-step', async (req, res) => {
+    try {
+      const envelope = req.body?.envelope ?? req.body;
+      if (!envelope || typeof envelope !== 'object' || !envelope.payload) {
+        sendError(res, 400, 'INVALID_REMOTE_EXECUTION', 'Signed remote execution envelope is required.');
+        return;
+      }
+      const execResult = await platform.coordinator.handleIncomingRemoteExecution(envelope, async (payload) => {
+        const cabRes = await platform.brain.executeCoordinatedOperation({
+          actorId: `peer:${payload.initiatorNodeId}`,
+          sourcePath: 'remote_federation',
+          capabilityId: payload.capabilityId,
+          operationId: payload.operationId,
+          input: payload.input,
+          plane: payload.plane,
+          priority: payload.priority,
+          correlationId: payload.correlationId,
+          preferredSystemId: payload.targetSystemId,
+          preferredNodeId: platform.nodeIdentity.getNodeId(),
+          resourceKey: payload.resourceKey,
+          allowRemote: false,
+          allowFailover: false,
+          skipSecurityCheck: true,
+        });
+        return {
+          requestId: payload.requestId,
+          executedOnNodeId: platform.nodeIdentity.getNodeId(),
+          targetSystemId: cabRes.targetSystemId,
+          capabilityId: payload.capabilityId,
+          operationId: payload.operationId,
+          succeeded: cabRes.succeeded,
+          durationMs: cabRes.durationMs,
+          output: cabRes.output,
+          error: cabRes.error,
+          deliveryReceiptId: cabRes.deliveryReceiptId,
+          leaseId: cabRes.leaseId,
+        };
+      });
+      await platform.security.recordAudit({
+        category: 'operation_execution',
+        actorId: String(envelope.payload.initiatorNodeId ?? 'unknown_peer'),
+        targetSystemId: execResult.targetSystemId,
+        action: `federated_execute:${String(envelope.payload.operationId ?? 'unknown')}`,
+        outcome: execResult.succeeded ? 'success' : 'failure',
+        details: {
+          requestId: execResult.requestId,
+          durationMs: execResult.durationMs,
+          leaseId: execResult.leaseId,
+        },
+      });
+      res.status(execResult.succeeded ? 200 : 422).json(execResult);
+    } catch (err) {
+      const message = (err as Error).message;
+      const lower = message.toLowerCase();
+      const status =
+        lower.includes('not enrolled') ||
+        lower.includes('revoked') ||
+        lower.includes('signature') ||
+        lower.includes('replay') ||
+        lower.includes('expired') ||
+        lower.includes('target mismatch') ||
+        lower.includes('intended for')
+          ? 403
+          : 400;
+      sendError(res, status, 'UDCA_REMOTE_EXECUTION_REJECTED', message);
+    }
+  });
+
   // UDCA v1.1 Operator-triggered capability failover evaluation across live verified peers
   router.post('/udca/coordination/evaluate-failover', sessionGuard.requireOperatorSession, async (req, res) => {
     try {
@@ -971,6 +1497,48 @@ export function createApiRouter(
       res.json(plan);
     } catch (err) {
       sendError(res, 400, 'UDCA_FAILOVER_ERROR', (err as Error).message);
+    }
+  });
+
+  // Executable capability failover: evaluates AND genuinely dispatches operation to verified alternate peer
+  router.post('/udca/coordination/execute-failover', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const capabilityId = typeof req.body?.capabilityId === 'string' ? req.body.capabilityId.trim() : '';
+      const operationId = typeof req.body?.operationId === 'string' ? req.body.operationId.trim() : '';
+      const unavailableNodeId =
+        typeof req.body?.unavailableNodeId === 'string' && req.body.unavailableNodeId.trim()
+          ? req.body.unavailableNodeId.trim()
+          : platform.nodeIdentity.getNodeId();
+      if (!capabilityId || !operationId) {
+        sendError(res, 400, 'INVALID_FAILOVER_EXECUTION', 'capabilityId and operationId are required.');
+        return;
+      }
+      const result = await platform.brain.executeCapabilityFailover({
+        actorId: getOperatorId(req),
+        capabilityId,
+        operationId,
+        unavailableNodeId,
+        input: req.body?.input && typeof req.body.input === 'object' ? (req.body.input as Record<string, unknown>) : {},
+        plane: req.body?.plane === 'data' ? 'data' : 'control',
+        priority: typeof req.body?.priority === 'number' ? req.body.priority : 80,
+        requireVerified: Boolean(req.body?.requireVerified),
+      });
+      await platform.security.recordAudit({
+        category: 'orchestration',
+        actorId: getOperatorId(req),
+        action: 'udca_executable_failover',
+        outcome: result.execution?.succeeded ? 'success' : 'failure',
+        details: {
+          capabilityId,
+          operationId,
+          unavailableNodeId,
+          planStatus: result.plan.status,
+          executedOnNodeId: result.execution?.executedOnNodeId,
+        },
+      });
+      res.status(result.execution?.succeeded ? 200 : 409).json(result);
+    } catch (err) {
+      sendError(res, 400, 'UDCA_FAILOVER_EXECUTE_ERROR', (err as Error).message);
     }
   });
 
@@ -1054,6 +1622,1229 @@ export function createApiRouter(
       return;
     }
     res.download(status.compiledAabPath, 'sosc-udca-agent.aab');
+  });
+
+  // 13. SDIM — SoSC DEVICE IDENTITY MODULE (Hardware-Backed Identity, Challenge-Response, Rotation, Revocation, Roaming)
+  router.get('/sdim/overview', (_req, res) => {
+    try {
+      res.json(platform.getSdimSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'SDIM_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/sdim/auth/challenge', (req, res) => {
+    try {
+      const expectedResponderNodeId =
+        typeof req.body?.expectedResponderNodeId === 'string'
+          ? req.body.expectedResponderNodeId.trim()
+          : undefined;
+      const ttlSeconds = typeof req.body?.ttlSeconds === 'number' ? req.body.ttlSeconds : 60;
+      const challenge = platform.sdim.issueChallenge({ expectedResponderNodeId, ttlSeconds });
+      res.status(201).json(challenge);
+    } catch (err) {
+      sendError(res, 400, 'SDIM_CHALLENGE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/sdim/auth/respond', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const challenge = req.body?.challenge;
+      if (!challenge || typeof challenge !== 'object') {
+        sendError(res, 400, 'INVALID_CHALLENGE', 'challenge object is required.');
+        return;
+      }
+      const signedResponse = platform.sdim.respondToChallenge(challenge);
+      res.status(200).json(signedResponse);
+    } catch (err) {
+      sendError(res, 400, 'SDIM_RESPOND_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/sdim/auth/verify', async (req, res) => {
+    try {
+      const response = req.body?.response;
+      if (!response || typeof response !== 'object' || !response.payload?.responderNodeId) {
+        sendError(res, 400, 'INVALID_RESPONSE', 'Signed challenge response is required.');
+        return;
+      }
+      const responderNodeId = String(response.payload.responderNodeId);
+      let pinnedKeyPem: string | null = null;
+      let expectedKeyVersion: number | undefined;
+      if (responderNodeId === platform.sdim.getLogicalNodeId()) {
+        pinnedKeyPem = platform.sdim.getActivePublicKeyPem();
+        expectedKeyVersion = platform.sdim.getKeyVersion();
+      } else {
+        const peer = platform.federation.getPeer(responderNodeId);
+        if (!peer) {
+          sendError(res, 403, 'PEER_NOT_ENROLLED', `Peer "${responderNodeId}" is not enrolled.`);
+          return;
+        }
+        if (peer.revoked || peer.status === 'revoked') {
+          sendError(res, 403, 'PEER_REVOKED', `Peer "${responderNodeId}" is revoked.`);
+          return;
+        }
+        pinnedKeyPem = peer.manifest.payload.publicKeyPem;
+        expectedKeyVersion = peer.keyVersion ?? 1;
+      }
+
+      const result = platform.sdim.verifyChallengeResponse(response, pinnedKeyPem, {
+        expectedKeyVersion,
+      });
+      if (!result.verified) {
+        sendError(res, 403, 'SDIM_CHALLENGE_REJECTED', result.reason ?? 'Challenge verification failed.');
+        return;
+      }
+      if (responderNodeId !== platform.sdim.getLogicalNodeId()) {
+        await platform.federation.recordPeerChallengeLiveness(
+          responderNodeId,
+          result.assuranceTier ?? 'tier0_software',
+          Boolean(response.payload.hardwareBacked)
+        );
+      }
+      res.json(result);
+    } catch (err) {
+      sendError(res, 400, 'SDIM_VERIFY_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/sdim/keys/rotate', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const reason =
+        typeof req.body?.reason === 'string' && req.body.reason.trim()
+          ? req.body.reason.trim()
+          : 'Operator-initiated SDIM operational key rotation';
+      const graceWindowSeconds =
+        typeof req.body?.graceWindowSeconds === 'number' ? req.body.graceWindowSeconds : 300;
+      const record = await platform.sdim.rotateOperationalKey(reason, graceWindowSeconds);
+      await platform.security.recordAudit({
+        category: 'identity',
+        actorId: getOperatorId(req),
+        action: 'sdim_local_key_rotated',
+        outcome: 'allowed',
+        details: {
+          logicalNodeId: record.payload.logicalNodeId,
+          fromKeyVersion: record.payload.fromKeyVersion,
+          toKeyVersion: record.payload.toKeyVersion,
+          reason,
+        },
+      });
+      res.status(201).json(record);
+    } catch (err) {
+      sendError(res, 400, 'SDIM_ROTATE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/sdim/peers/rotate', async (req, res) => {
+    try {
+      const record = req.body?.rotationRecord;
+      const peerNodeId = record?.payload?.logicalNodeId;
+      if (!record || typeof peerNodeId !== 'string') {
+        sendError(res, 400, 'INVALID_ROTATION_RECORD', 'Signed rotationRecord is required.');
+        return;
+      }
+      const peer = platform.federation.getPeer(peerNodeId);
+      if (!peer) {
+        sendError(res, 403, 'PEER_NOT_ENROLLED', `Peer "${peerNodeId}" is not enrolled.`);
+        return;
+      }
+      if (peer.revoked || peer.status === 'revoked' || platform.sdim.isNodeRevoked(peerNodeId)) {
+        sendError(res, 403, 'PEER_REVOKED', `Peer "${peerNodeId}" is revoked.`);
+        return;
+      }
+      const check = verifyKeyRotationRecord(
+        record,
+        peer.manifest.payload.publicKeyPem,
+        peer.keyVersion ?? 1,
+        peer.manifest.payload.sdim?.attestation?.hwRootPublicKeyPem
+      );
+      if (!check.valid) {
+        sendError(res, 403, 'SDIM_ROTATION_REJECTED', check.reason ?? 'Key rotation signature invalid.');
+        return;
+      }
+      const updated = await platform.federation.applyPeerKeyRotation(record);
+      await platform.security.recordAudit({
+        category: 'identity',
+        actorId: peerNodeId,
+        action: 'sdim_peer_key_rotated',
+        outcome: 'allowed',
+        details: {
+          fromKeyVersion: record.payload.fromKeyVersion,
+          toKeyVersion: record.payload.toKeyVersion,
+        },
+      });
+      res.json({ accepted: true, peer: updated });
+    } catch (err) {
+      sendError(res, 400, 'SDIM_PEER_ROTATE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/sdim/revocations', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const targetNodeId = typeof req.body?.targetNodeId === 'string' ? req.body.targetNodeId.trim() : '';
+      const reason =
+        typeof req.body?.reason === 'string' && req.body.reason.trim()
+          ? req.body.reason.trim()
+          : 'Operator credential revocation';
+      const scope = req.body?.scope === 'single_key_version' ? 'single_key_version' : 'all_keys';
+      const revokedKeyVersion =
+        typeof req.body?.revokedKeyVersion === 'number' ? req.body.revokedKeyVersion : undefined;
+      if (!targetNodeId) {
+        sendError(res, 400, 'INVALID_REVOCATION', 'targetNodeId is required.');
+        return;
+      }
+      const result = await platform.revokePeerAndReclaimLeases(
+        targetNodeId,
+        reason,
+        getOperatorId(req),
+        scope,
+        revokedKeyVersion
+      );
+      res.status(201).json(result);
+    } catch (err) {
+      sendError(res, 400, 'SDIM_REVOKE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/sdim/tickets', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const label = typeof req.body?.label === 'string' ? req.body.label : undefined;
+      const tier = req.body?.requiredMinTier as SdimAssuranceTier | undefined;
+      const ttlSeconds = typeof req.body?.ttlSeconds === 'number' ? req.body.ttlSeconds : 600;
+      const maxUses = typeof req.body?.maxUses === 'number' ? req.body.maxUses : 1;
+      const ticket = platform.sdim.issueEnrollmentTicket({
+        label,
+        requiredMinTier: tier,
+        ttlSeconds,
+        maxUses,
+      });
+      res.status(201).json(ticket);
+    } catch (err) {
+      sendError(res, 400, 'SDIM_TICKET_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/sdim/locators', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const locators = Array.isArray(req.body?.locators) ? req.body.locators : [];
+      const signedUpdate = await platform.sdim.updateLocalLocators(locators);
+      res.status(200).json(signedUpdate);
+    } catch (err) {
+      sendError(res, 400, 'SDIM_LOCATORS_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/sdim/peers/locators', async (req, res) => {
+    try {
+      const update = req.body?.roamingUpdate;
+      const peerNodeId = update?.payload?.nodeId;
+      if (!update || typeof peerNodeId !== 'string') {
+        sendError(res, 400, 'INVALID_ROAMING_UPDATE', 'Signed roamingUpdate is required.');
+        return;
+      }
+      const peer = platform.federation.getPeer(peerNodeId);
+      if (!peer) {
+        sendError(res, 403, 'PEER_NOT_ENROLLED', `Peer "${peerNodeId}" is not enrolled.`);
+        return;
+      }
+      if (peer.revoked || peer.status === 'revoked') {
+        sendError(res, 403, 'PEER_REVOKED', `Peer "${peerNodeId}" is revoked.`);
+        return;
+      }
+      const check = verifyDomainSignedEnvelope(update, 'sdim.fed.v1', peer.manifest.payload.publicKeyPem);
+      if (!check.valid) {
+        sendError(res, 403, 'SDIM_ROAMING_REJECTED', check.reason ?? 'Roaming update signature invalid.');
+        return;
+      }
+      const updated = await platform.federation.applyPeerRoamingUpdate(update);
+      res.json({ accepted: true, peer: updated });
+    } catch (err) {
+      sendError(res, 400, 'SDIM_PEER_LOCATORS_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/sdim/provisioning/apply', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const pkg = req.body?.provisioningPackage;
+      const localConsentGranted = Boolean(req.body?.localConsentGranted);
+      const expectedAuthorityPublicKeyPem =
+        typeof req.body?.authorityPublicKeyPem === 'string' && req.body.authorityPublicKeyPem.trim()
+          ? req.body.authorityPublicKeyPem.trim()
+          : platform.sdim.getActivePublicKeyPem();
+      if (!pkg || typeof pkg !== 'object') {
+        sendError(res, 400, 'INVALID_PROVISIONING_PACKAGE', 'provisioningPackage is required.');
+        return;
+      }
+      const result = await platform.sdim.applyProvisioningPackage(pkg, expectedAuthorityPublicKeyPem, {
+        localConsentGranted,
+      });
+      res.status(result.applied ? 200 : 403).json(result);
+    } catch (err) {
+      sendError(res, 400, 'SDIM_PROVISIONING_ERROR', (err as Error).message);
+    }
+  });
+
+  // 14. SAIE — SoSC ADAPTIVE INTELLIGENCE ENGINE (Advisory ML, Rank Assigner, Predictions, Governance & Benchmark)
+  router.get('/saie/overview', (_req, res) => {
+    try {
+      res.json(platform.getSaieSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'SAIE_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/saie/rank', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const capabilityId = typeof req.body?.capabilityId === 'string' ? req.body.capabilityId.trim() : '';
+      let candidates: SaieCandidateInput[] = Array.isArray(req.body?.candidates)
+        ? (req.body.candidates as SaieCandidateInput[])
+        : [];
+
+      if (candidates.length === 0) {
+        // Build live candidates strictly from real local registry + real enrolled federation peers
+        const localNodeId = platform.nodeIdentity.getNodeId();
+        const localAtt = platform.sdim.getAttestation();
+        const localMemPct =
+          os.totalmem() > 0 ? Math.round(((os.totalmem() - os.freemem()) / os.totalmem()) * 1000) / 10 : 0;
+
+        for (const cap of platform.registry.listCapabilities()) {
+          if (capabilityId && cap.capability.capabilityId !== capabilityId) continue;
+          candidates.push({
+            nodeId: localNodeId,
+            systemId: cap.systemId,
+            capabilityId: cap.capability.capabilityId,
+            verificationStatus: cap.verificationStatus,
+            authorized: true,
+            revoked: platform.sdim.getLifecycleState() === 'REVOKED',
+            suspended: platform.sdim.getLifecycleState() === 'SUSPENDED',
+            memoryUtilizationPct: localMemPct,
+            cpuLoadNorm: (os.loadavg()[0] ?? 0) / Math.max(1, os.cpus().length),
+            rttMs: 1,
+            consecutiveFailures: 0,
+            activeLeaseCount: platform.arbitrator.listLeases(false).length,
+            contendedResourceCount: platform.arbitrator.getContendedResourceKeys().length,
+            assuranceTier: localAtt.assuranceTier,
+            hardwareBacked: localAtt.hardwareBacked,
+            challengeLivenessVerified: true,
+          });
+        }
+
+        for (const peer of platform.federation.listPeers()) {
+          const snap = peer.lastStateSnapshot;
+          const peerCaps = snap?.payload.capabilities ?? [];
+          for (const cap of peerCaps) {
+            if (capabilityId && cap.capabilityId !== capabilityId) continue;
+            candidates.push({
+              nodeId: peer.nodeId,
+              systemId: cap.systemId,
+              capabilityId: cap.capabilityId,
+              verificationStatus: cap.verificationStatus,
+              authorized: peer.signatureVerified,
+              revoked: Boolean(peer.revoked || peer.status === 'revoked' || platform.sdim.isNodeRevoked(peer.nodeId)),
+              suspended: false,
+              memoryUtilizationPct: snap?.payload.workload.memoryUtilizationPct ?? 50,
+              cpuLoadNorm:
+                (snap?.payload.workload.cpuLoad1m ?? 0) / Math.max(1, snap?.payload.workload.cpuCount ?? 1),
+              rttMs: peer.rttMs,
+              consecutiveFailures: peer.consecutiveFailures ?? 0,
+              activeLeaseCount: snap?.payload.activeLeases.length ?? 0,
+              contendedResourceCount: snap?.payload.contendedResources.length ?? 0,
+              assuranceTier: peer.assuranceTier ?? peer.manifest.payload.sdim?.assuranceTier,
+              hardwareBacked: peer.hardwareBacked ?? peer.manifest.payload.sdim?.hardwareBacked,
+              challengeLivenessVerified: Boolean(peer.lastChallengeVerifiedAt),
+            });
+          }
+        }
+      }
+
+      const result = platform.saie.rankCandidates(candidates);
+      res.json(result);
+    } catch (err) {
+      sendError(res, 400, 'SAIE_RANK_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/saie/feedback', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const { sourceNodeId, systemId, capabilityId, actionType, succeeded, latencyMs, contentionOccurred, resourceKey, note } =
+        req.body ?? {};
+      if (typeof sourceNodeId !== 'string' || typeof systemId !== 'string' || typeof capabilityId !== 'string') {
+        sendError(res, 400, 'INVALID_FEEDBACK', 'sourceNodeId, systemId, and capabilityId are required.');
+        return;
+      }
+      if (platform.sdim.isNodeRevoked(sourceNodeId)) {
+        sendError(res, 403, 'SOURCE_REVOKED', `Cannot accept feedback from revoked node "${sourceNodeId}".`);
+        return;
+      }
+      const result = await platform.saie.recordOutcomeFeedback({
+        actorId: getOperatorId(req),
+        sourceNodeId,
+        systemId,
+        capabilityId,
+        actionType: actionType || 'orchestration_step',
+        succeeded: Boolean(succeeded),
+        latencyMs: typeof latencyMs === 'number' && Number.isFinite(latencyMs) ? Math.max(0, latencyMs) : 25,
+        contentionOccurred: typeof contentionOccurred === 'boolean' ? contentionOccurred : undefined,
+        resourceKey: typeof resourceKey === 'string' ? resourceKey : undefined,
+        note: typeof note === 'string' ? note : undefined,
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      sendError(res, 400, 'SAIE_FEEDBACK_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/saie/governance/snapshot', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const reason =
+        typeof req.body?.reason === 'string' && req.body.reason.trim()
+          ? req.body.reason.trim()
+          : 'Operator validated model checkpoint';
+      const snap = await platform.saie.createModelSnapshot(reason);
+      await platform.security.recordAudit({
+        category: 'orchestration',
+        actorId: getOperatorId(req),
+        action: 'saie_model_snapshot_created',
+        outcome: 'allowed',
+        details: { versionId: snap.versionId, reason },
+      });
+      res.status(201).json(snap);
+    } catch (err) {
+      sendError(res, 400, 'SAIE_SNAPSHOT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/saie/governance/rollback', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const versionId = typeof req.body?.versionId === 'string' ? req.body.versionId.trim() : '';
+      if (!versionId) {
+        sendError(res, 400, 'INVALID_VERSION_ID', 'versionId is required.');
+        return;
+      }
+      const restored = await platform.saie.rollbackToVersion(versionId);
+      await platform.security.recordAudit({
+        category: 'orchestration',
+        actorId: getOperatorId(req),
+        action: 'saie_model_rollback',
+        outcome: 'allowed',
+        details: { versionId: restored.versionId },
+      });
+      res.json(restored);
+    } catch (err) {
+      sendError(res, 400, 'SAIE_ROLLBACK_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/saie/federation/aggregate', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const updates = Array.isArray(req.body?.updates) ? req.body.updates : [];
+      const result = await platform.saie.aggregateFederatedUpdates(updates, (nodeId) => {
+        const peer = platform.federation.getPeer(nodeId);
+        if (!peer) {
+          return { allowed: false, reason: `Peer "${nodeId}" is not enrolled in federation.` };
+        }
+        if (peer.revoked || peer.status === 'revoked' || platform.sdim.isNodeRevoked(nodeId)) {
+          return { allowed: false, reason: `Peer "${nodeId}" is revoked under SDIM policy.` };
+        }
+        return { allowed: true };
+      });
+      res.json(result);
+    } catch (err) {
+      sendError(res, 400, 'SAIE_FEDERATION_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/saie/benchmark', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const episodes = typeof req.body?.episodes === 'number' ? req.body.episodes : 120;
+      const metrics = await platform.saie.runBaselineComparisonBenchmark(episodes);
+      res.json(metrics);
+    } catch (err) {
+      sendError(res, 500, 'SAIE_BENCHMARK_ERROR', (err as Error).message);
+    }
+  });
+
+  // 15. EAC — EXECUTABLE ACTIONS CONSOLE (Command Centre, Action Library, Device Ops, Automation, Approval & History)
+  router.get('/eac/overview', (_req, res) => {
+    try {
+      res.json(platform.getEacSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'EAC_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/eac/actions', (_req, res) => {
+    try {
+      res.json({ actions: platform.eac.listActionLibrary() });
+    } catch (err) {
+      sendError(res, 500, 'EAC_ACTIONS_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/eac/devices', (_req, res) => {
+    try {
+      res.json({ targets: platform.eac.listDeviceOperationTargets() });
+    } catch (err) {
+      sendError(res, 500, 'EAC_DEVICES_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/eac/executions', (req, res) => {
+    try {
+      const limit = Math.max(1, Math.min(200, Number(req.query.limit ?? 60)));
+      res.json({ executions: platform.eac.listExecutions(limit) });
+    } catch (err) {
+      sendError(res, 500, 'EAC_EXECUTIONS_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/eac/executions/:executionId', (req, res) => {
+    const record = platform.eac.getExecution(String(req.params.executionId));
+    if (!record) {
+      sendError(res, 404, 'EAC_EXECUTION_NOT_FOUND', `Execution "${req.params.executionId}" not found.`);
+      return;
+    }
+    res.json(record);
+  });
+
+  router.post('/eac/commands', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const steps = Array.isArray(body.steps)
+        ? body.steps
+        : typeof body.actionId === 'string'
+          ? [
+              {
+                actionId: body.actionId,
+                targetSystemId: typeof body.targetSystemId === 'string' ? body.targetSystemId : undefined,
+                targetNodeId: typeof body.targetNodeId === 'string' ? body.targetNodeId : undefined,
+                parameters: typeof body.parameters === 'object' && body.parameters ? body.parameters : {},
+              },
+            ]
+          : [];
+      if (steps.length === 0) {
+        sendError(res, 400, 'INVALID_COMMAND', 'steps[] or actionId is required.');
+        return;
+      }
+
+      const record = await platform.eac.submitCommand({
+        title: typeof body.title === 'string' ? body.title : undefined,
+        intentSummary: typeof body.intentSummary === 'string' ? body.intentSummary : undefined,
+        steps,
+        requestedBy: getOperatorId(req),
+        priority: typeof body.priority === 'number' ? body.priority : 50,
+        stopOnFailure: typeof body.stopOnFailure === 'boolean' ? body.stopOnFailure : true,
+        elevationGrantId: typeof body.elevationGrantId === 'string' ? body.elevationGrantId : undefined,
+        source:
+          body.source === 'device_operations' || body.source === 'recovery_action'
+            ? body.source
+            : 'operator_console',
+      });
+
+      const httpStatus =
+        record.status === 'denied' ? 403 : record.status === 'awaiting_approval' ? 202 : 201;
+      res.status(httpStatus).json(record);
+    } catch (err) {
+      sendError(res, 400, 'EAC_COMMAND_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/eac/approvals/:executionId/approve', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const executionId = String(req.params.executionId);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+      const result = await platform.eac.approveExecution(executionId, getOperatorId(req), reason);
+      res.status(result.status === 'denied' ? 403 : 200).json(result);
+    } catch (err) {
+      sendError(res, 400, 'EAC_APPROVE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/eac/approvals/:executionId/reject', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const executionId = String(req.params.executionId);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+      const result = await platform.eac.rejectExecution(executionId, getOperatorId(req), reason);
+      res.json(result);
+    } catch (err) {
+      sendError(res, 400, 'EAC_REJECT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/eac/elevations', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const operatorId =
+        typeof body.operatorId === 'string' && body.operatorId.trim()
+          ? body.operatorId.trim()
+          : getOperatorId(req);
+      const level = body.level === 'critical' ? 'critical' : 'elevated';
+      const ttlSeconds = typeof body.ttlSeconds === 'number' ? body.ttlSeconds : 600;
+      const justification = typeof body.justification === 'string' ? body.justification : '';
+      const allowedCategories = Array.isArray(body.allowedCategories) ? body.allowedCategories : undefined;
+      const grant = await platform.eac.grantPrivilegeElevation({
+        operatorId,
+        grantedBy: getOperatorId(req),
+        level,
+        allowedCategories,
+        ttlSeconds,
+        justification,
+      });
+      res.status(201).json(grant);
+    } catch (err) {
+      sendError(res, 400, 'EAC_ELEVATION_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/eac/elevations/:elevationId/revoke', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const elevationId = String(req.params.elevationId);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+      const revoked = await platform.eac.revokePrivilegeElevation(elevationId, getOperatorId(req), reason);
+      res.json(revoked);
+    } catch (err) {
+      sendError(res, 400, 'EAC_ELEVATION_REVOKE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/eac/automations', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const triggerType =
+        body.triggerType === 'scheduled_interval' || body.triggerType === 'conditional_trigger'
+          ? body.triggerType
+          : 'manual_sequence';
+      const rule = await platform.eac.createAutomation({
+        name: typeof body.name === 'string' ? body.name : '',
+        description: typeof body.description === 'string' ? body.description : undefined,
+        triggerType,
+        intervalSeconds: typeof body.intervalSeconds === 'number' ? body.intervalSeconds : undefined,
+        condition: typeof body.condition === 'object' && body.condition ? body.condition : undefined,
+        steps: Array.isArray(body.steps) ? body.steps : [],
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : true,
+        createdBy: getOperatorId(req),
+      });
+      res.status(201).json(rule);
+    } catch (err) {
+      sendError(res, 400, 'EAC_AUTOMATION_CREATE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/eac/automations/:ruleId/toggle', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const ruleId = String(req.params.ruleId);
+      const enabled = Boolean(req.body?.enabled);
+      const updated = await platform.eac.toggleAutomation(ruleId, enabled, getOperatorId(req));
+      res.json(updated);
+    } catch (err) {
+      sendError(res, 400, 'EAC_AUTOMATION_TOGGLE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/eac/automations/:ruleId/run', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const ruleId = String(req.params.ruleId);
+      const force = Boolean(req.body?.force);
+      const result = await platform.eac.evaluateAndRunAutomation(ruleId, getOperatorId(req), force);
+      res.json(result);
+    } catch (err) {
+      sendError(res, 400, 'EAC_AUTOMATION_RUN_ERROR', (err as Error).message);
+    }
+  });
+
+  router.delete('/eac/automations/:ruleId', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const ruleId = String(req.params.ruleId);
+      const deleted = await platform.eac.deleteAutomation(ruleId, getOperatorId(req));
+      if (!deleted) {
+        sendError(res, 404, 'EAC_AUTOMATION_NOT_FOUND', `Automation "${ruleId}" not found.`);
+        return;
+      }
+      res.json({ deleted: true, ruleId });
+    } catch (err) {
+      sendError(res, 400, 'EAC_AUTOMATION_DELETE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/eac/executions/:executionId/recover', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const executionId = String(req.params.executionId);
+      const recoveryAction = req.body?.recoveryAction;
+      const targetId = typeof req.body?.targetId === 'string' ? req.body.targetId : undefined;
+      if (typeof recoveryAction !== 'string') {
+        sendError(res, 400, 'INVALID_RECOVERY_ACTION', 'recoveryAction is required.');
+        return;
+      }
+      const outcome = await platform.eac.recoverExecution(
+        executionId,
+        recoveryAction as any,
+        getOperatorId(req),
+        targetId
+      );
+      res.json(outcome);
+    } catch (err) {
+      sendError(res, 400, 'EAC_RECOVER_ERROR', (err as Error).message);
+    }
+  });
+
+  // =========================================================================
+  // SIM / UICC Secure Element Integration (OMAPI / Java Card / URAL)
+  // =========================================================================
+
+  router.get('/secure-element/overview', (_req, res) => {
+    try {
+      res.json(platform.secureElement.getOverviewSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'SECURE_ELEMENT_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/secure-element/discover', sessionGuard.requireOperatorSession, async (_req, res) => {
+    try {
+      const result = await platform.secureElement.discoverReaders();
+      res.json(result);
+    } catch (err) {
+      sendError(res, 400, 'SECURE_ELEMENT_DISCOVER_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/secure-element/android-report', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const readers = Array.isArray(body.readers) ? body.readers : [];
+      const deviceNodeId =
+        typeof body.deviceNodeId === 'string' && body.deviceNodeId.trim()
+          ? body.deviceNodeId.trim()
+          : platform.nodeIdentity.getNodeId();
+      const ingested = await platform.secureElement.ingestRemoteAndroidReaderReport(deviceNodeId, readers);
+      res.status(201).json({ deviceNodeId, readers: ingested });
+    } catch (err) {
+      sendError(res, 400, 'SECURE_ELEMENT_REPORT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/secure-element/enroll', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const readerId = typeof body.readerId === 'string' ? body.readerId.trim() : '';
+      if (!readerId) {
+        sendError(res, 400, 'INVALID_SE_ENROLL', 'readerId is required.');
+        return;
+      }
+      const record = await platform.secureElement.enrollReaderIdentity({
+        readerId,
+        operatorId: getOperatorId(req),
+        deviceNodeId: typeof body.deviceNodeId === 'string' ? body.deviceNodeId.trim() : undefined,
+      });
+      res.status(201).json(record);
+    } catch (err) {
+      sendError(res, 400, 'SECURE_ELEMENT_ENROLL_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/secure-element/authenticate', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const secureElementId = typeof body.secureElementId === 'string' ? body.secureElementId.trim() : '';
+      const operationId = typeof body.operationId === 'string' ? body.operationId.trim() : '';
+      if (!secureElementId || !operationId) {
+        sendError(res, 400, 'INVALID_SE_AUTH', 'secureElementId and operationId are required.');
+        return;
+      }
+      const outcome = await platform.secureElement.authenticateOperation({
+        secureElementId,
+        operationId,
+        operatorId: getOperatorId(req),
+        sessionId:
+          typeof body.sessionId === 'string' && body.sessionId.trim()
+            ? body.sessionId.trim()
+            : `se_sess_${Date.now()}`,
+        deviceNodeId: typeof body.deviceNodeId === 'string' ? body.deviceNodeId : undefined,
+      });
+      res.status(outcome.verified ? 200 : 403).json(outcome);
+    } catch (err) {
+      sendError(res, 400, 'SECURE_ELEMENT_AUTH_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/secure-element/identities/:seId/revoke', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const secureElementId = String(req.params.seId);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : 'Operator security revocation';
+      const revoked = await platform.secureElement.revokeIdentity({
+        secureElementId,
+        actorId: getOperatorId(req),
+        reason,
+      });
+      res.json(revoked);
+    } catch (err) {
+      sendError(res, 400, 'SECURE_ELEMENT_REVOKE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/secure-element/policies', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.operationPattern !== 'string' || !body.operationPattern.trim()) {
+        sendError(res, 400, 'INVALID_SE_POLICY', 'operationPattern is required.');
+        return;
+      }
+      const saved = platform.secureElement.upsertPolicy({
+        policyId:
+          typeof body.policyId === 'string' && body.policyId.trim()
+            ? body.policyId.trim()
+            : `sepol_${Date.now()}`,
+        operationPattern: body.operationPattern.trim(),
+        requireHardwareBackedAuth: Boolean(body.requireHardwareBackedAuth ?? body.requireSecureElement ?? true),
+        allowSimulatedInTests: Boolean(body.allowSimulatedInTests ?? false),
+        maxChallengeAgeSeconds:
+          typeof body.maxChallengeAgeSeconds === 'number'
+            ? body.maxChallengeAgeSeconds
+            : typeof body.maxFreshnessSeconds === 'number'
+              ? body.maxFreshnessSeconds
+              : 120,
+        requireDeviceBindingMatch: body.requireDeviceBindingMatch !== false,
+        description: typeof body.description === 'string' ? body.description : 'Operator-configured SE policy',
+      });
+      res.status(201).json(saved);
+    } catch (err) {
+      sendError(res, 400, 'SECURE_ELEMENT_POLICY_ERROR', (err as Error).message);
+    }
+  });
+
+  // =========================================================================
+  // Universal Protocol Fabric (UPF) & 7-Layer OSI Binary Intelligence Engine
+  // =========================================================================
+
+  router.get('/upf/overview', (_req, res) => {
+    try {
+      res.json(platform.upf.getOverviewSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'UPF_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/upf/receive', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      let rawBytes: Buffer;
+      if (typeof body.frameHex === 'string' && body.frameHex.trim()) {
+        const cleanHex = body.frameHex.replace(/[\s:-]+/g, '');
+        if (!/^[0-9a-fA-F]+$/.test(cleanHex) || cleanHex.length % 2 !== 0 || cleanHex.length > 65536) {
+          sendError(res, 400, 'INVALID_FRAME_HEX', 'frameHex must be an even-length hex string (max 32KB).');
+          return;
+        }
+        rawBytes = Buffer.from(cleanHex, 'hex');
+      } else if (typeof body.frameUtf8 === 'string' && body.frameUtf8.length > 0) {
+        if (body.frameUtf8.length > 32768) {
+          sendError(res, 400, 'FRAME_TOO_LARGE', 'frameUtf8 exceeds 32KB limit.');
+          return;
+        }
+        rawBytes = Buffer.from(body.frameUtf8, 'utf8');
+      } else {
+        sendError(res, 400, 'INVALID_UPF_FRAME', 'Either frameHex or frameUtf8 is required.');
+        return;
+      }
+
+      const outcome = await platform.upf.receiveAndDecode({
+        rawBytes,
+        sourceDeviceId: typeof body.sourceDeviceId === 'string' ? body.sourceDeviceId : undefined,
+        expectedProtocolId: typeof body.expectedProtocolId === 'string' ? body.expectedProtocolId : undefined,
+      });
+      res.status(200).json(outcome);
+    } catch (err) {
+      sendError(res, 400, 'UPF_RECEIVE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/upf/translate', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const targetProtocolId = typeof body.targetProtocolId === 'string' ? body.targetProtocolId.trim() : '';
+      if (!targetProtocolId) {
+        sendError(res, 400, 'INVALID_UPF_TRANSLATE', 'targetProtocolId is required.');
+        return;
+      }
+      let rawInboundBytes: Buffer | undefined;
+      if (typeof body.frameHex === 'string' && body.frameHex.trim()) {
+        const cleanHex = body.frameHex.replace(/[\s:-]+/g, '');
+        if (!/^[0-9a-fA-F]+$/.test(cleanHex) || cleanHex.length % 2 !== 0 || cleanHex.length > 65536) {
+          sendError(res, 400, 'INVALID_FRAME_HEX', 'frameHex must be a valid even-length hex string.');
+          return;
+        }
+        rawInboundBytes = Buffer.from(cleanHex, 'hex');
+      } else if (typeof body.frameUtf8 === 'string' && body.frameUtf8.length > 0) {
+        rawInboundBytes = Buffer.from(body.frameUtf8, 'utf8');
+      }
+
+      const result = await platform.upf.translateAndBridge({
+        rawInboundBytes,
+        normalizedMessage: body.normalizedMessage,
+        sourceDeviceId: typeof body.sourceDeviceId === 'string' ? body.sourceDeviceId : undefined,
+        expectedSourceProtocolId: typeof body.expectedSourceProtocolId === 'string' ? body.expectedSourceProtocolId : undefined,
+        targetProtocolId,
+        actorId: getOperatorId(req),
+        dispatchOverBus: body.dispatchOverBus,
+      });
+      res.status(result.succeeded ? 200 : 422).json(result);
+    } catch (err) {
+      sendError(res, 400, 'UPF_TRANSLATE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/upf/protocols/custom', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const spec = req.body ?? {};
+      const saved = await platform.upf.registerCustomProtocolSpec(spec, getOperatorId(req));
+      res.status(201).json(saved);
+    } catch (err) {
+      sendError(res, 400, 'UPF_CUSTOM_SPEC_ERROR', (err as Error).message);
+    }
+  });
+
+  // Native Industrial Protocol Support Layer (Modbus RTU/TCP, PROFINET, EtherCAT, CANopen, PROFIBUS DP, OPC UA, HART)
+  router.get('/upf/industrial', (_req, res) => {
+    try {
+      res.json(platform.upf.getIndustrialProtocolSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'UPF_INDUSTRIAL_ERROR', (err as Error).message);
+    }
+  });
+
+  // Expandable 10-Domain Universal Protocol & Hardware Interface Catalogue (UPHIC)
+  router.get('/upf/catalogue', (_req, res) => {
+    try {
+      res.json(platform.upf.getUniversalCatalogueSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'UPF_CATALOGUE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/upf/catalogue', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const saved = await platform.upf.registerCatalogueEntry(req.body ?? {});
+      res.status(201).json(saved);
+    } catch (err) {
+      sendError(res, 400, 'UPF_CATALOGUE_REGISTER_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/upf/industrial/build', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.protocolId !== 'string' || typeof body.operation !== 'string') {
+        sendError(res, 400, 'INVALID_INDUSTRIAL_COMMAND', 'protocolId and operation are required.');
+        return;
+      }
+      const built = platform.upf.buildIndustrialCommand({
+        protocolId: body.protocolId as any,
+        operation: body.operation,
+        parameters: body.parameters && typeof body.parameters === 'object' ? body.parameters : {},
+      });
+      res.status(200).json(built);
+    } catch (err) {
+      sendError(res, 400, 'UPF_INDUSTRIAL_BUILD_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/upf/industrial/exchange', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const protocolId = typeof body.protocolId === 'string' ? body.protocolId.trim() : '';
+      const host = typeof body.host === 'string' ? body.host.trim() : '';
+      const port = Number(body.port);
+      if (
+        !['modbus_tcp', 'opc_ua_binary', 'ethercat_ecat', 'hart_fieldcomm'].includes(protocolId) ||
+        !host ||
+        !Number.isInteger(port) ||
+        port < 1 ||
+        port > 65535
+      ) {
+        sendError(
+          res,
+          400,
+          'INVALID_INDUSTRIAL_EXCHANGE',
+          'Valid protocolId (modbus_tcp|opc_ua_binary|ethercat_ecat|hart_fieldcomm), host, and port (1-65535) are required.'
+        );
+        return;
+      }
+      const result = await platform.upf.executeIndustrialTransport({
+        protocolId: protocolId as 'modbus_tcp' | 'opc_ua_binary' | 'ethercat_ecat' | 'hart_fieldcomm',
+        host,
+        port,
+        requestHex: typeof body.requestHex === 'string' ? body.requestHex : undefined,
+        operation: typeof body.operation === 'string' ? body.operation : undefined,
+        parameters: body.parameters && typeof body.parameters === 'object' ? body.parameters : undefined,
+        timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : 1500,
+        actorId: getOperatorId(req),
+        resourceKey: typeof body.resourceKey === 'string' ? body.resourceKey : undefined,
+        priority: typeof body.priority === 'number' ? body.priority : undefined,
+        queueIfBusy: typeof body.queueIfBusy === 'boolean' ? body.queueIfBusy : true,
+        maxWaitMs: typeof body.maxWaitMs === 'number' ? body.maxWaitMs : undefined,
+      });
+      if (result.succeeded && result.decodedResponse) {
+        await platform.udcr.ingestDiscoveredDevice({
+          deviceId: `ind.${protocolId}.${host.replace(/[^a-zA-Z0-9]/g, '_')}_${port}`,
+          displayName: `${result.decodedResponse.protocolName} @ ${host}:${port}`,
+          discoverySource: `industrial_${result.transport}_exchange`,
+          ipAddress: host,
+          interfaces: ['lan_ip'],
+          supportedProtocols: [protocolId],
+          endpointUri: `${protocolId}://${host}:${port}`,
+          capabilities: result.decodedResponse.inferredCapabilities,
+        });
+      }
+      res.status(result.succeeded ? 200 : 502).json(result);
+    } catch (err) {
+      sendError(res, 400, 'UPF_INDUSTRIAL_EXCHANGE_ERROR', (err as Error).message);
+    }
+  });
+
+  // Unified Linux & Android Privilege Execution Environments (Executable Actions Engine)
+  router.get('/eac/privilege-environments', async (req, res) => {
+    try {
+      const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : undefined;
+      const androidCtx = deviceId
+        ? platform.eac.privilegeRouter.deriveAndroidContextFromUdcr(platform.udcr.getDevice(deviceId))
+        : undefined;
+      res.json(await platform.eac.inspectPrivilegeEnvironments(androidCtx));
+    } catch (err) {
+      sendError(res, 500, 'EAC_PRIVILEGE_ENV_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/eac/hardware-privilege-assessment', async (req, res) => {
+    try {
+      const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : undefined;
+      const androidCtx = deviceId
+        ? platform.eac.privilegeRouter.deriveAndroidContextFromUdcr(platform.udcr.getDevice(deviceId))
+        : undefined;
+      res.json(await platform.eac.privilegeRouter.runHardwarePrivilegeAssessment({ androidContext: androidCtx }));
+    } catch (err) {
+      sendError(res, 500, 'EAC_HARDWARE_ASSESSMENT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/eac/privilege-environments/resolve', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.requiredPrivilege !== 'string' || !['linux', 'android'].includes(body.targetPlatform)) {
+        sendError(res, 400, 'INVALID_PRIVILEGE_RESOLVE', 'requiredPrivilege and targetPlatform (linux|android) are required.');
+        return;
+      }
+      const androidContext =
+        body.androidContext ??
+        (typeof body.targetDeviceId === 'string'
+          ? platform.eac.privilegeRouter.deriveAndroidContextFromUdcr(platform.udcr.getDevice(body.targetDeviceId))
+          : undefined);
+      const decision = await platform.eac.resolvePrivilegePathway({
+        actionId: typeof body.actionId === 'string' && body.actionId.trim() ? body.actionId.trim() : 'operator.action',
+        requiredPrivilege: body.requiredPrivilege,
+        targetPlatform: body.targetPlatform,
+        targetDeviceId: typeof body.targetDeviceId === 'string' ? body.targetDeviceId : undefined,
+        androidContext,
+      });
+      res.json(decision);
+    } catch (err) {
+      sendError(res, 400, 'EAC_PRIVILEGE_RESOLVE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/eac/privilege-environments/execute', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.operationKey !== 'string' || !body.operationKey.trim()) {
+        sendError(res, 400, 'INVALID_PRIVILEGE_EXEC', 'operationKey is required.');
+        return;
+      }
+      const androidContext =
+        body.androidContext ??
+        (typeof body.targetDeviceId === 'string'
+          ? platform.eac.privilegeRouter.deriveAndroidContextFromUdcr(platform.udcr.getDevice(body.targetDeviceId))
+          : undefined);
+      const result = await platform.eac.executePrivilegePathwayOperation({
+        operationKey: body.operationKey.trim(),
+        targetDeviceId: typeof body.targetDeviceId === 'string' ? body.targetDeviceId : undefined,
+        androidContext,
+        actorId: getOperatorId(req),
+      });
+      res.status(result.succeeded ? 200 : 403).json(result);
+    } catch (err) {
+      sendError(res, 400, 'EAC_PRIVILEGE_EXEC_ERROR', (err as Error).message);
+    }
+  });
+
+  // =========================================================================
+  // Universal Device Capability Registry (UDCR) & Global Manufacturer Ecosystem
+  // =========================================================================
+
+  router.get('/discovery/udcr', (_req, res) => {
+    try {
+      res.json(platform.udcr.getOverviewSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'UDCR_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/discovery/udcr/ingest', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.deviceId !== 'string' || !body.deviceId.trim() || typeof body.displayName !== 'string' || !body.displayName.trim()) {
+        sendError(res, 400, 'INVALID_UDCR_DEVICE', 'deviceId and displayName are required.');
+        return;
+      }
+      const record = await platform.udcr.ingestDiscoveredDevice({
+        deviceId: body.deviceId.trim(),
+        systemId: typeof body.systemId === 'string' ? body.systemId : undefined,
+        displayName: body.displayName.trim(),
+        discoverySource: typeof body.discoverySource === 'string' ? body.discoverySource : 'operator_hardware_report',
+        usbVendorId: body.usbVendorId,
+        usbProductId: body.usbProductId,
+        serialNumber: typeof body.serialNumber === 'string' ? body.serialNumber : undefined,
+        macAddress: typeof body.macAddress === 'string' ? body.macAddress : undefined,
+        ipAddress: typeof body.ipAddress === 'string' ? body.ipAddress : undefined,
+        bluetoothAddress: typeof body.bluetoothAddress === 'string' ? body.bluetoothAddress : undefined,
+        manufacturerHint: typeof body.manufacturerHint === 'string' ? body.manufacturerHint : undefined,
+        modelHint: typeof body.modelHint === 'string' ? body.modelHint : undefined,
+        interfaces: Array.isArray(body.interfaces) && body.interfaces.length > 0 ? body.interfaces : ['usb'],
+        supportedProtocols: Array.isArray(body.supportedProtocols) ? body.supportedProtocols : undefined,
+        endpointUri: typeof body.endpointUri === 'string' ? body.endpointUri : undefined,
+        capabilities: Array.isArray(body.capabilities) ? body.capabilities : undefined,
+      });
+      res.status(201).json(record);
+    } catch (err) {
+      sendError(res, 400, 'UDCR_INGEST_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/discovery/udcr/:deviceId/stage', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const deviceId = String(req.params.deviceId);
+      const body = req.body ?? {};
+      const stage = body.stage;
+      if (!['detected', 'identified', 'permitted', 'connected', 'operational'].includes(stage)) {
+        sendError(res, 400, 'INVALID_LIFECYCLE_STAGE', 'Valid stage (detected|identified|permitted|connected|operational) is required.');
+        return;
+      }
+      const updated = await platform.udcr.advanceVerificationStage({
+        deviceId,
+        stage,
+        method: typeof body.method === 'string' && body.method.trim() ? body.method.trim() : 'operator_verification',
+        detail: typeof body.detail === 'string' && body.detail.trim() ? body.detail.trim() : `Verified stage ${stage}.`,
+        ownershipScope: typeof body.ownershipScope === 'string' ? body.ownershipScope : undefined,
+        grantedPermissions: Array.isArray(body.grantedPermissions) ? body.grantedPermissions : undefined,
+        missingPermissions: Array.isArray(body.missingPermissions) ? body.missingPermissions : undefined,
+        endpointUri: typeof body.endpointUri === 'string' ? body.endpointUri : undefined,
+        latencyMs: typeof body.latencyMs === 'number' ? body.latencyMs : undefined,
+        capabilities: Array.isArray(body.capabilities) ? body.capabilities : undefined,
+      });
+      res.json(updated);
+    } catch (err) {
+      sendError(res, 409, 'UDCR_STAGE_TRANSITION_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/discovery/udcr/:deviceId/disconnect', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const deviceId = String(req.params.deviceId);
+      const reason =
+        typeof req.body?.reason === 'string' && req.body.reason.trim()
+          ? req.body.reason.trim()
+          : 'Operator or transport reported device disconnect';
+      const outcome = await platform.handleDeviceDisconnect(deviceId, reason, getOperatorId(req));
+      res.json(outcome);
+    } catch (err) {
+      sendError(res, 500, 'UDCR_DISCONNECT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/discovery/udcr/android-admin-report', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.deviceId !== 'string' || !body.deviceId.trim()) {
+        sendError(res, 400, 'INVALID_ANDROID_ADMIN_REPORT', 'deviceId is required.');
+        return;
+      }
+      const updated = await platform.udcr.ingestAndroidAdminReport({
+        deviceId: body.deviceId.trim(),
+        displayName: typeof body.displayName === 'string' ? body.displayName : body.deviceId.trim(),
+        manufacturer: typeof body.manufacturer === 'string' ? body.manufacturer : 'Android Device',
+        model: typeof body.model === 'string' ? body.model : 'Managed Endpoint',
+        deviceOwnerVerified: Boolean(body.deviceOwnerVerified),
+        profileOwnerVerified: Boolean(body.profileOwnerVerified),
+        orgOwnedWorkProfileVerified: Boolean(body.orgOwnedWorkProfileVerified),
+        grantedPermissions: Array.isArray(body.grantedPermissions) ? body.grantedPermissions.map(String) : [],
+        missingPermissions: Array.isArray(body.missingPermissions) ? body.missingPermissions.map(String) : [],
+        endpointUri: typeof body.endpointUri === 'string' ? body.endpointUri : undefined,
+        omapiSupported: Boolean(body.omapiSupported ?? body.nativeOmapiServiceSupported),
+      });
+      platform.eac.privilegeRouter.registerAndroidPrivilegeContext({
+        deviceId: body.deviceId.trim(),
+        displayName: typeof body.displayName === 'string' ? body.displayName : body.deviceId.trim(),
+        deviceOwnerVerified: Boolean(body.deviceOwnerVerified),
+        profileOwnerVerified: Boolean(body.profileOwnerVerified),
+        knoxSdkVerified: Boolean(body.knoxSdkAvailable ?? body.knoxSdkVerified),
+        adbShellAuthorized: Boolean(body.adbShellAuthorized ?? body.adbDebuggingEnabled),
+        systemAppVerified: Boolean(body.systemAppVerified),
+        nativeServiceVerified: Boolean(body.nativeOmapiServiceSupported ?? body.omapiSupported ?? body.nativeServiceVerified),
+        rootSuperuserVerified: Boolean(body.rootSuperuserVerified ?? body.suBinaryDetected),
+        grantedPermissions: Array.isArray(body.grantedPermissions) ? body.grantedPermissions.map(String) : [],
+      });
+      res.status(201).json(updated);
+    } catch (err) {
+      sendError(res, 400, 'ANDROID_ADMIN_REPORT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/discovery/ecosystem', (_req, res) => {
+    try {
+      res.json(platform.ecosystemRegistry.getOverviewSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'ECOSYSTEM_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/discovery/ecosystem/resolve', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const device = typeof body.deviceId === 'string' ? platform.udcr.getDevice(body.deviceId) : undefined;
+      const upfIds = platform.upf.listAdapters().map((a) => a.protocolId);
+      const resolution = platform.ecosystemRegistry.resolveIntegration(
+        {
+          device,
+          usbVendorId: typeof body.usbVendorId === 'string' ? body.usbVendorId : undefined,
+          manufacturerQuery: typeof body.manufacturerQuery === 'string' ? body.manufacturerQuery : undefined,
+          protocolHint: typeof body.protocolHint === 'string' ? body.protocolHint : undefined,
+          sector: typeof body.sector === 'string' ? body.sector : undefined,
+        },
+        upfIds
+      );
+      res.json(resolution);
+    } catch (err) {
+      sendError(res, 400, 'ECOSYSTEM_RESOLVE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/discovery/ecosystem/references', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const saved = await platform.ecosystemRegistry.registerReference(req.body ?? {});
+      res.status(201).json(saved);
+    } catch (err) {
+      sendError(res, 400, 'ECOSYSTEM_REFERENCE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/discovery/ecosystem/packages', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const result = await platform.ecosystemRegistry.verifyAndRegisterPackage(body.manifest ?? body, {
+        approveImmediately: Boolean(body.approveImmediately),
+        operatorId: getOperatorId(req),
+      });
+      res.status(result.accepted ? 201 : 403).json(result);
+    } catch (err) {
+      sendError(res, 400, 'ECOSYSTEM_PACKAGE_ERROR', (err as Error).message);
+    }
   });
 
   return { router, sessionGuard };

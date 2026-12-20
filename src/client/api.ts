@@ -6,14 +6,18 @@
 
 export type NavSectionId =
   | 'overview'
+  | 'eac'
   | 'discovery'
   | 'registry'
   | 'capabilities'
   | 'connectors'
   | 'communication'
+  | 'upf'
   | 'security'
   | 'orchestration'
   | 'udca'
+  | 'sdim'
+  | 'saie'
   | 'developer'
   | 'settings';
 
@@ -141,6 +145,43 @@ export const soscApi = {
     apiRequest<any>('/discovery/remote-http', {
       method: 'POST',
       body: JSON.stringify({ targetUrl }),
+    }),
+  discoverLanMdns: (timeoutMs = 1200) =>
+    apiRequest<any>('/discovery/lan-mdns', {
+      method: 'POST',
+      body: JSON.stringify({ timeoutMs }),
+    }),
+  discoverReverseHotspot: () =>
+    apiRequest<any>('/discovery/reverse-hotspot', {
+      method: 'POST',
+      body: '{}',
+    }),
+  discoverSocketEndpoint: (body: {
+    host: string;
+    port: number;
+    protocol: 'tcp' | 'udp' | 'websocket' | 'mqtt' | 'coap' | 'http';
+    path?: string;
+  }) =>
+    apiRequest<any>('/discovery/socket-probe', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  recordBrowserHardwareDiscovery: (body: {
+    channel: 'web_bluetooth' | 'web_usb' | 'web_serial' | 'web_hid' | 'media_devices' | 'browser_client';
+    source: string;
+    notes: string;
+    devices: Array<{
+      systemId: string;
+      name: string;
+      classification: 'hardware_device' | 'iot_device' | 'edge_node' | 'software_application';
+      connectorCategory: string;
+      endpointUri: string;
+      liveDetails?: Record<string, unknown>;
+    }>;
+  }) =>
+    apiRequest<any>('/discovery/browser-hardware', {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
   registerConnector: (type: 'host_runtime' | 'workspace_inbox' | 'remote_rest' | 'external_sdk', endpointUri?: string) =>
     apiRequest<any>('/discovery/register', {
@@ -273,6 +314,42 @@ export const soscApi = {
       method: 'POST',
       body: JSON.stringify({ localOnly }),
     }),
+  reconcileHybridMutations: () =>
+    apiRequest<any>('/hybrid/reconcile', {
+      method: 'POST',
+      body: '{}',
+    }),
+
+  getCabOverview: () => apiRequest<any>('/cab/overview'),
+  getCabUnifiedIntelligence: (deviceId?: string) =>
+    apiRequest<any>(
+      deviceId
+        ? `/cab/unified-intelligence?deviceId=${encodeURIComponent(deviceId)}`
+        : '/cab/unified-intelligence'
+    ),
+  getStage2Validation: (deviceId?: string) =>
+    apiRequest<any>(
+      deviceId
+        ? `/cab/stage2-validation?deviceId=${encodeURIComponent(deviceId)}`
+        : '/cab/stage2-validation'
+    ),
+  executeCabOperation: (body: {
+    capabilityId: string;
+    operationId: string;
+    input?: Record<string, unknown>;
+    plane?: 'control' | 'data';
+    priority?: number;
+    preferredSystemId?: string;
+    preferredNodeId?: string;
+    resourceKey?: string;
+    allowRemote?: boolean;
+    allowFailover?: boolean;
+    requireVerified?: boolean;
+  }) =>
+    apiRequest<any>('/cab/execute', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 
   getUdcaOverview: () => apiRequest<any>('/udca/overview'),
   getUdcaNodeManifest: () => apiRequest<any>('/udca/node-manifest'),
@@ -303,6 +380,73 @@ export const soscApi = {
     apiRequest<any>('/udca/coordination/evaluate-failover', {
       method: 'POST',
       body: JSON.stringify({ capabilityId, unavailableNodeId }),
+    }),
+  executeUdcaFailover: (body: {
+    capabilityId: string;
+    operationId: string;
+    unavailableNodeId?: string;
+    input?: Record<string, unknown>;
+    requireVerified?: boolean;
+  }) =>
+    apiRequest<any>('/udca/coordination/execute-failover', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  registerUdcaResource: (body: {
+    resourceKey: string;
+    displayName?: string;
+    category?: 'hardware' | 'sensor' | 'storage' | 'network' | 'compute' | 'software_lock';
+    ownerSystemId?: string;
+    exclusiveByDefault?: boolean;
+    tags?: string[];
+  }) =>
+    apiRequest<any>('/udca/resources/register', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  renewUdcaLease: (leaseId: string, ttlSeconds?: number) =>
+    apiRequest<any>(`/udca/leases/${encodeURIComponent(leaseId)}/renew`, {
+      method: 'POST',
+      body: JSON.stringify({ ttlSeconds }),
+    }),
+  acknowledgeUdcaFence: (resourceKey: string) =>
+    apiRequest<any>('/udca/leases/fence-ack', {
+      method: 'POST',
+      body: JSON.stringify({ resourceKey }),
+    }),
+  scheduleUdcaReservation: (body: {
+    resourceKey: string;
+    ownerSystemId: string;
+    requesterSystemId: string;
+    mode: 'exclusive' | 'shared';
+    priority?: number;
+    startAt: string;
+    endAt: string;
+    purpose?: string;
+  }) =>
+    apiRequest<any>('/udca/reservations', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  cancelUdcaReservation: (reservationId: string) =>
+    apiRequest<any>(`/udca/reservations/${encodeURIComponent(reservationId)}/cancel`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  initiateUdcaHandoff: (leaseId: string, toSystemId: string, toNodeId?: string) =>
+    apiRequest<any>(`/udca/leases/${encodeURIComponent(leaseId)}/handoff`, {
+      method: 'POST',
+      body: JSON.stringify({ toSystemId, toNodeId }),
+    }),
+  completeUdcaHandoff: (handoffId: string, drainConfirmed = true) =>
+    apiRequest<any>(`/udca/leases/handoffs/${encodeURIComponent(handoffId)}/complete`, {
+      method: 'POST',
+      body: JSON.stringify({ drainConfirmed }),
+    }),
+  migrateUdcaLease: (leaseId: string, targetNodeId: string, targetSystemId?: string, reason?: string) =>
+    apiRequest<any>(`/udca/leases/${encodeURIComponent(leaseId)}/migrate`, {
+      method: 'POST',
+      body: JSON.stringify({ targetNodeId, targetSystemId, reason }),
     }),
   negotiateUdcaCapabilities: (body: {
     initiatorSystemId: string;
@@ -365,4 +509,217 @@ export const soscApi = {
       body: '{}',
     }),
   getAndroidStatus: () => apiRequest<any>('/android/status'),
+
+  // SDIM — SoSC Device Identity Module
+  getSdimOverview: () => apiRequest<any>('/sdim/overview'),
+  issueSdimChallenge: (expectedResponderNodeId?: string, ttlSeconds = 60) =>
+    apiRequest<any>('/sdim/auth/challenge', {
+      method: 'POST',
+      body: JSON.stringify({ expectedResponderNodeId, ttlSeconds }),
+    }),
+  respondSdimChallenge: (challenge: unknown) =>
+    apiRequest<any>('/sdim/auth/respond', {
+      method: 'POST',
+      body: JSON.stringify({ challenge }),
+    }),
+  verifySdimChallengeResponse: (response: unknown) =>
+    apiRequest<any>('/sdim/auth/verify', {
+      method: 'POST',
+      body: JSON.stringify({ response }),
+    }),
+  rotateSdimKey: (reason: string, graceWindowSeconds = 300) =>
+    apiRequest<any>('/sdim/keys/rotate', {
+      method: 'POST',
+      body: JSON.stringify({ reason, graceWindowSeconds }),
+    }),
+  revokeSdimPeer: (targetNodeId: string, reason: string) =>
+    apiRequest<any>('/sdim/revocations', {
+      method: 'POST',
+      body: JSON.stringify({ targetNodeId, reason }),
+    }),
+  issueSdimEnrollmentTicket: (body: {
+    label?: string;
+    requiredMinTier?: string;
+    ttlSeconds?: number;
+    maxUses?: number;
+  }) =>
+    apiRequest<any>('/sdim/tickets', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateSdimLocators: (locators: Array<{ transport: string; uri: string; priority: number; interfaceClass: string }>) =>
+    apiRequest<any>('/sdim/locators', {
+      method: 'POST',
+      body: JSON.stringify({ locators }),
+    }),
+
+  // SAIE — SoSC Adaptive Intelligence Engine
+  getSaieOverview: () => apiRequest<any>('/saie/overview'),
+  rankSaieCandidates: (body: { capabilityId?: string; candidates?: unknown[] }) =>
+    apiRequest<any>('/saie/rank', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  recordSaieFeedback: (body: {
+    sourceNodeId: string;
+    systemId: string;
+    capabilityId: string;
+    actionType?: string;
+    succeeded: boolean;
+    latencyMs?: number;
+    contentionOccurred?: boolean;
+    note?: string;
+  }) =>
+    apiRequest<any>('/saie/feedback', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  createSaieModelSnapshot: (reason: string) =>
+    apiRequest<any>('/saie/governance/snapshot', {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  rollbackSaieModel: (versionId: string) =>
+    apiRequest<any>('/saie/governance/rollback', {
+      method: 'POST',
+      body: JSON.stringify({ versionId }),
+    }),
+  runSaieBenchmark: (episodes = 120) =>
+    apiRequest<any>('/saie/benchmark', {
+      method: 'POST',
+      body: JSON.stringify({ episodes }),
+    }),
+
+  // EAC — Executable Actions Console
+  getEacOverview: () => apiRequest<any>('/eac/overview'),
+  submitEacCommand: (body: {
+    title?: string;
+    intentSummary?: string;
+    steps: Array<{
+      actionId: string;
+      targetSystemId?: string;
+      targetNodeId?: string;
+      parameters?: Record<string, unknown>;
+    }>;
+    priority?: number;
+    stopOnFailure?: boolean;
+    elevationGrantId?: string;
+    source?: 'operator_console' | 'device_operations' | 'recovery_action';
+  }) =>
+    apiRequest<any>('/eac/commands', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  approveEacExecution: (executionId: string, reason?: string) =>
+    apiRequest<any>(`/eac/approvals/${encodeURIComponent(executionId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  rejectEacExecution: (executionId: string, reason?: string) =>
+    apiRequest<any>(`/eac/approvals/${encodeURIComponent(executionId)}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  grantEacElevation: (body: {
+    operatorId?: string;
+    level: 'elevated' | 'critical';
+    ttlSeconds?: number;
+    justification: string;
+    allowedCategories?: string[];
+  }) =>
+    apiRequest<any>('/eac/elevations', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  revokeEacElevation: (elevationId: string, reason?: string) =>
+    apiRequest<any>(`/eac/elevations/${encodeURIComponent(elevationId)}/revoke`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  createEacAutomation: (body: {
+    name: string;
+    description?: string;
+    triggerType: 'manual_sequence' | 'scheduled_interval' | 'conditional_trigger';
+    intervalSeconds?: number;
+    condition?: { metric: string; threshold?: number };
+    steps: Array<{ actionId: string; parameters?: Record<string, unknown> }>;
+    enabled?: boolean;
+  }) =>
+    apiRequest<any>('/eac/automations', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  toggleEacAutomation: (ruleId: string, enabled: boolean) =>
+    apiRequest<any>(`/eac/automations/${encodeURIComponent(ruleId)}/toggle`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
+  runEacAutomation: (ruleId: string, force = false) =>
+    apiRequest<any>(`/eac/automations/${encodeURIComponent(ruleId)}/run`, {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
+  deleteEacAutomation: (ruleId: string) =>
+    apiRequest<any>(`/eac/automations/${encodeURIComponent(ruleId)}`, {
+      method: 'DELETE',
+    }),
+  recoverEacExecution: (executionId: string, recoveryAction: string, targetId?: string) =>
+    apiRequest<any>(`/eac/executions/${encodeURIComponent(executionId)}/recover`, {
+      method: 'POST',
+      body: JSON.stringify({ recoveryAction, targetId }),
+    }),
+
+  // SIM / UICC Secure Element
+  getSecureElementOverview: () => apiRequest<any>('/secure-element/overview'),
+  discoverSecureElementReaders: () =>
+    apiRequest<any>('/secure-element/discover', { method: 'POST', body: '{}' }),
+
+  // 7-Layer Universal Protocol Fabric (UPF / UPIE) + Native Industrial Protocol Support Layer
+  getUpfOverview: () => apiRequest<any>('/upf/overview'),
+  receiveUpfFrame: (body: { frameHex?: string; frameUtf8?: string; sourceDeviceId?: string; expectedProtocolId?: string }) =>
+    apiRequest<any>('/upf/receive', { method: 'POST', body: JSON.stringify(body) }),
+  translateUpfFrame: (body: { frameHex?: string; frameUtf8?: string; targetProtocolId: string; sourceDeviceId?: string }) =>
+    apiRequest<any>('/upf/translate', { method: 'POST', body: JSON.stringify(body) }),
+  registerCustomUpfProtocol: (spec: Record<string, unknown>) =>
+    apiRequest<any>('/upf/protocols/custom', { method: 'POST', body: JSON.stringify(spec) }),
+  getIndustrialProtocols: () => apiRequest<any>('/upf/industrial'),
+  buildIndustrialCommand: (body: { protocolId: string; operation: string; parameters?: Record<string, unknown> }) =>
+    apiRequest<any>('/upf/industrial/build', { method: 'POST', body: JSON.stringify(body) }),
+  executeIndustrialExchange: (body: {
+    protocolId: string;
+    host: string;
+    port: number;
+    requestHex?: string;
+    operation?: string;
+    parameters?: Record<string, unknown>;
+  }) => apiRequest<any>('/upf/industrial/exchange', { method: 'POST', body: JSON.stringify(body) }),
+
+  // Unified Linux & Android Privilege Execution Environments (EAC)
+  getPrivilegeEnvironments: (deviceId?: string) =>
+    apiRequest<any>(deviceId ? `/eac/privilege-environments?deviceId=${encodeURIComponent(deviceId)}` : '/eac/privilege-environments'),
+  getHardwarePrivilegeAssessment: (deviceId?: string) =>
+    apiRequest<any>(
+      deviceId
+        ? `/eac/hardware-privilege-assessment?deviceId=${encodeURIComponent(deviceId)}`
+        : '/eac/hardware-privilege-assessment'
+    ),
+  resolvePrivilegePathway: (body: {
+    actionId?: string;
+    requiredPrivilege: string;
+    targetPlatform: 'linux' | 'android';
+    targetDeviceId?: string;
+    androidContext?: Record<string, unknown>;
+  }) => apiRequest<any>('/eac/privilege-environments/resolve', { method: 'POST', body: JSON.stringify(body) }),
+  executePrivilegePathway: (body: { operationKey: string; targetDeviceId?: string; androidContext?: Record<string, unknown> }) =>
+    apiRequest<any>('/eac/privilege-environments/execute', { method: 'POST', body: JSON.stringify(body) }),
+
+  // Universal Device Capability Registry (UDCR) & Global Manufacturer Ecosystem
+  getUdcrOverview: () => apiRequest<any>('/discovery/udcr'),
+  ingestUdcrDevice: (body: Record<string, unknown>) =>
+    apiRequest<any>('/discovery/udcr/ingest', { method: 'POST', body: JSON.stringify(body) }),
+  advanceUdcrStage: (deviceId: string, body: Record<string, unknown>) =>
+    apiRequest<any>(`/discovery/udcr/${encodeURIComponent(deviceId)}/stage`, { method: 'POST', body: JSON.stringify(body) }),
+  getEcosystemOverview: () => apiRequest<any>('/discovery/ecosystem'),
+  resolveEcosystemIntegration: (body: { deviceId?: string; usbVendorId?: string; manufacturerQuery?: string; protocolHint?: string }) =>
+    apiRequest<any>('/discovery/ecosystem/resolve', { method: 'POST', body: JSON.stringify(body) }),
 };

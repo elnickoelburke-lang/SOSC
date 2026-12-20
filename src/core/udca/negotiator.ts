@@ -98,11 +98,13 @@ export class CapabilityNegotiator {
 
   async negotiate(request: CapabilityNegotiationRequest): Promise<CapabilityNegotiationResult> {
     const initiator = this.registry.getSystem(request.initiatorSystemId);
+    const initiatorSecIdentity = initiator ? null : this.security.getIdentity(request.initiatorSystemId);
     const target = this.registry.getSystem(request.targetSystemId);
 
-    if (!initiator) {
+    if (!initiator && !initiatorSecIdentity) {
       throw new Error(`Initiator system "${request.initiatorSystemId}" is not registered.`);
     }
+    const resolvedInitiatorId = initiator?.systemId ?? request.initiatorSystemId;
     if (!target) {
       throw new Error(`Target system "${request.targetSystemId}" is not registered.`);
     }
@@ -110,7 +112,7 @@ export class CapabilityNegotiator {
     // 1. Contract & Protocol Version Negotiation
     const initiatorVersions = request.supportedContractVersions?.length
       ? request.supportedContractVersions
-      : [initiator.contract.contractVersion];
+      : [initiator?.contract.contractVersion ?? '1.0.0'];
     const targetVersions = [target.contract.contractVersion];
     const verCheck = negotiateProtocolVersion(initiatorVersions, targetVersions);
     const usicCompat = checkUSICVersionCompatibility(target.contract.contractVersion);
@@ -141,7 +143,7 @@ export class CapabilityNegotiator {
       preferredEncodings.find((e) => e === 'gzip+json' || e === 'json') ?? 'json';
 
     // 3. Trust Evaluation
-    const initiatorIdentity = this.security.getIdentity(initiator.systemId);
+    const initiatorIdentity = this.security.getIdentity(resolvedInitiatorId);
     const targetIdentity = this.security.getIdentity(target.systemId);
     const initiatorTrust = initiatorIdentity?.trustLevel ?? 'untrusted';
     const targetTrust = targetIdentity?.trustLevel ?? 'untrusted';
@@ -173,7 +175,7 @@ export class CapabilityNegotiator {
       if (requiredPermissions.length === 0) return true;
       return activeGrants.some(
         (g) =>
-          g.subjectSystemId === initiator.systemId &&
+          g.subjectSystemId === resolvedInitiatorId &&
           g.targetSystemId === target.systemId &&
           g.capabilityId === capabilityId &&
           requiredPermissions.every((scope) => g.scopes.includes(scope))
@@ -274,7 +276,7 @@ export class CapabilityNegotiator {
     const result: CapabilityNegotiationResult = {
       negotiationId: `neg_${crypto.randomBytes(6).toString('hex')}`,
       createdAt: new Date().toISOString(),
-      initiatorSystemId: initiator.systemId,
+      initiatorSystemId: resolvedInitiatorId,
       targetSystemId: target.systemId,
       status,
       negotiatedContractVersion: verCheck.negotiatedVersion,

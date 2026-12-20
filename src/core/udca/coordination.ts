@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import { HybridCoordinator } from '../hybrid/coordinator.js';
 import { CapabilityRegistry } from '../registry/registry.js';
+import { AdaptiveIntelligenceEngine } from '../saie/engine.js';
+import { SaieCandidateInput } from '../saie/types.js';
+import { SdimSecurityKernel, verifyDomainSignedEnvelope } from '../sdim/engine.js';
+import { SdimAssuranceTier } from '../sdim/types.js';
 import { MemoryStorageAdapter, StorageAdapter } from '../storage/storage.js';
 import { ResourceArbitrator } from './arbitrator.js';
 import { fetchPeerEndpoint, PeerFederationManager } from './federation.js';
@@ -12,7 +16,10 @@ import {
   NodeCapabilityStateSummary,
   NodeHealthState,
   NodeLeaseSummary,
+  RemoteStepExecutionPayload,
+  RemoteStepExecutionResult,
   SignedNodeStateSnapshot,
+  SignedRemoteStepExecutionEnvelope,
 } from './types.js';
 
 const COORD_EVENTS_NS = 'udca_coordination_events';
@@ -74,11 +81,16 @@ export class DistributedCoordinator {
   private readonly federation: PeerFederationManager;
   private readonly hybrid: HybridCoordinator;
   private readonly storage: StorageAdapter;
+  private readonly sdim?: SdimSecurityKernel;
+  private readonly saie?: AdaptiveIntelligenceEngine;
   private readonly stalePeerTimeoutMs: number;
 
   private sequenceNumber = 0;
+  private lastCapturedAtMs = 0;
   private events: AutonomousCoordinationEvent[] = [];
   private failoverPlans = new Map<string, CapabilityFailoverPlan>();
+  private seenRemoteExecutionNonces = new Map<string, number>();
+  private autonomousTimer?: ReturnType<typeof setInterval>;
 
   constructor(deps: {
     identity: UniversalNodeIdentityManager;
@@ -87,6 +99,8 @@ export class DistributedCoordinator {
     federation: PeerFederationManager;
     hybrid: HybridCoordinator;
     storage?: StorageAdapter;
+    sdim?: SdimSecurityKernel;
+    saie?: AdaptiveIntelligenceEngine;
     options?: DistributedCoordinatorOptions;
   }) {
     this.identity = deps.identity;
@@ -95,6 +109,8 @@ export class DistributedCoordinator {
     this.federation = deps.federation;
     this.hybrid = deps.hybrid;
     this.storage = deps.storage ?? new MemoryStorageAdapter();
+    this.sdim = deps.sdim;
+    this.saie = deps.saie;
     this.stalePeerTimeoutMs = deps.options?.stalePeerTimeoutMs ?? 120_000;
   }
 
@@ -189,10 +205,13 @@ export class DistributedCoordinator {
       health = 'degraded';
     }
 
+    const nowMs = Date.now();
+    this.lastCapturedAtMs = nowMs > this.lastCapturedAtMs ? nowMs : this.lastCapturedAtMs + 1;
+
     return this.identity.signNodeState({
       displayName: `SoSC Node (${os.hostname()})`,
       sequenceNumber: this.sequenceNumber,
-      capturedAt: new Date().toISOString(),
+      capturedAt: new Date(this.lastCapturedAtMs).toISOString(),
       operatingMode: hybridState.mode,
       health,
       workload: {
@@ -226,10 +245,23 @@ export class DistributedCoordinator {
       systemId: string;
       verificationStatus: NodeCapabilityStateSummary['verificationStatus'];
       memoryUtilizationPct: number;
+      cpuLoadNorm: number;
+      rttMs: number | null;
+      consecutiveFailures: number;
+      activeLeaseCount: number;
+      contendedResourceCount: number;
+      assuranceTier?: SdimAssuranceTier;
+      hardwareBacked?: boolean;
+      challengeLivenessVerified?: boolean;
+      saieCompositeScore?: number;
     }> = [];
 
+    const localAttestation = this.sdim?.getAttestation();
+    const localMemPct =
+      os.totalmem() > 0 ? Math.round(((os.totalmem() - os.freemem()) / os.totalmem()) * 1000) / 10 : 0;
+
     // Check local node if unavailableNodeId is a remote peer
-    if (unavailableNodeId !== localNodeId) {
+    if (unavailableNodeId !== localNodeId && this.sdim?.getLifecycleState() !== 'REVOKED') {
       for (const cap of this.registry.listCapabilities()) {
         if (
           cap.capability.capabilityId === capabilityId &&
@@ -239,18 +271,33 @@ export class DistributedCoordinator {
             nodeId: localNodeId,
             systemId: cap.systemId,
             verificationStatus: cap.verificationStatus,
-            memoryUtilizationPct: 0,
+            memoryUtilizationPct: localMemPct,
+            cpuLoadNorm: (os.loadavg()[0] ?? 0) / Math.max(1, os.cpus().length),
+            rttMs: 1,
+            consecutiveFailures: 0,
+            activeLeaseCount: this.arbitrator.listLeases(false).length,
+            contendedResourceCount: this.arbitrator.getContendedResourceKeys().length,
+            assuranceTier: localAttestation?.assuranceTier,
+            hardwareBacked: localAttestation?.hardwareBacked,
+            challengeLivenessVerified: true,
           });
         }
       }
     }
 
-    // Check all healthy verified remote peers with live signed snapshots
+    // Check all healthy, non-revoked verified remote peers with live signed snapshots
     for (const peer of this.federation.listPeers()) {
       if (peer.nodeId === unavailableNodeId) continue;
+      if (peer.revoked || peer.status === 'revoked') continue;
+      if (this.sdim?.isNodeRevoked(peer.nodeId, peer.keyVersion)) continue;
       if (peer.status !== 'verified_online' && peer.status !== 'degraded') continue;
       const snap = peer.lastStateSnapshot;
       if (!snap) continue;
+
+      const liveness = this.sdim?.getPeerChallengeLiveness(peer.nodeId);
+      const assuranceTier = peer.assuranceTier ?? peer.manifest.payload.sdim?.assuranceTier;
+      const hardwareBacked = peer.hardwareBacked ?? peer.manifest.payload.sdim?.hardwareBacked ?? false;
+      const cpuCount = Math.max(1, snap.payload.workload.cpuCount || 1);
 
       for (const cap of snap.payload.capabilities) {
         if (cap.capabilityId === capabilityId && cap.verificationStatus !== 'UNAVAILABLE') {
@@ -259,18 +306,63 @@ export class DistributedCoordinator {
             systemId: cap.systemId,
             verificationStatus: cap.verificationStatus,
             memoryUtilizationPct: snap.payload.workload.memoryUtilizationPct,
+            cpuLoadNorm: snap.payload.workload.cpuLoad1m / cpuCount,
+            rttMs: peer.rttMs,
+            consecutiveFailures: peer.consecutiveFailures ?? 0,
+            activeLeaseCount: snap.payload.activeLeases.length,
+            contendedResourceCount: snap.payload.contendedResources.length,
+            assuranceTier,
+            hardwareBacked,
+            challengeLivenessVerified: Boolean(peer.lastChallengeVerifiedAt || liveness),
           });
         }
       }
     }
 
-    // Prefer VERIFIED capabilities first, then lowest memory utilization
-    candidates.sort((a, b) => {
-      const aVer = a.verificationStatus === 'VERIFIED' ? 0 : 1;
-      const bVer = b.verificationStatus === 'VERIFIED' ? 0 : 1;
-      if (aVer !== bVer) return aVer - bVer;
-      return a.memoryUtilizationPct - b.memoryUtilizationPct;
-    });
+    if (this.saie && candidates.length > 0) {
+      const saieInputs: SaieCandidateInput[] = candidates.map((c) => ({
+        nodeId: c.nodeId,
+        systemId: c.systemId,
+        capabilityId,
+        verificationStatus: c.verificationStatus,
+        authorized: true,
+        revoked: false,
+        suspended: false,
+        memoryUtilizationPct: c.memoryUtilizationPct,
+        cpuLoadNorm: c.cpuLoadNorm,
+        rttMs: c.rttMs,
+        consecutiveFailures: c.consecutiveFailures,
+        activeLeaseCount: c.activeLeaseCount,
+        contendedResourceCount: c.contendedResourceCount,
+        assuranceTier: c.assuranceTier,
+        hardwareBacked: c.hardwareBacked,
+        challengeLivenessVerified: c.challengeLivenessVerified,
+      }));
+      const ranking = this.saie.rankCandidates(saieInputs);
+      const scoreByKey = new Map(
+        ranking.ranked.map((r) => [`${r.nodeId}::${r.systemId}`, r.compositeScore])
+      );
+      for (const c of candidates) {
+        c.saieCompositeScore = scoreByKey.get(`${c.nodeId}::${c.systemId}`);
+      }
+      candidates.sort((a, b) => {
+        const aVer = a.verificationStatus === 'VERIFIED' ? 0 : 1;
+        const bVer = b.verificationStatus === 'VERIFIED' ? 0 : 1;
+        if (aVer !== bVer) return aVer - bVer;
+        const aScore = a.saieCompositeScore ?? 0;
+        const bScore = b.saieCompositeScore ?? 0;
+        if (aScore !== bScore) return bScore - aScore;
+        return a.memoryUtilizationPct - b.memoryUtilizationPct;
+      });
+    } else {
+      // Prefer VERIFIED capabilities first, then lowest memory utilization
+      candidates.sort((a, b) => {
+        const aVer = a.verificationStatus === 'VERIFIED' ? 0 : 1;
+        const bVer = b.verificationStatus === 'VERIFIED' ? 0 : 1;
+        if (aVer !== bVer) return aVer - bVer;
+        return a.memoryUtilizationPct - b.memoryUtilizationPct;
+      });
+    }
 
     const best = candidates[0];
     let plan: CapabilityFailoverPlan;
@@ -282,7 +374,9 @@ export class DistributedCoordinator {
         status: 'alternate_verified_found',
         candidateNodeId: best.nodeId,
         candidateSystemId: best.systemId,
-        reason: `Alternate VERIFIED provider located on node ${best.nodeId} (system ${best.systemId}).`,
+        reason: `Alternate VERIFIED provider located on node ${best.nodeId} (system ${best.systemId}${best.saieCompositeScore !== undefined ? `, SAIE score=${best.saieCompositeScore}` : ''}).`,
+        saieCompositeScore: best.saieCompositeScore,
+        sdimAssuranceTier: best.assuranceTier,
       };
     } else if (best) {
       plan = {
@@ -293,6 +387,8 @@ export class DistributedCoordinator {
         candidateNodeId: best.nodeId,
         candidateSystemId: best.systemId,
         reason: `Only provisional (${best.verificationStatus}) alternate found on node ${best.nodeId}; live execution verification required before strict failover.`,
+        saieCompositeScore: best.saieCompositeScore,
+        sdimAssuranceTier: best.assuranceTier,
       };
     } else {
       plan = {
@@ -360,23 +456,39 @@ export class DistributedCoordinator {
       );
     }
 
+    // Fail-closed SDIM revocation check BEFORE accepting any state from a revoked peer
+    if (
+      registeredPeer.revoked ||
+      registeredPeer.status === 'revoked' ||
+      this.sdim?.isNodeRevoked(peerNodeId, snapshot.payload.sdimKeyVersion)
+    ) {
+      throw new Error(
+        `Peer "${peerNodeId}" is revoked under SDIM policy and denied federation state participation.`
+      );
+    }
+
     // Strict Ed25519 verification pinned to the enrolled peer's public key
     const sig = verifySignedNodeStateSnapshot(snapshot, registeredPeer.manifest.payload.publicKeyPem);
     if (!sig.valid) {
       throw new Error(`Peer state snapshot verification failed: ${sig.reason}`);
     }
 
-    // Replay / monotonic sequence guard (allows restart if capturedAt is strictly newer)
+    // Strict anti-replay & monotonic sequence/timestamp watermark enforcement:
+    // Both sequenceNumber and capturedAt MUST be valid, positive, and strictly advancing on every snapshot.
+    const seq = snapshot.payload.sequenceNumber;
+    if (typeof seq !== 'number' || !Number.isInteger(seq) || seq <= 0) {
+      throw new Error(`Invalid state snapshot sequenceNumber (${String(seq)}); must be a positive integer.`);
+    }
+    const nextTs = Date.parse(snapshot.payload.capturedAt);
+    if (Number.isNaN(nextTs) || nextTs <= 0) {
+      throw new Error('Invalid state snapshot capturedAt timestamp; must be valid ISO-8601.');
+    }
     const prevSnap = registeredPeer.lastStateSnapshot;
     if (prevSnap) {
       const prevTs = Date.parse(prevSnap.payload.capturedAt);
-      const nextTs = Date.parse(snapshot.payload.capturedAt);
-      if (
-        snapshot.payload.sequenceNumber <= prevSnap.payload.sequenceNumber &&
-        nextTs <= prevTs
-      ) {
+      if (seq <= prevSnap.payload.sequenceNumber || nextTs <= prevTs) {
         throw new Error(
-          `Stale or replayed state snapshot rejected (seq=${snapshot.payload.sequenceNumber} <= last=${prevSnap.payload.sequenceNumber}).`
+          `Stale or replayed state snapshot rejected (seq=${seq} vs last=${prevSnap.payload.sequenceNumber}, capturedAt=${snapshot.payload.capturedAt} vs last=${prevSnap.payload.capturedAt}).`
         );
       }
     }
@@ -516,12 +628,17 @@ export class DistributedCoordinator {
         );
 
         if (cmp < 0) {
-          // Remote peer wins deterministically -> yield local lease autonomously
+          // Remote peer wins deterministically -> yield local lease autonomously & engage split-brain fence
           const yielded = await this.arbitrator.yieldConflictingLocalLease(
             localLease.leaseId,
             remoteLease.leaseId,
             peerNodeId,
-            `Cross-node arbitration awarded "${remoteLease.resourceKey}" to higher-precedence remote lease (p=${remoteLease.priority} vs local p=${localLease.priority})`
+            `Cross-node arbitration awarded "${remoteLease.resourceKey}" to higher-precedence remote lease (p=${remoteLease.priority} vs local p=${localLease.priority})`,
+            {
+              priority: remoteLease.priority,
+              acquiredAt: remoteLease.acquiredAt,
+              expiresAt: remoteLease.expiresAt,
+            }
           );
           if (yielded) {
             localLeasesYielded.push(yielded.leaseId);
@@ -570,6 +687,21 @@ export class DistributedCoordinator {
       }
     }
 
+    // 4b. Auto-register discovered remote peer resources in local URAL catalog
+    for (const remoteLease of snapshot.payload.activeLeases) {
+      if (!this.arbitrator.getResource(remoteLease.resourceKey)) {
+        await this.arbitrator.registerResource({
+          resourceKey: remoteLease.resourceKey,
+          ownerNodeId: peerNodeId,
+          ownerSystemId: remoteLease.ownerSystemId,
+          resourceClass: 'custom',
+          displayName: `Peer Resource (${remoteLease.resourceKey})`,
+          accessPolicy: remoteLease.mode === 'shared' ? 'shared' : 'serialized',
+          discoveredBy: 'peer_snapshot',
+        });
+      }
+    }
+
     if (eventsTriggered.length === 0) {
       const ev = await this.recordEvent({
         kind: 'state_snapshot_ingested',
@@ -586,6 +718,26 @@ export class DistributedCoordinator {
         },
       });
       eventsTriggered.push(ev);
+    }
+
+    // Feed verified, authenticated peer telemetry into SAIE continuous learning loop
+    if (this.saie) {
+      const cpuNorm =
+        snapshot.payload.workload.cpuLoad1m / Math.max(1, snapshot.payload.workload.cpuCount || 1);
+      await this.saie.observeTelemetry({
+        sourceNodeId: peerNodeId,
+        sourceAuthenticated: true,
+        rttMs: rttMs ?? undefined,
+        cpuLoadNorm: cpuNorm,
+        memoryUtilizationPct: snapshot.payload.workload.memoryUtilizationPct,
+        consecutiveFailures: 0,
+        activeLeaseCount: snapshot.payload.activeLeases.length,
+        contended: snapshot.payload.contendedResources.length > 0,
+        connectivityDegraded: snapshot.payload.health === 'isolated' || snapshot.payload.health === 'degraded',
+        resourceShortage:
+          snapshot.payload.health === 'overloaded' || snapshot.payload.workload.memoryUtilizationPct >= 90,
+        eventKind: 'peer_state_synced',
+      });
     }
 
     return {
@@ -679,6 +831,29 @@ export class DistributedCoordinator {
         autonomousActionTaken:
           'Marked peer degraded; will auto-reclaim leases on next consecutive failure.',
         details: { consecutiveFailures: peer.consecutiveFailures, reason },
+      });
+    }
+
+    if (this.saie) {
+      await this.saie.observeTelemetry({
+        sourceNodeId: peerNodeId,
+        sourceAuthenticated: true,
+        consecutiveFailures: peer.consecutiveFailures,
+        connectivityDegraded: true,
+        eventKind: peer.status === 'unreachable' ? 'peer_unreachable_fault' : 'peer_health_degraded',
+      });
+      await this.saie.recordOutcomeFeedback({
+        actorId: 'udca.coordinator',
+        sourceNodeId: peerNodeId,
+        systemId: peerNodeId,
+        capabilityId: 'cap.udca.federation',
+        actionType: 'peer_sync',
+        succeeded: false,
+        latencyMs: 6000,
+        contextFeatures: {
+          assuranceTier: peer.assuranceTier ?? peer.manifest.payload.sdim?.assuranceTier,
+        },
+        note: reason,
       });
     }
 
@@ -831,5 +1006,340 @@ export class DistributedCoordinator {
     }
 
     return { localSnapshot, outcomes, expiredLocalLeases };
+  }
+
+  /**
+   * Starts a background autonomous maintenance loop (unref'd so it never blocks shutdown/tests)
+   * that sweeps expired URAL leases/reservations and detects stale peers proactively.
+   */
+  startAutonomousLoop(intervalMs = 15_000): void {
+    this.stopAutonomousLoop();
+    const clamped = Math.max(500, Math.min(300_000, Math.round(intervalMs)));
+    this.autonomousTimer = setInterval(() => {
+      this.arbitrator.sweepExpired();
+      void this.sweepStalePeers();
+    }, clamped);
+    if (typeof this.autonomousTimer.unref === 'function') {
+      this.autonomousTimer.unref();
+    }
+  }
+
+  stopAutonomousLoop(): void {
+    if (this.autonomousTimer) {
+      clearInterval(this.autonomousTimer);
+      this.autonomousTimer = undefined;
+    }
+  }
+
+  /**
+   * Updates and persists real failover execution results on a CapabilityFailoverPlan.
+   */
+  async recordFailoverExecution(params: {
+    unavailableNodeId: string;
+    capabilityId: string;
+    succeeded: boolean;
+    durationMs: number;
+    summary: string;
+  }): Promise<CapabilityFailoverPlan> {
+    const key = `${params.unavailableNodeId}::${params.capabilityId}`;
+    const existing = this.failoverPlans.get(key);
+    const nowIso = new Date().toISOString();
+    const updated: CapabilityFailoverPlan = existing
+      ? {
+          ...existing,
+          executed: true,
+          executedAt: nowIso,
+          executionSucceeded: params.succeeded,
+          executionDurationMs: params.durationMs,
+          executionSummary: params.summary,
+        }
+      : {
+          capabilityId: params.capabilityId,
+          unavailableNodeId: params.unavailableNodeId,
+          evaluatedAt: nowIso,
+          status: 'no_alternate_peer_available',
+          candidateNodeId: null,
+          candidateSystemId: null,
+          reason: params.summary,
+          executed: true,
+          executedAt: nowIso,
+          executionSucceeded: params.succeeded,
+          executionDurationMs: params.durationMs,
+          executionSummary: params.summary,
+        };
+    this.failoverPlans.set(key, updated);
+    await this.storage.set(FAILOVER_NS, key, updated);
+
+    await this.recordEvent({
+      kind: 'capability_failover_executed',
+      severity: params.succeeded ? 'action_taken' : 'warning',
+      sourceNodeId: updated.candidateNodeId ?? this.identity.getNodeId(),
+      summary: params.summary,
+      affectedResources: [],
+      affectedCapabilities: [params.capabilityId],
+      autonomousActionTaken: params.succeeded
+        ? `Executed failover operation on ${updated.candidateNodeId}/${updated.candidateSystemId} (${params.durationMs}ms).`
+        : `Failover execution attempt failed: ${params.summary}`,
+      details: { ...updated },
+    });
+
+    return updated;
+  }
+
+  /**
+   * Dispatches a cryptographically signed (Ed25519 sdim.fed.v1) remote operation
+   * to an enrolled, non-revoked peer's `/api/v1/udca/federation/execute-step` endpoint.
+   */
+  async executeRemoteOperation(
+    peerNodeId: string,
+    params: {
+      targetSystemId?: string;
+      capabilityId: string;
+      operationId: string;
+      input: Record<string, unknown>;
+      plane?: 'control' | 'data';
+      priority?: number;
+      correlationId?: string;
+      resourceKey?: string;
+    }
+  ): Promise<RemoteStepExecutionResult> {
+    const startedMs = Date.now();
+    const requestId = `rem_${crypto.randomBytes(6).toString('hex')}`;
+    const peer = this.federation.getPeer(peerNodeId);
+    if (!peer) {
+      return {
+        requestId,
+        executedOnNodeId: peerNodeId,
+        targetSystemId: params.targetSystemId ?? 'unknown',
+        capabilityId: params.capabilityId,
+        operationId: params.operationId,
+        succeeded: false,
+        durationMs: Math.max(1, Date.now() - startedMs),
+        error: { code: 'PEER_NOT_ENROLLED', message: `Peer "${peerNodeId}" is not enrolled.` },
+      };
+    }
+    if (peer.revoked || peer.status === 'revoked' || this.sdim?.isNodeRevoked(peerNodeId, peer.keyVersion)) {
+      return {
+        requestId,
+        executedOnNodeId: peerNodeId,
+        targetSystemId: params.targetSystemId ?? 'unknown',
+        capabilityId: params.capabilityId,
+        operationId: params.operationId,
+        succeeded: false,
+        durationMs: Math.max(1, Date.now() - startedMs),
+        error: { code: 'PEER_REVOKED', message: `Peer "${peerNodeId}" is revoked under SDIM policy.` },
+      };
+    }
+    if (!peer.endpointUrl) {
+      return {
+        requestId,
+        executedOnNodeId: peerNodeId,
+        targetSystemId: params.targetSystemId ?? 'unknown',
+        capabilityId: params.capabilityId,
+        operationId: params.operationId,
+        succeeded: false,
+        durationMs: Math.max(1, Date.now() - startedMs),
+        error: { code: 'PEER_NO_ENDPOINT', message: `Peer "${peerNodeId}" has no HTTP endpointUrl.` },
+      };
+    }
+    if (!this.sdim) {
+      return {
+        requestId,
+        executedOnNodeId: peerNodeId,
+        targetSystemId: params.targetSystemId ?? 'unknown',
+        capabilityId: params.capabilityId,
+        operationId: params.operationId,
+        succeeded: false,
+        durationMs: Math.max(1, Date.now() - startedMs),
+        error: { code: 'SDIM_UNAVAILABLE', message: 'SDIM signing kernel is required for remote execution.' },
+      };
+    }
+
+    const nowMs = Date.now();
+    const payload: RemoteStepExecutionPayload = {
+      requestId,
+      nonce: crypto.randomBytes(16).toString('hex'),
+      issuedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + 60_000).toISOString(),
+      initiatorNodeId: this.identity.getNodeId(),
+      targetNodeId: peerNodeId,
+      targetSystemId: params.targetSystemId,
+      capabilityId: params.capabilityId,
+      operationId: params.operationId,
+      input: params.input,
+      plane: params.plane ?? 'control',
+      priority: Math.max(0, Math.min(100, Math.round(params.priority ?? 50))),
+      correlationId: params.correlationId ?? `corr_${crypto.randomBytes(6).toString('hex')}`,
+      resourceKey: params.resourceKey,
+    };
+
+    const signed = this.sdim.signDomainPayload('sdim.fed.v1', payload as unknown as Record<string, unknown>);
+    const envelope: SignedRemoteStepExecutionEnvelope = {
+      domain: 'sdim.fed.v1',
+      nodeId: signed.nodeId,
+      keyVersion: signed.keyVersion,
+      publicKeyPem: signed.publicKeyPem,
+      payload,
+      payloadSha256: signed.payloadSha256,
+      signatureBase64: signed.signatureBase64,
+      hwBindingSignatureBase64: signed.hwBindingSignatureBase64,
+    };
+
+    const baseUrl = PeerFederationManager.normalizePeerBaseUrl(peer.endpointUrl)!;
+    const execUrl = `${baseUrl}/api/v1/udca/federation/execute-step`;
+
+    try {
+      const response = await fetchPeerEndpoint(execUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ envelope }),
+        timeoutMs: 10_000,
+        allowPrivateLanFederation: this.federation.allowPrivateLanFederation,
+      });
+      const rttMs = Math.max(1, Date.now() - startedMs);
+
+      if (!response.ok) {
+        const errBody = (await response.json().catch(() => ({}))) as {
+          error?: { code?: string; message?: string };
+        };
+        if (response.status >= 500) {
+          await this.handlePeerFault(peerNodeId, `Remote execution HTTP ${response.status}`);
+        }
+        return {
+          requestId,
+          executedOnNodeId: peerNodeId,
+          targetSystemId: params.targetSystemId ?? 'unknown',
+          capabilityId: params.capabilityId,
+          operationId: params.operationId,
+          succeeded: false,
+          durationMs: rttMs,
+          error: {
+            code: errBody.error?.code ?? `HTTP_${response.status}`,
+            message: errBody.error?.message ?? `Remote peer rejected execution with HTTP ${response.status}.`,
+          },
+        };
+      }
+
+      const result = (await response.json()) as RemoteStepExecutionResult;
+      await this.recordEvent({
+        kind: 'remote_step_dispatched',
+        severity: result.succeeded ? 'action_taken' : 'warning',
+        sourceNodeId: peerNodeId,
+        summary: `Remote step ${params.operationId} (${params.capabilityId}) on ${peerNodeId}: ${result.succeeded ? 'succeeded' : 'failed'} (${rttMs}ms).`,
+        affectedResources: params.resourceKey ? [params.resourceKey] : [],
+        affectedCapabilities: [params.capabilityId],
+        autonomousActionTaken: result.succeeded
+          ? `Dispatched signed Ed25519 operation to peer ${peerNodeId} and verified result.`
+          : `Peer ${peerNodeId} reported execution failure: ${result.error?.message ?? 'unknown'}`,
+        details: { requestId, rttMs, succeeded: result.succeeded },
+      });
+
+      return { ...result, durationMs: rttMs };
+    } catch (err) {
+      const message = (err as Error).message || 'Remote peer unreachable';
+      await this.handlePeerFault(peerNodeId, message);
+      return {
+        requestId,
+        executedOnNodeId: peerNodeId,
+        targetSystemId: params.targetSystemId ?? 'unknown',
+        capabilityId: params.capabilityId,
+        operationId: params.operationId,
+        succeeded: false,
+        durationMs: Math.max(1, Date.now() - startedMs),
+        error: { code: 'REMOTE_PEER_UNREACHABLE', message },
+      };
+    }
+  }
+
+  /**
+   * Fail-closed handler for incoming signed peer execution requests.
+   * Verifies: enrolled peer membership, SDIM non-revoked status, Ed25519 sdim.fed.v1 signature,
+   * targetNodeId match, expiry window, and single-use nonce anti-replay BEFORE delegating to CAB.
+   */
+  async handleIncomingRemoteExecution(
+    envelope: SignedRemoteStepExecutionEnvelope,
+    executor: (payload: RemoteStepExecutionPayload) => Promise<RemoteStepExecutionResult>
+  ): Promise<RemoteStepExecutionResult> {
+    if (!envelope?.payload?.initiatorNodeId || !envelope.payload.nonce || !envelope.payload.operationId) {
+      throw new Error('Malformed signed remote execution envelope.');
+    }
+    const { payload } = envelope;
+    const localNodeId = this.identity.getNodeId();
+
+    if (payload.targetNodeId !== localNodeId) {
+      throw new Error(
+        `Remote execution target mismatch: expected "${localNodeId}", got "${payload.targetNodeId}".`
+      );
+    }
+    if (payload.initiatorNodeId === localNodeId) {
+      throw new Error('Self-targeted remote execution rejected.');
+    }
+
+    const peer = this.federation.getPeer(payload.initiatorNodeId);
+    if (!peer) {
+      throw new Error(
+        `Initiator peer "${payload.initiatorNodeId}" is not enrolled in local federation trust store.`
+      );
+    }
+    if (
+      peer.revoked ||
+      peer.status === 'revoked' ||
+      this.sdim?.isNodeRevoked(peer.nodeId, envelope.keyVersion)
+    ) {
+      throw new Error(
+        `Initiator peer "${peer.nodeId}" is revoked under SDIM policy and denied remote execution.`
+      );
+    }
+
+    const sig = verifyDomainSignedEnvelope(
+      envelope as unknown as Parameters<typeof verifyDomainSignedEnvelope>[0],
+      'sdim.fed.v1',
+      peer.manifest.payload.publicKeyPem
+    );
+    if (!sig.valid) {
+      throw new Error(`Remote execution cryptographic signature rejected: ${sig.reason}`);
+    }
+
+    // Strict expiry + single-use nonce anti-replay guard
+    const nowMs = Date.now();
+    const expMs = Date.parse(payload.expiresAt);
+    if (Number.isNaN(expMs) || expMs <= nowMs) {
+      throw new Error('Remote execution envelope has expired.');
+    }
+    for (const [seenNonce, seenExp] of this.seenRemoteExecutionNonces.entries()) {
+      if (seenExp <= nowMs) {
+        this.seenRemoteExecutionNonces.delete(seenNonce);
+      }
+    }
+    if (this.seenRemoteExecutionNonces.has(payload.nonce)) {
+      throw new Error(`Replayed remote execution nonce "${payload.nonce}" rejected.`);
+    }
+    this.seenRemoteExecutionNonces.set(payload.nonce, expMs);
+    if (this.seenRemoteExecutionNonces.size > 500) {
+      const oldest = this.seenRemoteExecutionNonces.keys().next().value;
+      if (oldest) this.seenRemoteExecutionNonces.delete(oldest);
+    }
+
+    const result = await executor(payload);
+
+    await this.recordEvent({
+      kind: 'remote_step_executed',
+      severity: result.succeeded ? 'action_taken' : 'warning',
+      sourceNodeId: payload.initiatorNodeId,
+      summary: `Executed authenticated remote request ${payload.operationId} from ${payload.initiatorNodeId}: ${result.succeeded ? 'succeeded' : 'failed'}.`,
+      affectedResources: payload.resourceKey ? [payload.resourceKey] : [],
+      affectedCapabilities: [payload.capabilityId],
+      autonomousActionTaken: `Verified Ed25519 peer signature + anti-replay nonce and executed via CAB/URAL/Bus.`,
+      details: {
+        requestId: payload.requestId,
+        initiatorNodeId: payload.initiatorNodeId,
+        targetSystemId: result.targetSystemId,
+        leaseId: result.leaseId,
+        deliveryReceiptId: result.deliveryReceiptId,
+        succeeded: result.succeeded,
+      },
+    });
+
+    return result;
   }
 }

@@ -86,6 +86,13 @@ export class FileSystemStorageAdapter implements StorageAdapter {
     return segment;
   }
 
+  private sanitizeKey(key: string): string {
+    if (!/^[a-zA-Z0-9._:-]+$/.test(key) || key === '.' || key === '..') {
+      throw new Error(`Invalid storage identifier: "${key}"`);
+    }
+    return key.replace(/:/g, '__');
+  }
+
   private resolveNamespaceDir(namespace: string): string {
     const safeNs = this.sanitizeSegment(namespace);
     const resolved = path.resolve(this.baseDir, safeNs);
@@ -97,7 +104,7 @@ export class FileSystemStorageAdapter implements StorageAdapter {
 
   private resolveKeyPath(namespace: string, key: string): string {
     const nsDir = this.resolveNamespaceDir(namespace);
-    const safeKey = this.sanitizeSegment(key);
+    const safeKey = this.sanitizeKey(key);
     const resolved = path.resolve(nsDir, `${safeKey}.json`);
     if (!resolved.startsWith(nsDir + path.sep)) {
       throw new Error('Storage key escaped confined namespace directory');

@@ -1,5 +1,10 @@
+import dgram from 'node:dgram';
+import dns from 'node:dns/promises';
+import fs from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { CentralApplicationBrain } from './brain/central-brain.js';
 import { ExternalTextProcessorConnector } from './connectors/adapters/external-sdk-text.js';
 import {
   GenericRestConnector,
@@ -11,6 +16,11 @@ import { WorkspaceInboxConnector } from './connectors/adapters/workspace-inbox.j
 import { ConnectorManager } from './connectors/manager.js';
 import { ConnectorConfig, UniversalConnector } from './connectors/types.js';
 import { getDeveloperDocumentation } from './developer/docs.js';
+import {
+  ManufacturerCapabilityRegistry,
+  UniversalDeviceCapabilityRegistry,
+} from './discovery/index.js';
+import { ExecutableActionsEngine } from './eac/engine.js';
 import { HybridCoordinator } from './hybrid/coordinator.js';
 import { CommunicationBus } from './messaging/bus.js';
 import { inspectOsiStack } from './messaging/osi-stack.js';
@@ -23,7 +33,15 @@ import {
 import { InProcessBusTransport } from './messaging/transport.js';
 import { OrchestrationEngine, ORCHESTRATOR_SYSTEM_ID } from './orchestration/engine.js';
 import { CapabilityRegistry } from './registry/registry.js';
+import { AdaptiveIntelligenceEngine } from './saie/engine.js';
+import { SaieDeviceComputeProfile } from './saie/types.js';
+import { SdimSecurityKernel } from './sdim/engine.js';
 import { SecurityEngine } from './security/engine.js';
+import {
+  HostReadOnlySecureElementProvider,
+  SecureElementRegistry,
+  SecureElementTelemetry,
+} from './security/secure-element/index.js';
 import { MemoryStorageAdapter, StorageAdapter } from './storage/storage.js';
 import { ResourceArbitrator } from './udca/arbitrator.js';
 import {
@@ -36,6 +54,7 @@ import { DISCOVERY_ADAPTER_CATALOG, PeerFederationManager } from './udca/federat
 import { UniversalNodeIdentityManager } from './udca/identity.js';
 import { CapabilityNegotiator } from './udca/negotiator.js';
 import { SignedNodeStateSnapshot, SignedUdcaNodeManifest, UDCA_SPEC_VERSION } from './udca/types.js';
+import { UniversalProtocolFabric } from './upf/index.js';
 import { USIC_CURRENT_VERSION } from './usic/types.js';
 
 export interface PlatformSettings {
@@ -62,11 +81,19 @@ export class SoSCPlatform {
   readonly security: SecurityEngine;
   readonly orchestration: OrchestrationEngine;
   readonly hybrid: HybridCoordinator;
+  readonly sdim: SdimSecurityKernel;
+  readonly saie: AdaptiveIntelligenceEngine;
   readonly nodeIdentity: UniversalNodeIdentityManager;
   readonly negotiator: CapabilityNegotiator;
   readonly arbitrator: ResourceArbitrator;
   readonly federation: PeerFederationManager;
   readonly coordinator: DistributedCoordinator;
+  readonly secureElement: SecureElementRegistry;
+  readonly upf: UniversalProtocolFabric;
+  readonly udcr: UniversalDeviceCapabilityRegistry;
+  readonly ecosystemRegistry: ManufacturerCapabilityRegistry;
+  readonly brain: CentralApplicationBrain;
+  readonly eac: ExecutableActionsEngine;
   readonly workspaceRoot: string;
 
   private readonly tcpTransport = new TcpSocketTransport();
@@ -89,6 +116,8 @@ export class SoSCPlatform {
     options: {
       storage?: StorageAdapter;
       signingSecret?: string;
+      sdimVaultSecret?: string;
+      saieDeviceProfile?: SaieDeviceComputeProfile;
       workspaceRoot?: string;
       allowPrivateLanFederation?: boolean;
       stalePeerTimeoutMs?: number;
@@ -108,7 +137,14 @@ export class SoSCPlatform {
       this.storage
     );
     this.hybrid = new HybridCoordinator(this.storage);
-    this.nodeIdentity = new UniversalNodeIdentityManager(this.storage);
+    this.sdim = new SdimSecurityKernel({
+      storage: this.storage,
+      vaultSecret: options.sdimVaultSecret,
+    });
+    this.saie = new AdaptiveIntelligenceEngine(this.storage, {
+      deviceProfile: options.saieDeviceProfile ?? 'full_trainer',
+    });
+    this.nodeIdentity = new UniversalNodeIdentityManager(this.storage, this.sdim);
     this.negotiator = new CapabilityNegotiator(this.registry, this.bus, this.security, this.storage);
     this.arbitrator = new ResourceArbitrator(this.storage);
     this.federation = new PeerFederationManager(
@@ -125,7 +161,132 @@ export class SoSCPlatform {
       federation: this.federation,
       hybrid: this.hybrid,
       storage: this.storage,
+      sdim: this.sdim,
+      saie: this.saie,
       options: { stalePeerTimeoutMs: options.stalePeerTimeoutMs },
+    });
+    const seTelemetry = new SecureElementTelemetry(this.saie);
+    this.secureElement = new SecureElementRegistry({
+      provider: new HostReadOnlySecureElementProvider(),
+      storage: this.storage,
+      arbitrator: this.arbitrator,
+      security: this.security,
+      sdim: this.sdim,
+      telemetry: seTelemetry,
+    });
+    this.upf = new UniversalProtocolFabric({
+      storage: this.storage,
+      bus: this.bus,
+      security: this.security,
+      sdim: this.sdim,
+      saie: this.saie,
+      arbitrator: this.arbitrator,
+      nodeIdProvider: () => this.nodeIdentity.getNodeId(),
+    });
+    this.udcr = new UniversalDeviceCapabilityRegistry(this.storage);
+    this.ecosystemRegistry = new ManufacturerCapabilityRegistry(this.storage);
+    this.brain = new CentralApplicationBrain({
+      registry: this.registry,
+      connectors: this.connectors,
+      bus: this.bus,
+      security: this.security,
+      sdim: this.sdim,
+      saie: this.saie,
+      negotiator: this.negotiator,
+      arbitrator: this.arbitrator,
+      federation: this.federation,
+      coordinator: this.coordinator,
+      hybrid: this.hybrid,
+      nodeIdentity: this.nodeIdentity,
+      secureElement: this.secureElement,
+      upf: this.upf,
+      udcr: this.udcr,
+      ecosystemRegistry: this.ecosystemRegistry,
+      storage: this.storage,
+    });
+    this.orchestration.setBrain(this.brain);
+    this.eac = new ExecutableActionsEngine({
+      storage: this.storage,
+      sdim: this.sdim,
+      saie: this.saie,
+      security: this.security,
+      registry: this.registry,
+      connectors: this.connectors,
+      orchestration: this.orchestration,
+      arbitrator: this.arbitrator,
+      federation: this.federation,
+      coordinator: this.coordinator,
+      hybrid: this.hybrid,
+      nodeIdentity: this.nodeIdentity,
+      brain: this.brain,
+      upf: this.upf,
+      discoverLocalHost: () => this.discoverLocalHost(),
+      verifyCapability: (systemId, capabilityId) => this.verifyCapability(systemId, capabilityId),
+      revokePeerAndReclaimLeases: (targetNodeId, reason, actorId) =>
+        this.revokePeerAndReclaimLeases(targetNodeId, reason, actorId),
+      reconcileHybridMutations: () => this.reconcileHybridMutations(),
+      getOrchestratorSessionToken: () => this.getOrchestratorSessionToken(),
+    });
+    this.brain.setPrivilegeRouter(this.eac.privilegeRouter);
+
+    // Propagate mid-session SecurityEngine grant revocations immediately into URAL
+    // so revoked actors cannot hold active leases or remain waiting in serialized queues.
+    this.security.setGrantRevocationListener(async (grant, reason) => {
+      await this.arbitrator.revokeActorAccess(
+        grant.subjectSystemId,
+        `SecurityEngine grant "${grant.grantId}" revoked: ${reason}`
+      );
+    });
+
+    // Connect live operational telemetry streams into SAIE (advisory only, never bypasses security)
+    this.arbitrator.setArbitrationEventListener(async (evt) => {
+      const sourceNodeId = evt.holderNodeId || this.nodeIdentity.getNodeId();
+      const memPct =
+        os.totalmem() > 0 ? Math.round(((os.totalmem() - os.freemem()) / os.totalmem()) * 1000) / 10 : 30;
+      await this.saie.observeTelemetry({
+        sourceNodeId,
+        sourceAuthenticated: true,
+        resourceKey: evt.resourceKey,
+        memoryUtilizationPct: memPct,
+        activeLeaseCount: this.arbitrator.listLeases(false).length,
+        queueDepth: evt.queueDepth,
+        contended: evt.contended,
+        resourceShortage: evt.outcome === 'rejected' || evt.outcome === 'preempted' || evt.queueDepth >= 2,
+        eventKind: `lease_${evt.outcome}`,
+      });
+      await this.saie.recordOutcomeFeedback({
+        actorId: 'udca.arbitrator',
+        sourceNodeId,
+        systemId: evt.requesterSystemId,
+        capabilityId: `resource:${evt.resourceKey}`,
+        resourceKey: evt.resourceKey,
+        actionType: 'lease_arbitration',
+        succeeded: evt.outcome === 'granted' || evt.outcome === 'handoff' || evt.outcome === 'migrated',
+        latencyMs: 2,
+        contentionOccurred: evt.contended,
+        contextFeatures: {
+          memoryUtilizationPct: memPct,
+          assuranceTier: this.sdim.getAttestation().assuranceTier,
+        },
+      });
+    });
+
+    this.orchestration.setStepOutcomeListener(async (evt) => {
+      if (evt.handledByBrain) return; // Already recorded with full node/resource context by CAB
+      const localNodeId = this.nodeIdentity.getNodeId();
+      await this.saie.recordOutcomeFeedback({
+        actorId: 'sosc.orchestrator',
+        sourceNodeId: localNodeId,
+        systemId: evt.systemId,
+        capabilityId: evt.capabilityId,
+        actionType: 'orchestration_step',
+        succeeded: evt.succeeded,
+        latencyMs: evt.durationMs,
+        contextFeatures: {
+          assuranceTier: this.sdim.getAttestation().assuranceTier,
+        },
+        note: evt.errorCode ? `Step failed (${evt.errorCode})` : `Step ${evt.operationId} verified`,
+      });
     });
 
     // Register genuine active OSI transports across Layer 4 and Layer 7
@@ -147,10 +308,19 @@ export class SoSCPlatform {
     await this.connectors.hydrate();
     await this.hybrid.hydrate();
     await this.nodeIdentity.initialize();
+    await this.saie.hydrate();
     await this.negotiator.hydrate();
     await this.arbitrator.hydrate();
     await this.federation.hydrate();
     await this.coordinator.hydrate();
+    await this.secureElement.hydrate();
+    await this.upf.hydrate();
+    await this.udcr.hydrate();
+    await this.ecosystemRegistry.hydrate();
+    await this.brain.hydrate();
+    await this.eac.hydrate();
+    await this.arbitrator.discoverLocalResources(this.nodeIdentity.getNodeId());
+    await this.secureElement.discoverReaders();
 
     // Provision core orchestrator cryptographic identity and active session
     const { issuedSecret } = await this.security.registerIdentity(
@@ -228,12 +398,39 @@ export class SoSCPlatform {
       }
     }
 
+    this.arbitrator.startMaintenanceLoop(15_000);
+    this.coordinator.startAutonomousLoop(30_000);
     this.initialized = true;
   }
 
   async close(): Promise<void> {
+    this.arbitrator.stopMaintenanceLoop();
+    this.coordinator.stopAutonomousLoop();
+    this.eac.close();
     await this.bus.close();
     await this.hybrid.flush();
+  }
+
+  /**
+   * Replays queued offline hybrid mutations against verified online peer nodes via
+   * signed Ed25519 state exchange, falling back cleanly to local queue acknowledgement
+   * only when zero remote peers are enrolled.
+   */
+  async reconcileHybridMutations() {
+    return this.hybrid.reconcileWithPeers(async () => {
+      const syncResult = await this.coordinator.syncAllPeers();
+      const syncedPeers = syncResult.outcomes.filter((o) => o.synced).map((o) => o.peerNodeId);
+      const failedPeers = syncResult.outcomes.filter((o) => !o.synced).map((o) => o.peerNodeId);
+      return {
+        syncedPeers,
+        failedPeers,
+        error:
+          syncedPeers.length === 0
+            ? syncResult.outcomes.map((o) => `${o.peerNodeId}: ${o.error ?? 'sync failed'}`).join('; ') ||
+              'No online peer responded.'
+            : undefined,
+      };
+    });
   }
 
   getOrchestratorSessionToken(): string | undefined {
@@ -360,11 +557,45 @@ export class SoSCPlatform {
   }
 
   /**
-   * Genuine Local Host Discovery: inspects actual host OS environment via `node:os`
-   * and real local filesystem workspace paths. Never fabricates external devices.
+   * Genuine Local Host Discovery: inspects actual host OS environment via `node:os`,
+   * local network interfaces, Linux /dev hardware nodes (when accessible), and real
+   * local filesystem workspace paths. Never fabricates external devices.
    */
   async discoverLocalHost() {
     const hostname = os.hostname();
+    await this.arbitrator.discoverLocalResources(this.nodeIdentity.getNodeId());
+
+    const netIfaces = Object.entries(os.networkInterfaces())
+      .flatMap(([name, addrs]) =>
+        (addrs ?? [])
+          .filter((a) => !a.internal && a.family === 'IPv4')
+          .map((a) => `${name}:${a.address}`)
+      );
+
+    // Inspect real host Linux device nodes & Bluetooth HCI adapters if present (never fabricated)
+    const detectedHardwareNodes: string[] = [];
+    const detectedBluetoothAdapters: string[] = [];
+    if (process.platform === 'linux') {
+      try {
+        const devEntries = await fs.readdir('/dev');
+        for (const entry of devEntries) {
+          if (/^(video\d+|ttyUSB\d+|ttyACM\d+|hidraw\d+|spidev[\d.]+|i2c-\d+)$/.test(entry)) {
+            detectedHardwareNodes.push(`/dev/${entry}`);
+          }
+        }
+      } catch {
+        // Unprivileged or non-Linux sandbox
+      }
+      try {
+        const btEntries = await fs.readdir('/sys/class/bluetooth');
+        for (const entry of btEntries) {
+          if (/^hci\d+$/.test(entry)) detectedBluetoothAdapters.push(entry);
+        }
+      } catch {
+        // No Bluetooth HCI controller exposed to this runtime
+      }
+    }
+
     const candidates = [
       {
         systemId: 'sys.host.linux-runtime',
@@ -382,6 +613,9 @@ export class SoSCPlatform {
           cpuCount: os.cpus().length,
           totalMemMb: Math.round(os.totalmem() / (1024 * 1024)),
           freeMemMb: Math.round(os.freemem() / (1024 * 1024)),
+          ipv4Interfaces: netIfaces.length > 0 ? netIfaces.join(', ') : 'loopback-only',
+          bluetoothHci: detectedBluetoothAdapters.length > 0 ? detectedBluetoothAdapters.join(', ') : 'none-in-host-runtime',
+          hardwareNodes: detectedHardwareNodes.length > 0 ? detectedHardwareNodes.slice(0, 6).join(', ') : 'none-visible',
           exportsDir: path.join(this.workspaceRoot, 'exports'),
         },
       },
@@ -415,7 +649,550 @@ export class SoSCPlatform {
       probeSucceeded: true,
       discoveredSystems: candidates,
       notes:
-        'Inspected live host OS via node:os and local filesystem workspace paths. External LAN/USB/Bluetooth hardware requires external host companion agents.',
+        `Inspected live host OS via node:os (${netIfaces.length} IPv4 interface(s), ${detectedBluetoothAdapters.length} Bluetooth HCI adapter(s), ${detectedHardwareNodes.length} host /dev node(s) visible).`,
+    });
+  }
+
+  /**
+   * Genuine LAN Multicast Discovery:
+   * - mDNS / DNS-SD (RFC 6762) UDP 224.0.0.251:5353 (_sosc-udca._tcp.local, _http._tcp.local)
+   * - SSDP / UPnP M-SEARCH UDP 239.255.255.250:1900 (ssdp:all)
+   * Honestly returns 0 discovered peers when running inside an isolated cloud container.
+   */
+  async discoverLanMdnsServices(timeoutMs = 1200) {
+    const boundedTimeout = Math.max(300, Math.min(4000, Math.floor(timeoutMs)));
+    const ifaces = Object.entries(os.networkInterfaces()).flatMap(([name, addrs]) =>
+      (addrs ?? [])
+        .filter((a) => !a.internal && a.family === 'IPv4')
+        .map((a) => ({ name, address: a.address, netmask: a.netmask }))
+    );
+
+    const buildMdnsPtrQuery = (serviceName: string): Buffer => {
+      const header = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+      const labels = serviceName.split('.').map((part) => {
+        const b = Buffer.from(part, 'utf8');
+        return Buffer.concat([Buffer.from([b.length]), b]);
+      });
+      const tail = Buffer.from([0x00, 0x00, 0x0c, 0x00, 0x01]);
+      return Buffer.concat([header, ...labels, tail]);
+    };
+
+    const ssdpSearch = Buffer.from(
+      [
+        'M-SEARCH * HTTP/1.1',
+        'HOST: 239.255.255.250:1900',
+        'MAN: "ssdp:discover"',
+        'MX: 1',
+        'ST: ssdp:all',
+        '',
+        '',
+      ].join('\r\n'),
+      'utf8'
+    );
+
+    const responders = new Map<
+      string,
+      { address: string; port: number; bytes: number; protocol: 'mDNS' | 'SSDP/UPnP'; serverHeader?: string }
+    >();
+    let probeSucceeded = true;
+    let errorNote = '';
+
+    await new Promise<void>((resolve) => {
+      const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+      const timer = setTimeout(() => {
+        try {
+          socket.close();
+        } catch {
+          // ignore
+        }
+        resolve();
+      }, boundedTimeout);
+      if (typeof timer.unref === 'function') timer.unref();
+
+      socket.on('error', (err) => {
+        probeSucceeded = false;
+        errorNote = err.message;
+        clearTimeout(timer);
+        try {
+          socket.close();
+        } catch {
+          // ignore
+        }
+        resolve();
+      });
+
+      socket.on('message', (msg, rinfo) => {
+        const text = msg.toString('utf8');
+        const isSsdp = text.startsWith('HTTP/1.1') || text.includes('LOCATION:') || rinfo.port === 1900;
+        const serverMatch = text.match(/SERVER:\s*([^\r\n]+)/i);
+        const key = `${rinfo.address}:${isSsdp ? 'ssdp' : 'mdns'}`;
+        if (!responders.has(key)) {
+          responders.set(key, {
+            address: rinfo.address,
+            port: rinfo.port,
+            bytes: msg.length,
+            protocol: isSsdp ? 'SSDP/UPnP' : 'mDNS',
+            serverHeader: serverMatch?.[1]?.trim(),
+          });
+        }
+      });
+
+      socket.bind(0, () => {
+        try {
+          socket.setMulticastTTL(2);
+          socket.send(buildMdnsPtrQuery('_sosc-udca._tcp.local'), 5353, '224.0.0.251');
+          socket.send(buildMdnsPtrQuery('_http._tcp.local'), 5353, '224.0.0.251');
+          socket.send(ssdpSearch, 1900, '239.255.255.250');
+        } catch (err) {
+          probeSucceeded = false;
+          errorNote = (err as Error).message;
+        }
+      });
+    });
+
+    const discoveredSystems = Array.from(responders.values()).map((r) => {
+      const slug = `${r.address}-${r.protocol === 'SSDP/UPnP' ? 'upnp' : 'mdns'}`.replace(/[^a-zA-Z0-9-]/g, '-');
+      const systemId = `sys.lan.${slug}`;
+      return {
+        systemId,
+        name: `LAN ${r.protocol} Device (${r.address})`,
+        classification: 'network_interface' as const,
+        origin: 'remote_network' as const,
+        connectorCategory: 'rest_service',
+        endpointUri: `http://${r.address}:${r.port === 5353 || r.port === 1900 ? 3000 : r.port}`,
+        alreadyRegistered: Boolean(this.registry.getSystem(systemId)),
+        liveDetails: {
+          ipAddress: r.address,
+          udpPort: r.port,
+          responseBytes: r.bytes,
+          discoveryProtocol: r.protocol,
+          ...(r.serverHeader ? { server: r.serverHeader } : {}),
+        },
+      };
+    });
+
+    return this.registry.recordDiscoveryEvent({
+      mode: 'lan_mdns',
+      source: `Live LAN mDNS + SSDP/UPnP Scan (${ifaces.length} IPv4 iface(s))`,
+      probeSucceeded,
+      discoveredSystems,
+      notes: !probeSucceeded
+        ? `Multicast socket could not transmit in this runtime: ${errorNote}`
+        : discoveredSystems.length > 0
+          ? `Received ${discoveredSystems.length} live mDNS/SSDP responder(s) on local network (${ifaces.map((i) => `${i.name}=${i.address}`).join(', ')}).`
+          : `Sent live mDNS (224.0.0.251:5353) and SSDP/UPnP (239.255.255.250:1900) queries across ${ifaces.map((i) => `${i.name}=${i.address}`).join(', ') || 'default interface'} (${boundedTimeout}ms window); 0 LAN peers responded (expected inside isolated cloud containers).`,
+    });
+  }
+
+  /**
+   * Genuine Reverse Hotspot, USB Tethering, Wi-Fi Hotspot & WAN/VPN Gateway Discovery.
+   * Inspects live host network interfaces and Linux `/proc/net/route` default gateways to detect:
+   *  - USB reverse-tether links (`usb*`, `rndis*`, `enx*`, `192.168.42.x`)
+   *  - Mobile Wi-Fi hotspots (`wlan*`, `ap0`, `192.168.43.x`, `172.20.10.x`)
+   *  - WAN/Mesh VPN overlays (`wg*`, `tun*`, `tailscale*`, `zt*`)
+   * When allowPrivateLanFederation is enabled, probes detected gateways on ports 8787 (Android agent)
+   * and 3000 (SoSC node) for live listening peers.
+   */
+  async discoverReverseHotspotAndGateways() {
+    const rawIfaces = os.networkInterfaces();
+    const links: Array<{
+      iface: string;
+      address: string;
+      netmask: string;
+      linkKind: 'usb_tether' | 'wifi_hotspot' | 'vpn_wan_tunnel' | 'lan_or_wan';
+      gatewayIp?: string;
+    }> = [];
+
+    // Parse real Linux routing table gateways if present
+    const gatewayByIface = new Map<string, string>();
+    if (process.platform === 'linux') {
+      try {
+        const routeRaw = await fs.readFile('/proc/net/route', 'utf8');
+        const lines = routeRaw.trim().split('\n').slice(1);
+        for (const line of lines) {
+          const cols = line.trim().split(/\s+/);
+          if (cols.length >= 3) {
+            const iface = cols[0]!;
+            const gwHex = cols[2]!;
+            if (/^[0-9A-Fa-f]{8}$/.test(gwHex) && gwHex !== '00000000') {
+              const b = [
+                parseInt(gwHex.slice(6, 8), 16),
+                parseInt(gwHex.slice(4, 6), 16),
+                parseInt(gwHex.slice(2, 4), 16),
+                parseInt(gwHex.slice(0, 2), 16),
+              ];
+              const gwIp = b.join('.');
+              if (!gwIp.startsWith('169.254.')) {
+                gatewayByIface.set(iface, gwIp);
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-Linux or restricted procfs
+      }
+    }
+
+    for (const [iface, addrs] of Object.entries(rawIfaces)) {
+      for (const a of addrs ?? []) {
+        if (a.internal || a.family !== 'IPv4') continue;
+        const lower = iface.toLowerCase();
+        let linkKind: 'usb_tether' | 'wifi_hotspot' | 'vpn_wan_tunnel' | 'lan_or_wan' = 'lan_or_wan';
+        if (/^(usb|rndis|enx)/.test(lower) || a.address.startsWith('192.168.42.')) {
+          linkKind = 'usb_tether';
+        } else if (
+          /^(ap\d|wlan|wlp|softap)/.test(lower) ||
+          a.address.startsWith('192.168.43.') ||
+          a.address.startsWith('172.20.10.')
+        ) {
+          linkKind = 'wifi_hotspot';
+        } else if (/^(wg|tun|tap|tailscale|zt|utun)/.test(lower) || a.address.startsWith('100.')) {
+          linkKind = 'vpn_wan_tunnel';
+        }
+        links.push({
+          iface,
+          address: a.address,
+          netmask: a.netmask,
+          linkKind,
+          gatewayIp: gatewayByIface.get(iface),
+        });
+      }
+    }
+
+    const discoveredSystems: Array<{
+      systemId: string;
+      name: string;
+      classification: 'network_interface' | 'hardware_device';
+      origin: 'remote_network';
+      connectorCategory: string;
+      endpointUri: string;
+      alreadyRegistered: boolean;
+      liveDetails: Record<string, unknown>;
+    }> = [];
+
+    // Probe discovered gateway IPs on Android/SoSC ports ONLY when private LAN federation is explicitly enabled
+    if (this.federation.allowPrivateLanFederation) {
+      const uniqueGateways = Array.from(
+        new Set(links.map((l) => l.gatewayIp).filter((ip): ip is string => Boolean(ip && !ip.startsWith('169.254.'))))
+      );
+      for (const gwIp of uniqueGateways) {
+        for (const port of [8787, 3000]) {
+          const open = await new Promise<boolean>((resolve) => {
+            const sock = net.createConnection({ host: gwIp, port, timeout: 600 });
+            sock.on('connect', () => {
+              sock.destroy();
+              resolve(true);
+            });
+            sock.on('timeout', () => {
+              sock.destroy();
+              resolve(false);
+            });
+            sock.on('error', () => {
+              sock.destroy();
+              resolve(false);
+            });
+          });
+          if (open) {
+            const matchedLink = links.find((l) => l.gatewayIp === gwIp);
+            const slug = `${gwIp}-${port}`.replace(/[^a-zA-Z0-9-]/g, '-');
+            const systemId = `sys.hotspot.${slug}`;
+            discoveredSystems.push({
+              systemId,
+              name: `Hotspot / Tether Peer (${gwIp}:${port})`,
+              classification: 'network_interface',
+              origin: 'remote_network',
+              connectorCategory: port === 8787 ? 'android' : 'rest_service',
+              endpointUri: `http://${gwIp}:${port}`,
+              alreadyRegistered: Boolean(this.registry.getSystem(systemId)),
+              liveDetails: {
+                gatewayIp: gwIp,
+                port,
+                interface: matchedLink?.iface ?? 'unknown',
+                linkKind: matchedLink?.linkKind ?? 'lan_or_wan',
+              },
+            });
+          }
+        }
+      }
+    }
+
+    const linkSummary = links
+      .map((l) => `${l.iface}=${l.address} [${l.linkKind}${l.gatewayIp ? `, gw=${l.gatewayIp}` : ''}]`)
+      .join('; ');
+
+    return this.registry.recordDiscoveryEvent({
+      mode: 'reverse_hotspot',
+      source: `Reverse Hotspot / USB Tether / WAN Interface Scan (${links.length} link(s))`,
+      probeSucceeded: true,
+      discoveredSystems,
+      notes:
+        discoveredSystems.length > 0
+          ? `Found ${discoveredSystems.length} live peer(s) on tethered/hotspot gateway(s). Active links: ${linkSummary}.`
+          : `Inspected ${links.length} active link(s): ${linkSummary || 'none'}. ${
+              this.federation.allowPrivateLanFederation
+                ? '0 live SoSC/Android peers listening on detected gateways (ports 8787/3000).'
+                : 'Gateway port probing paused (enable SOSC_ALLOW_PRIVATE_LAN_FEDERATION=true when running locally on a host/hotspot to probe tethered gateways, or use ADB reverse / WAN HTTPS URL).'
+            }`,
+    });
+  }
+
+  /**
+   * Genuine Live Multi-Transport Network Probe (TCP, UDP, WebSocket, MQTT, CoAP, HTTP)
+   * with DNS-resolving SSRF guard. Always blocks cloud metadata IPs (169.254.x.x).
+   */
+  async discoverSocketEndpoint(params: {
+    host: string;
+    port: number;
+    protocol: 'tcp' | 'udp' | 'websocket' | 'mqtt' | 'coap' | 'http';
+    path?: string;
+  }) {
+    const rawHost = params.host.trim();
+    const port = Math.floor(Number(params.port));
+    const allowedProtos = ['tcp', 'udp', 'websocket', 'mqtt', 'coap', 'http'] as const;
+    const protocol = allowedProtos.includes(params.protocol) ? params.protocol : 'tcp';
+
+    if (!rawHost || rawHost.length > 253 || /[\s/\\@#?]/.test(rawHost)) {
+      throw new Error('Invalid host name or IP address.');
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('Port must be an integer between 1 and 65535.');
+    }
+
+    const isBlockedIp = (ip: string): { blocked: boolean; reason?: string } => {
+      const lower = ip.toLowerCase();
+      // ALWAYS block cloud metadata / link-local ranges regardless of LAN setting
+      if (lower.startsWith('169.254.') || lower.startsWith('fe80:') || lower === '0.0.0.0') {
+        return { blocked: true, reason: `Link-local / cloud metadata address (${ip}) is strictly prohibited.` };
+      }
+      if (!this.federation.allowPrivateLanFederation) {
+        if (
+          lower === '127.0.0.1' ||
+          lower === '::1' ||
+          lower.startsWith('127.') ||
+          lower.startsWith('10.') ||
+          lower.startsWith('192.168.') ||
+          /^172\.(1[6-9]|2\d|3[0-1])\./.test(lower) ||
+          lower.startsWith('fc') ||
+          lower.startsWith('fd')
+        ) {
+          return {
+            blocked: true,
+            reason: `Private/loopback address (${ip}) blocked by SSRF guard (enable SOSC_ALLOW_PRIVATE_LAN_FEDERATION=true for LAN probing).`,
+          };
+        }
+      }
+      return { blocked: false };
+    };
+
+    let resolvedIp = rawHost;
+    if (net.isIP(rawHost) === 0) {
+      const lookup = await dns.lookup(rawHost, { all: true });
+      if (lookup.length === 0) {
+        throw new Error(`DNS resolution returned no addresses for "${rawHost}".`);
+      }
+      for (const entry of lookup) {
+        const check = isBlockedIp(entry.address);
+        if (check.blocked) throw new Error(check.reason);
+      }
+      resolvedIp = lookup[0]!.address;
+    } else {
+      const check = isBlockedIp(rawHost);
+      if (check.blocked) throw new Error(check.reason);
+    }
+
+    const startedMs = Date.now();
+    let reachable = false;
+    let detail = '';
+
+    if (protocol === 'udp' || protocol === 'coap') {
+      // Genuine UDP / RFC 7252 CoAP Confirmable GET /.well-known/core datagram probe
+      const payload =
+        protocol === 'coap'
+          ? Buffer.from([
+              0x40, 0x01, 0x12, 0x34, // Ver=1, Type=CON(0), TKL=0, Code=GET(0.01), MsgID=0x1234
+              0xbb, ...Buffer.from('.well-known', 'utf8'),
+              0x04, ...Buffer.from('core', 'utf8'),
+            ])
+          : Buffer.from('SOSC_UDP_PING', 'utf8');
+
+      await new Promise<void>((resolve) => {
+        const sock = dgram.createSocket(net.isIPv6(resolvedIp) ? 'udp6' : 'udp4');
+        const timer = setTimeout(() => {
+          detail = `No UDP/${protocol.toUpperCase()} reply within 2000ms from ${resolvedIp}:${port}`;
+          try {
+            sock.close();
+          } catch {
+            // ignore
+          }
+          resolve();
+        }, 2000);
+        if (typeof timer.unref === 'function') timer.unref();
+
+        sock.on('message', (msg) => {
+          reachable = true;
+          detail = `Received ${msg.length}-byte live ${protocol.toUpperCase()} datagram reply from ${resolvedIp}:${port}`;
+          clearTimeout(timer);
+          try {
+            sock.close();
+          } catch {
+            // ignore
+          }
+          resolve();
+        });
+        sock.on('error', (err) => {
+          detail = err.message;
+          clearTimeout(timer);
+          try {
+            sock.close();
+          } catch {
+            // ignore
+          }
+          resolve();
+        });
+        sock.send(payload, port, resolvedIp, (err) => {
+          if (err) {
+            detail = err.message;
+            clearTimeout(timer);
+            try {
+              sock.close();
+            } catch {
+              // ignore
+            }
+            resolve();
+          }
+        });
+      });
+    } else {
+      await new Promise<void>((resolve) => {
+        const sock = net.createConnection({ host: resolvedIp, port, timeout: 4000 });
+        sock.on('connect', () => {
+          reachable = true;
+          detail = `Live ${protocol.toUpperCase()} transport handshake connected to ${resolvedIp}:${port}`;
+          sock.destroy();
+          resolve();
+        });
+        sock.on('timeout', () => {
+          detail = `Connection timed out after 4000ms (${resolvedIp}:${port})`;
+          sock.destroy();
+          resolve();
+        });
+        sock.on('error', (err) => {
+          detail = err.message;
+          sock.destroy();
+          resolve();
+        });
+      });
+    }
+
+    const latencyMs = Math.max(1, Date.now() - startedMs);
+    const slug = `${rawHost}-${port}`.replace(/[^a-zA-Z0-9-]/g, '-').toLowerCase();
+    const systemId = `sys.${protocol}.${slug}`;
+    const scheme =
+      protocol === 'websocket'
+        ? port === 443
+          ? 'wss'
+          : 'ws'
+        : protocol === 'http'
+          ? port === 443
+            ? 'https'
+            : 'http'
+          : protocol;
+    const cleanPath =
+      protocol === 'websocket' || protocol === 'http'
+        ? params.path?.startsWith('/')
+          ? params.path
+          : '/'
+        : '';
+    const endpointUri = `${scheme}://${rawHost}:${port}${cleanPath}`;
+
+    return this.registry.recordDiscoveryEvent({
+      mode: 'socket_probe',
+      source: `Live ${protocol.toUpperCase()} Probe (${endpointUri})`,
+      probeSucceeded: reachable,
+      discoveredSystems: reachable
+        ? [
+            {
+              systemId,
+              name: `${protocol.toUpperCase()} Endpoint (${rawHost}:${port})`,
+              classification: protocol === 'mqtt' || protocol === 'coap' ? 'hardware_device' : 'network_interface',
+              origin: 'remote_network',
+              connectorCategory: protocol === 'websocket' ? 'websocket' : protocol,
+              endpointUri,
+              alreadyRegistered: Boolean(this.registry.getSystem(systemId)),
+              liveDetails: {
+                host: rawHost,
+                resolvedIp,
+                port,
+                protocol,
+                latencyMs,
+              },
+            },
+          ]
+        : [],
+      notes: reachable
+        ? `${detail} in ${latencyMs}ms.`
+        : `Live ${protocol.toUpperCase()} probe did not receive a response from ${endpointUri}: ${detail}`,
+    });
+  }
+
+  /**
+   * Records genuinely browser-discovered hardware/peripherals (Web Bluetooth LE, WebUSB,
+   * Web Serial, WebHID, MediaDevices, or Client Browser Telemetry) into Discovery History.
+   */
+  async recordBrowserHardwareDiscovery(params: {
+    channel: 'web_bluetooth' | 'web_usb' | 'web_serial' | 'web_hid' | 'media_devices' | 'browser_client';
+    source: string;
+    notes: string;
+    devices: Array<{
+      systemId: string;
+      name: string;
+      classification: 'hardware_device' | 'network_interface' | 'software_application';
+      connectorCategory: string;
+      endpointUri: string;
+      liveDetails?: Record<string, unknown>;
+    }>;
+  }) {
+    const ifaceMap: Record<typeof params.channel, 'ble' | 'usb' | 'serial' | 'hid' | 'lan_ip'> = {
+      web_bluetooth: 'ble',
+      web_usb: 'usb',
+      web_serial: 'serial',
+      web_hid: 'hid',
+      media_devices: 'usb',
+      browser_client: 'lan_ip',
+    };
+    for (const dev of params.devices) {
+      await this.udcr.ingestDiscoveredDevice({
+        deviceId: dev.systemId,
+        systemId: dev.systemId,
+        displayName: dev.name,
+        discoverySource: params.channel,
+        usbVendorId: dev.liveDetails?.vendorId as string | number | undefined,
+        usbProductId: dev.liveDetails?.productId as string | number | undefined,
+        serialNumber: typeof dev.liveDetails?.serialNumber === 'string' ? dev.liveDetails.serialNumber : undefined,
+        manufacturerHint:
+          typeof dev.liveDetails?.manufacturerName === 'string'
+            ? dev.liveDetails.manufacturerName
+            : typeof dev.liveDetails?.manufacturer === 'string'
+              ? dev.liveDetails.manufacturer
+              : undefined,
+        modelHint:
+          typeof dev.liveDetails?.productName === 'string' ? dev.liveDetails.productName : undefined,
+        interfaces: [ifaceMap[params.channel]],
+        endpointUri: dev.endpointUri,
+        method: `browser_${params.channel}`,
+        detail: `Discovered via browser ${params.channel}; permission/connection stages tracked independently.`,
+      });
+    }
+    return this.registry.recordDiscoveryEvent({
+      mode: 'browser_hardware',
+      source: params.source,
+      probeSucceeded: params.devices.length > 0,
+      discoveredSystems: params.devices.map((d) => ({
+        ...d,
+        origin: 'external_sdk' as const,
+        alreadyRegistered: Boolean(this.registry.getSystem(d.systemId)),
+      })),
+      notes: params.notes,
     });
   }
 
@@ -752,6 +1529,22 @@ export class SoSCPlatform {
         failedWorkflows: plans.filter((p) => p.status === 'failed').length,
       },
       hybrid,
+      cab: this.brain.assessEnvironment(),
+      secureElement: {
+        physicalHardwareVerified: this.secureElement.getOverviewSnapshot().physicalHardwareVerified,
+        readersCount: this.secureElement.listReaders().length,
+        enrolledIdentities: this.secureElement.listIdentities().length,
+      },
+      upf: {
+        registeredAdapters: this.upf.listAdapters().length,
+        customProtocols: this.upf.getOverviewSnapshot().customSpecs.length,
+        osiLayersCovered: 7,
+      },
+      udcr: {
+        totalDevices: this.udcr.listDevices().length,
+        ecosystemManufacturers: this.ecosystemRegistry.listReferences().length,
+        verifiedPackages: this.ecosystemRegistry.listPackages().filter((p) => p.approvalStatus === 'verified_approved').length,
+      },
       recentAudits: this.security.listAuditRecords(8),
       recentPlans: plans.slice(0, 5),
     };
@@ -791,12 +1584,97 @@ export class SoSCPlatform {
       leases,
       activeLeasesCount: leases.filter((l) => l.status === 'active').length,
       resourcePolicies: this.arbitrator.listResourcePolicies(),
+      resources: this.arbitrator.listResources(),
+      reservations: this.arbitrator.listReservations(true),
+      handoffs: this.arbitrator.listHandoffs(),
+      federationOwnership: this.arbitrator.listFederationOwnership(),
       leaseWaitQueue: this.arbitrator.listWaitQueue(true),
       contendedResources: this.arbitrator.getContendedResourceKeys(),
       coordinationEvents: this.coordinator.listCoordinationEvents(60),
       failoverPlans: this.coordinator.listFailoverPlans(),
       discoveryAdapters: DISCOVERY_ADAPTER_CATALOG,
       nativeAgentSpecs: NATIVE_AGENT_SPECIFICATIONS,
+    };
+  }
+
+  getCabSnapshot() {
+    return {
+      architecture: 'SoSC Central Application Brain (CAB)',
+      environment: this.brain.assessEnvironment(),
+      recentDecisions: this.brain.listDecisions(50),
+    };
+  }
+
+  getSdimSnapshot() {
+    return {
+      ...this.sdim.getOverviewSnapshot(),
+      enrolledPeers: this.federation.listPeers().map((p) => ({
+        nodeId: p.nodeId,
+        displayName: p.manifest.payload.displayName,
+        status: p.status,
+        keyVersion: p.keyVersion ?? 1,
+        assuranceTier: p.assuranceTier ?? p.manifest.payload.sdim?.assuranceTier ?? 'tier0_software',
+        hardwareBacked: p.hardwareBacked ?? p.manifest.payload.sdim?.hardwareBacked ?? false,
+        revoked: Boolean(p.revoked || p.status === 'revoked'),
+        revokedReason: p.revokedReason ?? null,
+        lastChallengeVerifiedAt: p.lastChallengeVerifiedAt ?? null,
+        locators: p.locators ?? p.manifest.payload.sdim?.locators ?? [],
+      })),
+    };
+  }
+
+  getSaieSnapshot() {
+    return this.saie.getOverviewSnapshot();
+  }
+
+  getEacSnapshot() {
+    return this.eac.getOverviewSnapshot();
+  }
+
+  /**
+   * Revokes a peer node across SDIM, PeerFederationManager, and ResourceArbitrator
+   * (fail-closed rejection + immediate lease reclamation + security audit record).
+   */
+  async revokePeerAndReclaimLeases(
+    targetNodeId: string,
+    reason: string,
+    actorId = 'operator.admin',
+    scope: 'all_keys' | 'single_key_version' = 'all_keys',
+    revokedKeyVersion?: number
+  ) {
+    const record = await this.sdim.issueRevocationRecord({
+      targetNodeId,
+      scope,
+      revokedKeyVersion,
+      reason,
+    });
+    const revokedPeer =
+      scope === 'all_keys' ? await this.federation.revokePeer(targetNodeId, reason) : null;
+    const reclaimedLeases =
+      scope === 'all_keys'
+        ? await this.arbitrator.reclaimLeasesForNode(
+            targetNodeId,
+            `SDIM credential revocation: ${reason}`
+          )
+        : [];
+    await this.security.recordAudit({
+      category: 'permission_revocation',
+      actorId,
+      targetSystemId: targetNodeId,
+      action: 'sdim_peer_revoked',
+      outcome: 'allowed',
+      details: {
+        revocationId: record.payload.revocationId,
+        revocationEpoch: record.payload.revocationEpoch,
+        scope,
+        reclaimedLeaseCount: reclaimedLeases.length,
+        reason,
+      },
+    });
+    return {
+      revocationRecord: record,
+      revokedPeer,
+      reclaimedLeaseIds: reclaimedLeases.map((l) => l.leaseId),
     };
   }
 
@@ -808,6 +1686,8 @@ export class SoSCPlatform {
       security: this.security,
       negotiator: this.negotiator,
       arbitrator: this.arbitrator,
+      sdim: this.sdim,
+      saie: this.saie,
     });
   }
 
@@ -819,6 +1699,72 @@ export class SoSCPlatform {
       federation: this.federation,
       coordinator: this.coordinator,
     });
+  }
+
+  /**
+   * Coordinated hardware disconnect handler: marks the device disconnected in UDCR,
+   * reclaims any active URAL leases and cancels queued waiters referencing the device or
+   * its endpoints, and records an audit event so CAB intelligence stays accurate with
+   * zero stale occupancy records or deadlocked waiters.
+   */
+  async handleDeviceDisconnect(
+    deviceId: string,
+    reason = 'Physical or network device disconnected',
+    actorId = 'sosc.system'
+  ) {
+    const cleanId = deviceId.trim();
+    const existing = this.udcr.getDevice(cleanId);
+    const updatedDevice = await this.udcr.markDeviceDisconnected(cleanId, reason);
+
+    const resourceTargets = new Set<string>([cleanId]);
+    if (existing) {
+      for (const pathway of existing.activeCommunicationPathways) {
+        if (pathway.endpointUri) {
+          resourceTargets.add(pathway.endpointUri);
+          // Also match industrial:// equivalents when endpointUri is e.g. modbus_tcp://host:port
+          if (!pathway.endpointUri.startsWith('industrial://') && pathway.endpointUri.includes('://')) {
+            resourceTargets.add(`industrial://${pathway.endpointUri.replace('://', '/')}`);
+          }
+        }
+      }
+      if (existing.hardwareIdentifiers.ipAddress) {
+        resourceTargets.add(existing.hardwareIdentifiers.ipAddress);
+      }
+    }
+
+    const reclaimedLeaseIds = new Set<string>();
+    const cancelledQueueIds = new Set<string>();
+    for (const target of resourceTargets) {
+      const outcome = await this.arbitrator.reclaimLeasesForResource(target, reason, {
+        prefixMatch: true,
+        cancelQueued: true,
+      });
+      for (const l of outcome.reclaimedLeases) reclaimedLeaseIds.add(l.leaseId);
+      for (const q of outcome.cancelledQueueEntries) cancelledQueueIds.add(q.queueId);
+    }
+
+    await this.security.recordAudit({
+      category: 'orchestration',
+      actorId,
+      targetSystemId: cleanId,
+      action: 'device_disconnect_reclamation',
+      outcome: 'recorded',
+      details: {
+        deviceId: cleanId,
+        reason,
+        reclaimedLeases: Array.from(reclaimedLeaseIds),
+        cancelledQueueEntries: Array.from(cancelledQueueIds),
+      },
+    });
+
+    return {
+      deviceId: cleanId,
+      device: updatedDevice,
+      reclaimedLeaseCount: reclaimedLeaseIds.size,
+      cancelledQueueCount: cancelledQueueIds.size,
+      reclaimedLeaseIds: Array.from(reclaimedLeaseIds),
+      cancelledQueueIds: Array.from(cancelledQueueIds),
+    };
   }
 
   getDeveloperDocs() {
@@ -858,3 +1804,12 @@ export * from './udca/arbitrator.js';
 export * from './udca/federation.js';
 export * from './udca/coordination.js';
 export * from './udca/conformance.js';
+export * from './sdim/types.js';
+export * from './sdim/key-provider.js';
+export * from './sdim/engine.js';
+export * from './saie/types.js';
+export * from './saie/models.js';
+export * from './saie/engine.js';
+export * from './eac/types.js';
+export * from './eac/engine.js';
+export * from './brain/central-brain.js';
