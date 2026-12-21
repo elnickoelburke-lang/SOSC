@@ -15,14 +15,17 @@ import { HostRuntimeConnector } from './connectors/adapters/host-runtime.js';
 import { WorkspaceInboxConnector } from './connectors/adapters/workspace-inbox.js';
 import { ConnectorManager } from './connectors/manager.js';
 import { ConnectorConfig, UniversalConnector } from './connectors/types.js';
+import { DacpNodeEngine } from './dacp/protocol.js';
 import { getDeveloperDocumentation } from './developer/docs.js';
 import {
   ManufacturerCapabilityRegistry,
+  PhysicalTargetLockManager,
   UniversalDeviceCapabilityRegistry,
 } from './discovery/index.js';
 import { ExecutableActionsEngine } from './eac/engine.js';
 import { HybridCoordinator } from './hybrid/coordinator.js';
 import { CommunicationBus } from './messaging/bus.js';
+import { inspectHostMultipathCapabilities } from './messaging/multipath-bonding.js';
 import { inspectOsiStack } from './messaging/osi-stack.js';
 import {
   HttpBusTransport,
@@ -50,12 +53,14 @@ import {
   runUdcaConformanceSuite,
 } from './udca/conformance.js';
 import { DistributedCoordinator } from './udca/coordination.js';
+import { DistributedExtensionsHub } from './udca/distributed-extensions.js';
 import { DISCOVERY_ADAPTER_CATALOG, PeerFederationManager } from './udca/federation.js';
 import { UniversalNodeIdentityManager } from './udca/identity.js';
 import { CapabilityNegotiator } from './udca/negotiator.js';
 import { SignedNodeStateSnapshot, SignedUdcaNodeManifest, UDCA_SPEC_VERSION } from './udca/types.js';
 import { UniversalProtocolFabric } from './upf/index.js';
 import { USIC_CURRENT_VERSION } from './usic/types.js';
+import { WindowsHostAgentManager } from './windows/windows-host-agent.js';
 
 export interface PlatformSettings {
   logLevel: 'debug' | 'info' | 'warn' | 'error';
@@ -92,6 +97,10 @@ export class SoSCPlatform {
   readonly upf: UniversalProtocolFabric;
   readonly udcr: UniversalDeviceCapabilityRegistry;
   readonly ecosystemRegistry: ManufacturerCapabilityRegistry;
+  readonly targetLocks: PhysicalTargetLockManager;
+  readonly windowsAgent: WindowsHostAgentManager;
+  readonly distributedExtensions: DistributedExtensionsHub;
+  readonly dacp: DacpNodeEngine;
   readonly brain: CentralApplicationBrain;
   readonly eac: ExecutableActionsEngine;
   readonly workspaceRoot: string;
@@ -185,6 +194,44 @@ export class SoSCPlatform {
     });
     this.udcr = new UniversalDeviceCapabilityRegistry(this.storage);
     this.ecosystemRegistry = new ManufacturerCapabilityRegistry(this.storage);
+    this.targetLocks = new PhysicalTargetLockManager({
+      udcr: this.udcr,
+      arbitrator: this.arbitrator,
+      security: this.security,
+      sdim: this.sdim,
+      storage: this.storage,
+    });
+    this.windowsAgent = new WindowsHostAgentManager({
+      udcr: this.udcr,
+      arbitrator: this.arbitrator,
+      security: this.security,
+      targetLocks: this.targetLocks,
+      storage: this.storage,
+    });
+    this.distributedExtensions = new DistributedExtensionsHub(() => this.nodeIdentity.getNodeId());
+    this.dacp = new DacpNodeEngine({
+      label: 'sosc-platform',
+      storage: this.storage,
+      onRevocationInterrupt: async (evt) => {
+        await this.arbitrator.revokeActorAccess(
+          evt.revokedPublicKeyId,
+          `DACP ARR seq=${evt.arr.sequenceNumber} interrupt (scope=0x${evt.scopeBitmask.toString(16)})`
+        );
+        await this.security.recordAudit({
+          category: 'permission_revocation',
+          actorId: evt.arr.issuerDeviceId,
+          targetSystemId: evt.revokedPublicKeyId,
+          action: 'dacp_revocation_interrupt',
+          outcome: 'allowed',
+          details: {
+            sequenceNumber: evt.arr.sequenceNumber,
+            scopeBitmask: evt.scopeBitmask,
+            cancelledIntentIds: evt.cancelledIntentIds,
+            invalidatedGrantIds: evt.invalidatedGrantIds,
+          },
+        });
+      },
+    });
     this.brain = new CentralApplicationBrain({
       registry: this.registry,
       connectors: this.connectors,
@@ -317,6 +364,9 @@ export class SoSCPlatform {
     await this.upf.hydrate();
     await this.udcr.hydrate();
     await this.ecosystemRegistry.hydrate();
+    await this.targetLocks.hydrate();
+    await this.windowsAgent.hydrate();
+    await this.dacp.hydrate();
     await this.brain.hydrate();
     await this.eac.hydrate();
     await this.arbitrator.discoverLocalResources(this.nodeIdentity.getNodeId());
@@ -1743,6 +1793,8 @@ export class SoSCPlatform {
       for (const q of outcome.cancelledQueueEntries) cancelledQueueIds.add(q.queueId);
     }
 
+    const brokenTargetLockIds = await this.targetLocks.onDeviceDisconnected(cleanId, reason);
+
     await this.security.recordAudit({
       category: 'orchestration',
       actorId,
@@ -1754,6 +1806,7 @@ export class SoSCPlatform {
         reason,
         reclaimedLeases: Array.from(reclaimedLeaseIds),
         cancelledQueueEntries: Array.from(cancelledQueueIds),
+        brokenTargetLockIds,
       },
     });
 
@@ -1764,7 +1817,12 @@ export class SoSCPlatform {
       cancelledQueueCount: cancelledQueueIds.size,
       reclaimedLeaseIds: Array.from(reclaimedLeaseIds),
       cancelledQueueIds: Array.from(cancelledQueueIds),
+      brokenTargetLockIds,
     };
+  }
+
+  getMultipathCapabilitiesSnapshot() {
+    return inspectHostMultipathCapabilities();
   }
 
   getDeveloperDocs() {
@@ -1789,6 +1847,7 @@ export * from './messaging/transport.js';
 export * from './messaging/osi-transports.js';
 export * from './messaging/osi-stack.js';
 export * from './messaging/bus.js';
+export * from './messaging/multipath-bonding.js';
 export * from './security/types.js';
 export * from './security/engine.js';
 export * from './orchestration/types.js';
@@ -1804,6 +1863,7 @@ export * from './udca/arbitrator.js';
 export * from './udca/federation.js';
 export * from './udca/coordination.js';
 export * from './udca/conformance.js';
+export * from './udca/distributed-extensions.js';
 export * from './sdim/types.js';
 export * from './sdim/key-provider.js';
 export * from './sdim/engine.js';
@@ -1813,3 +1873,11 @@ export * from './saie/engine.js';
 export * from './eac/types.js';
 export * from './eac/engine.js';
 export * from './brain/central-brain.js';
+export * from './discovery/index.js';
+export * from './windows/windows-host-agent.js';
+export * from './upf/device-protocols.js';
+export * from './upf/distributed-protocols.js';
+export * from './upf/industrial-protocols.js';
+export * from './upf/universal-catalogue.js';
+export * from './upf/fabric.js';
+export * from './dacp/protocol.js';

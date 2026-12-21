@@ -16,8 +16,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *  - `POST /api/v1/udca/federation/sync-state` strictly verifies the incoming Ed25519 signature,
  *    SPKI fingerprint, canonical SHA-256, enrolled peer trust store membership, and strict anti-replay
  *    sequence/timestamp watermarks BEFORE allowing any remote lease to influence arbitration.
- *  - All mutating local control endpoints (`/api/v1/android/leases*`, `/api/v1/android/resources/policy`,
- *    `/api/v1/udca/peers/*`) require `Authorization: Bearer <localAgentToken>` checked in constant time.
+ *  - All mutating local control endpoints (`/api/v1/android/leases`, `/api/v1/android/resources/policy`,
+ *    `/api/v1/udca/peers/enroll`, `/api/v1/udca/peers/remove`) require `Authorization: Bearer <localAgentToken>` checked in constant time.
  *  - Lease release/renew endpoints never auto-escalate privileges when `actorSubsystem` is omitted;
  *    an explicit `actorSubsystem` matching the lease holder (or explicit `operatorOverride: true`
  *    under valid Bearer authentication) is required.

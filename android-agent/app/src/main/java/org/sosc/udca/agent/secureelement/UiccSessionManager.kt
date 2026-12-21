@@ -32,11 +32,11 @@ class UiccSessionManager(
     ): T {
         val lease = arbitrator?.requestLease(
             resourceKey = readerInfo.resourceUri,
-            holderSystemId = requesterSystemId,
-            mode = "exclusive",
+            holderSubsystem = requesterSystemId,
             priority = priority,
             ttlSeconds = 20,
-            purpose = "OMAPI logical channel APDU operation on ${readerInfo.readerId}"
+            purpose = "OMAPI logical channel APDU operation on ${readerInfo.readerId}",
+            queueIfBusy = false
         )
         if (arbitrator != null && (lease == null || !lease.granted)) {
             return block(
@@ -89,8 +89,13 @@ class UiccSessionManager(
                 session?.close()
             } catch (_: Exception) {
             }
-            if (lease?.lease != null && arbitrator != null) {
-                arbitrator.releaseLease(lease.lease.leaseId, requesterSystemId)
+            val acquiredLease = lease?.lease
+            if (acquiredLease != null && arbitrator != null) {
+                arbitrator.releaseLeaseAuthorized(
+                    leaseId = acquiredLease.leaseId,
+                    actorSubsystem = requesterSystemId,
+                    isOperatorAdmin = false
+                )
             }
         }
     }

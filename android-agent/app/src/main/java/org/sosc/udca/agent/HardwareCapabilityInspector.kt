@@ -149,6 +149,17 @@ class HardwareCapabilityInspector(private val context: Context) {
         val uptimeSec = SystemClock.elapsedRealtime() / 1000L
         val lanIpv4 = detectLanIpv4Addresses()
 
+        val usbOtgDetails = try {
+            UsbOtgDeviceInspector(context).inspectAttachedUsbDevices()
+        } catch (_: Exception) {
+            JSONArray()
+        }
+        val extendedWirelessPower = try {
+            WirelessNfcTelemetryInspector(context).inspectAll()
+        } catch (_: Exception) {
+            JSONObject()
+        }
+
         val raw = JSONObject()
             .put("device", JSONObject()
                 .put("manufacturer", Build.MANUFACTURER)
@@ -184,6 +195,8 @@ class HardwareCapabilityInspector(private val context: Context) {
                 .put("strongBoxKeystore", if (hasStrongBox) "available" else "not_available")
             )
             .put("attachedUsbDevices", JSONArray(usbDevices))
+            .put("usbOtgDescriptors", usbOtgDetails)
+            .put("extendedWirelessAndPower", extendedWirelessPower)
             .put("sensorCount", sensors.size)
             .put("sensors", JSONArray(sensors.take(40).map { s ->
                 JSONObject()

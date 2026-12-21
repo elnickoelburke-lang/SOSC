@@ -9,6 +9,8 @@ import {
   SoSCPlatform,
   TransportProtocol,
   USICContract,
+  inspectHostArpTable,
+  sendWakeOnLanPacket,
   validateUSICContract,
   verifyDomainSignedEnvelope,
   verifyKeyRotationRecord,
@@ -2844,6 +2846,539 @@ export function createApiRouter(
       res.status(result.accepted ? 201 : 403).json(result);
     } catch (err) {
       sendError(res, 400, 'ECOSYSTEM_PACKAGE_ERROR', (err as Error).message);
+    }
+  });
+
+  // =========================================================================
+  // Physical Target Lock, Destructive Operation Gating, Evidence & Lifecycle
+  // =========================================================================
+
+  router.get('/target-locks', (_req, res) => {
+    try {
+      res.json(platform.targetLocks.getOverviewSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'TARGET_LOCK_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/target-locks/acquire', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.deviceId !== 'string' || !body.deviceId.trim()) {
+        sendError(res, 400, 'INVALID_TARGET_LOCK', 'deviceId is required.');
+        return;
+      }
+      const lock = await platform.targetLocks.acquireTargetLock({
+        deviceId: body.deviceId.trim(),
+        actorId: getOperatorId(req),
+        expectedSerialNumber: typeof body.expectedSerialNumber === 'string' ? body.expectedSerialNumber : undefined,
+        boundTransport: typeof body.boundTransport === 'string' ? (body.boundTransport as any) : undefined,
+        boundEndpointUri: typeof body.boundEndpointUri === 'string' ? body.boundEndpointUri : undefined,
+        ttlSeconds: typeof body.ttlSeconds === 'number' ? body.ttlSeconds : undefined,
+        priority: typeof body.priority === 'number' ? body.priority : undefined,
+      });
+      res.status(201).json(lock);
+    } catch (err) {
+      sendError(res, 409, 'TARGET_LOCK_ACQUIRE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/target-locks/:lockId/verify', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const result = await platform.targetLocks.verifyActiveLock({
+        lockId: String(req.params.lockId),
+        observedPresentSerials: Array.isArray(body.observedPresentSerials)
+          ? body.observedPresentSerials.map(String)
+          : undefined,
+        observedTargetIdentity:
+          body.observedTargetIdentity && typeof body.observedTargetIdentity === 'object'
+            ? body.observedTargetIdentity
+            : undefined,
+        requireConnectedStage: Boolean(body.requireConnectedStage),
+      });
+      res.status(result.valid ? 200 : 409).json(result);
+    } catch (err) {
+      sendError(res, 400, 'TARGET_LOCK_VERIFY_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/target-locks/:lockId/failover', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.newTransport !== 'string' || !body.newTransport.trim()) {
+        sendError(res, 400, 'INVALID_FAILOVER', 'newTransport is required.');
+        return;
+      }
+      const result = await platform.targetLocks.failoverTransportForLockedTarget({
+        lockId: String(req.params.lockId),
+        newTransport: body.newTransport as any,
+        newEndpointUri:
+          typeof body.newEndpointUri === 'string' && body.newEndpointUri.trim()
+            ? body.newEndpointUri.trim()
+            : `${String(body.newTransport).trim()}://verified-failover`,
+        proofMethod:
+          typeof body.proofMethod === 'string' && body.proofMethod.trim()
+            ? body.proofMethod.trim()
+            : 'identity_fingerprint_probe',
+        probedIdentity:
+          body.probedIdentity && typeof body.probedIdentity === 'object'
+            ? body.probedIdentity
+            : { deviceId: '' },
+      });
+      res.status(result.switched ? 200 : 409).json(result);
+    } catch (err) {
+      sendError(res, 400, 'TARGET_LOCK_FAILOVER_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/target-locks/:lockId/release', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const released = await platform.targetLocks.releaseLock(String(req.params.lockId), getOperatorId(req));
+      if (!released) {
+        sendError(res, 404, 'TARGET_LOCK_NOT_FOUND', `Target lock "${req.params.lockId}" not found.`);
+        return;
+      }
+      res.json(released);
+    } catch (err) {
+      sendError(res, 400, 'TARGET_LOCK_RELEASE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/target-locks/approvals', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.deviceId !== 'string' || typeof body.operationKind !== 'string' || typeof body.justification !== 'string') {
+        sendError(res, 400, 'INVALID_APPROVAL_REQUEST', 'deviceId, operationKind, and justification are required.');
+        return;
+      }
+      const approval = await platform.targetLocks.issueDestructiveApproval({
+        deviceId: body.deviceId.trim(),
+        operationKind: body.operationKind as any,
+        operatorId: getOperatorId(req),
+        justification: body.justification,
+        ttlSeconds: typeof body.ttlSeconds === 'number' ? body.ttlSeconds : undefined,
+      });
+      res.status(201).json(approval);
+    } catch (err) {
+      sendError(res, 400, 'APPROVAL_ISSUE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/target-locks/destructive/authorize', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.lockId !== 'string' || typeof body.approvalId !== 'string' || typeof body.operationKind !== 'string') {
+        sendError(res, 400, 'INVALID_DESTRUCTIVE_AUTH', 'lockId, approvalId, and operationKind are required.');
+        return;
+      }
+      const result = await platform.targetLocks.authorizeDestructiveOperation({
+        lockId: body.lockId.trim(),
+        approvalId: body.approvalId.trim(),
+        operationKind: body.operationKind as any,
+        actorId: getOperatorId(req),
+        observedPresentSerials: Array.isArray(body.observedPresentSerials)
+          ? body.observedPresentSerials.map(String)
+          : undefined,
+        artifactSha256: typeof body.artifactSha256 === 'string' ? body.artifactSha256 : undefined,
+      });
+      res.status(result.authorized ? 200 : 403).json(result);
+    } catch (err) {
+      sendError(res, 400, 'DESTRUCTIVE_AUTH_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/target-locks/lifecycle', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.deviceId !== 'string' || typeof body.workflow !== 'string') {
+        sendError(res, 400, 'INVALID_LIFECYCLE_REQUEST', 'deviceId and workflow are required.');
+        return;
+      }
+      const assessment = await platform.targetLocks.runLifecycleWorkflow({
+        deviceId: body.deviceId.trim(),
+        workflow: body.workflow as any,
+        actorId: getOperatorId(req),
+        telemetrySnapshot:
+          body.telemetrySnapshot && typeof body.telemetrySnapshot === 'object' ? body.telemetrySnapshot : undefined,
+      });
+      res.status(201).json(assessment);
+    } catch (err) {
+      sendError(res, 400, 'LIFECYCLE_WORKFLOW_ERROR', (err as Error).message);
+    }
+  });
+
+  // =========================================================================
+  // Windows Native Host-Agent Architecture (WDF/WinUSB/PnP/NDIS/WFP/WHQL)
+  // =========================================================================
+
+  router.get('/windows-agent', (_req, res) => {
+    try {
+      res.json(platform.windowsAgent.getOverviewSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'WINDOWS_AGENT_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/windows-agent/report', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const agentId =
+        typeof body.agentId === 'string' && body.agentId.trim()
+          ? body.agentId.trim()
+          : typeof body.hostId === 'string' && body.hostId.trim()
+            ? body.hostId.trim()
+            : '';
+      if (!agentId || typeof body.hostname !== 'string' || !body.hostname.trim()) {
+        sendError(res, 400, 'INVALID_WINDOWS_REPORT', 'agentId (or hostId) and hostname are required.');
+        return;
+      }
+      const result = await platform.windowsAgent.ingestWindowsAgentReport(
+        {
+          agentId,
+          hostname: body.hostname.trim(),
+          windowsVersion:
+            typeof body.windowsVersion === 'string'
+              ? body.windowsVersion
+              : typeof body.osVersion === 'string'
+                ? body.osVersion
+                : 'Windows',
+          architecture: body.architecture === 'arm64' || body.architecture === 'x86' ? body.architecture : 'x64',
+          runningAsService: Boolean(body.runningAsService ?? true),
+          elevatedAdminVerified: Boolean(body.elevatedAdminVerified ?? body.runningElevated),
+          driverSignatureEnforcementEnabled: body.driverSignatureEnforcementEnabled !== false,
+          secureBootEnabled: Boolean(body.secureBootEnabled),
+          wmiCimAvailable: Boolean(body.wmiCimAvailable ?? true),
+          setupApiAvailable: Boolean(body.setupApiAvailable ?? true),
+          ioctlBridgeEnabled: Boolean(body.ioctlBridgeEnabled ?? false),
+          pnpDevices: Array.isArray(body.pnpDevices) ? body.pnpDevices : [],
+          networkSubsystems:
+            body.networkSubsystems && typeof body.networkSubsystems === 'object' ? body.networkSubsystems : undefined,
+        },
+        getOperatorId(req)
+      );
+      res.status(201).json(result);
+    } catch (err) {
+      sendError(res, 400, 'WINDOWS_AGENT_REPORT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/windows-agent/diagnose-conflict', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (!body.device || typeof body.device !== 'object') {
+        sendError(res, 400, 'INVALID_PNP_DEVICE', 'device PnP record is required.');
+        return;
+      }
+      const targetAccessMode =
+        body.targetAccessMode === 'virtual_com_serial' || body.targetAccessMode === 'hid_class'
+          ? body.targetAccessMode
+          : 'winusb_bulk';
+      res.json(platform.windowsAgent.diagnoseUsbDriverOwnershipConflict(body.device, targetAccessMode));
+    } catch (err) {
+      sendError(res, 400, 'WINDOWS_CONFLICT_DIAG_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/windows-agent/validate-driver', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.driverName !== 'string' || typeof body.sha256Digest !== 'string') {
+        sendError(res, 400, 'INVALID_DRIVER_PACKAGE', 'driverName and sha256Digest are required.');
+        return;
+      }
+      const result = await platform.windowsAgent.validateSignedDriverPackage({
+        driverName: body.driverName.trim(),
+        framework: body.framework ?? 'WinUSB',
+        signatureStatus: body.signatureStatus ?? 'unverified',
+        sha256Digest: body.sha256Digest.trim(),
+        signerSubject: typeof body.signerSubject === 'string' ? body.signerSubject : undefined,
+        actorId: getOperatorId(req),
+      });
+      res.status(result.allowed ? 200 : 403).json(result);
+    } catch (err) {
+      sendError(res, 400, 'WINDOWS_DRIVER_VALIDATE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/windows-agent/plan-operation', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const agentId =
+        typeof body.agentId === 'string' && body.agentId.trim()
+          ? body.agentId.trim()
+          : typeof body.hostId === 'string'
+            ? body.hostId.trim()
+            : '';
+      const instanceId =
+        typeof body.instanceId === 'string' && body.instanceId.trim()
+          ? body.instanceId.trim()
+          : typeof body.targetInstanceId === 'string'
+            ? body.targetInstanceId.trim()
+            : '';
+      const operationKind =
+        typeof body.operationKind === 'string' && body.operationKind.trim()
+          ? body.operationKind.trim()
+          : typeof body.operation === 'string'
+            ? body.operation.trim()
+            : '';
+      if (!agentId || !instanceId || !operationKind) {
+        sendError(res, 400, 'INVALID_WINDOWS_OP', 'agentId, instanceId, and operationKind are required.');
+        return;
+      }
+      const plan = await platform.windowsAgent.planAuthorizedWindowsOperation({
+        agentId,
+        instanceId,
+        operationKind: operationKind as any,
+        actorId: getOperatorId(req),
+      });
+      res.status(plan.authorized ? 200 : 403).json(plan);
+    } catch (err) {
+      sendError(res, 400, 'WINDOWS_OP_PLAN_ERROR', (err as Error).message);
+    }
+  });
+
+  // =========================================================================
+  // Multipath Bonding Capabilities, Live ARP Neighbor Table & Wake-on-LAN
+  // =========================================================================
+
+  router.get('/network/multipath/capabilities', (_req, res) => {
+    try {
+      res.json(platform.getMultipathCapabilitiesSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'MULTIPATH_CAP_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/network/arp', async (_req, res) => {
+    try {
+      const table = await inspectHostArpTable();
+      res.json(table);
+    } catch (err) {
+      sendError(res, 500, 'ARP_INSPECT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/network/wake-on-lan', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.macAddress !== 'string' || !body.macAddress.trim()) {
+        sendError(res, 400, 'INVALID_WOL_MAC', 'macAddress is required.');
+        return;
+      }
+      const result = await sendWakeOnLanPacket({
+        macAddress: body.macAddress.trim(),
+        targetAddress:
+          typeof body.targetAddress === 'string'
+            ? body.targetAddress.trim()
+            : typeof body.broadcastAddress === 'string'
+              ? body.broadcastAddress.trim()
+              : undefined,
+        port: typeof body.port === 'number' ? body.port : undefined,
+      });
+      await platform.security.recordAudit({
+        category: 'operation_execution',
+        actorId: getOperatorId(req),
+        action: 'wake_on_lan_magic_packet',
+        outcome: 'allowed',
+        details: {
+          mac: result.mac,
+          targetAddress: result.targetAddress,
+          port: result.port,
+          bytesSent: result.bytesSent,
+        },
+      });
+      res.status(200).json(result);
+    } catch (err) {
+      sendError(res, 400, 'WOL_SEND_ERROR', (err as Error).message);
+    }
+  });
+
+  // =========================================================================
+  // Distributed Extensions (CRDT, Linda Tuple Space, DTN Queue, OTP, OTLP, MCP)
+  // =========================================================================
+
+  router.get('/distributed-extensions', (_req, res) => {
+    try {
+      res.json(platform.distributedExtensions.getOverviewSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'DIST_EXT_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/distributed-extensions/crdt', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.key !== 'string' || !body.key.trim()) {
+        sendError(res, 400, 'INVALID_CRDT_KEY', 'key is required.');
+        return;
+      }
+      const entry = await platform.distributedExtensions.crdt.setRegister(body.key.trim(), body.value);
+      res.status(201).json({ entry, snapshot: platform.distributedExtensions.crdt.exportSnapshot() });
+    } catch (err) {
+      sendError(res, 400, 'CRDT_WRITE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/distributed-extensions/tuples', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const op = body.operation === 'rd' || body.operation === 'take' ? body.operation : 'out';
+      const space = typeof body.space === 'string' && body.space.trim() ? body.space.trim() : 'default';
+      if (op === 'out') {
+        if (!body.fields || typeof body.fields !== 'object' || Array.isArray(body.fields)) {
+          sendError(res, 400, 'INVALID_TUPLE', 'fields object is required for Linda out().');
+          return;
+        }
+        const tuple = await platform.distributedExtensions.tupleSpace.out(
+          space,
+          body.fields as Record<string, unknown>,
+          getOperatorId(req),
+          typeof body.ttlSeconds === 'number' ? body.ttlSeconds : undefined
+        );
+        res.status(201).json({ operation: 'out', tuple });
+        return;
+      }
+      const template =
+        body.template && typeof body.template === 'object' && !Array.isArray(body.template)
+          ? (body.template as Record<string, unknown>)
+          : {};
+      const matched =
+        op === 'take'
+          ? await platform.distributedExtensions.tupleSpace.take(space, template)
+          : platform.distributedExtensions.tupleSpace.rd(space, template);
+      res.status(200).json({ operation: op, matched });
+    } catch (err) {
+      sendError(res, 400, 'TUPLE_SPACE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/distributed-extensions/mcp/tools', (_req, res) => {
+    try {
+      const mcpExport = platform.distributedExtensions.exportMcpToolDescriptors(
+        platform.registry.listCapabilities().map((c) => {
+          const sys = platform.registry.getSystem(c.systemId);
+          const ops = (sys?.contract.operations ?? [])
+            .filter((o) => o.capabilityId === c.capability.capabilityId)
+            .map((o) => ({ operationId: o.operationId, description: o.description }));
+          return {
+            systemId: c.systemId,
+            capabilityId: c.capability.capabilityId,
+            description: c.capability.description,
+            verificationStatus: c.verificationStatus,
+            operations: ops,
+          };
+        })
+      );
+      res.json(mcpExport);
+    } catch (err) {
+      sendError(res, 500, 'MCP_EXPORT_ERROR', (err as Error).message);
+    }
+  });
+
+  // =========================================================================
+  // DACP-TARR-1.0 (Trust, Authority, Push/Pull Revocation Ledger & Recovery)
+  // =========================================================================
+
+  router.get('/dacp/overview', (_req, res) => {
+    try {
+      res.json(platform.dacp.getOverviewSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'DACP_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/dacp/ledger/pull', (req, res) => {
+    try {
+      const afterSequence = Number(req.query.afterSequence ?? 0);
+      const pageSize = Number(req.query.pageSize ?? 20);
+      res.json(
+        platform.dacp.pullRevocationLedger({
+          afterSequence: Number.isFinite(afterSequence) ? Math.max(0, Math.floor(afterSequence)) : 0,
+          pageSize: Number.isFinite(pageSize) ? pageSize : 20,
+        })
+      );
+    } catch (err) {
+      sendError(res, 400, 'DACP_LEDGER_PULL_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/dacp/revocations', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (!body.record || typeof body.record !== 'object') {
+        sendError(res, 400, 'INVALID_ARR', 'Signed Authority Revocation Record (record) is required.');
+        return;
+      }
+      const trustedRevokerKeyIds = Array.isArray(body.trustedRevokerKeyIds)
+        ? body.trustedRevokerKeyIds.map(String)
+        : undefined;
+      const result = await platform.dacp.applyRevocationRecord(body.record, { trustedRevokerKeyIds });
+      res.status(result.accepted ? 201 : result.conflictRaised ? 409 : 400).json(result);
+    } catch (err) {
+      sendError(res, 400, 'DACP_REVOCATION_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/dacp/recovery/provision', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const threshold = Number(body.threshold ?? 2);
+      const custodians = Array.isArray(body.custodians) ? body.custodians.map(String) : [];
+      if (custodians.length < 2) {
+        sendError(res, 400, 'INVALID_CUSTODIANS', 'At least 2 independently controlled custodians are required.');
+        return;
+      }
+      const provisioned = platform.dacp.provisionThresholdRecovery(threshold, custodians);
+      res.status(201).json(provisioned);
+    } catch (err) {
+      sendError(res, 400, 'DACP_RECOVERY_PROVISION_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/dacp/recovery/start', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const ceremonyId = typeof body.ceremonyId === 'string' ? body.ceremonyId.trim() : '';
+      const compromisedPublicKeyId =
+        typeof body.compromisedPublicKeyId === 'string' ? body.compromisedPublicKeyId.trim() : '';
+      if (!ceremonyId || !compromisedPublicKeyId) {
+        sendError(res, 400, 'INVALID_RECOVERY_START', 'ceremonyId and compromisedPublicKeyId are required.');
+        return;
+      }
+      const started = platform.dacp.startRecoveryCeremony(ceremonyId, compromisedPublicKeyId);
+      res.status(started.started ? 201 : 409).json(started);
+    } catch (err) {
+      sendError(res, 400, 'DACP_RECOVERY_START_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/dacp/recovery/submit-share', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const ceremonyId = typeof body.ceremonyId === 'string' ? body.ceremonyId.trim() : '';
+      if (!ceremonyId || !body.share || typeof body.share !== 'object') {
+        sendError(res, 400, 'INVALID_RECOVERY_SHARE', 'ceremonyId and share object are required.');
+        return;
+      }
+      const outcome = await platform.dacp.submitRecoveryShare(ceremonyId, body.share);
+      res.status(outcome.accepted ? 200 : 400).json(outcome);
+    } catch (err) {
+      sendError(res, 400, 'DACP_RECOVERY_SHARE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/dacp/recovery/re-enroll', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (!body.newAdminIdentity || typeof body.newAdminIdentity !== 'object') {
+        sendError(res, 400, 'INVALID_REENROLL', 'newAdminIdentity is required.');
+        return;
+      }
+      const outcome = platform.dacp.reEnrollAdministrator(body.newAdminIdentity);
+      res.status(outcome.enrolled ? 200 : 409).json(outcome);
+    } catch (err) {
+      sendError(res, 400, 'DACP_REENROLL_ERROR', (err as Error).message);
     }
   });
 

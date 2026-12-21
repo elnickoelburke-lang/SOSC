@@ -7,6 +7,13 @@ import {
   UnknownProtocolStructuralProfile,
 } from './types.js';
 import { createIndustrialProtocolAdapters } from './industrial-protocols.js';
+import { createDeviceConnectivityProtocolAdapters } from './device-protocols.js';
+import {
+  cloudEventsProtocolAdapter,
+  dtnBundleProtocolAdapter,
+  grpcFrameProtocolAdapter,
+  natsJetStreamProtocolAdapter,
+} from './distributed-protocols.js';
 
 /**
  * Genuine CRC-16/MODBUS calculation (polynomial 0xA001, init 0xFFFF).
@@ -1204,14 +1211,19 @@ export function createBuiltInProtocolLibrary(): ProtocolReceiverAdapter[] {
     coapRfc7252Adapter,
     dnsRfc1035Adapter,
     iso7816ApduAdapter,
+    ...createDeviceConnectivityProtocolAdapters(),
     ...createIndustrialProtocolAdapters(),
+    natsJetStreamProtocolAdapter,
+    dtnBundleProtocolAdapter,
     canFrameAdapter,
     usbHidAdapter,
     bleGattAdvAdapter,
     ipv4HeaderAdapter,
+    cloudEventsProtocolAdapter,
     jsonPresentationAdapter,
     xmlPresentationAdapter,
     asn1DerAdapter,
+    grpcFrameProtocolAdapter,
     protobufWireAdapter,
   ];
 }
