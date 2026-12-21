@@ -37,6 +37,7 @@ import {
   EvidenceState,
   KnowledgeConsultationResult,
   KnowledgeEntity,
+  OperationalKnowledgeRecord,
   ProviderQueryOutcome,
   RawDiscoveryItem,
   ResearchDimension,
@@ -1017,6 +1018,198 @@ export class UniversalDeviceDiscoveryEngine {
       uoicCandidateOperations,
       readinessSummary,
       evidenceState: entity.evidenceState,
+    };
+  }
+
+  /**
+   * Multi-hop Knowledge Relationship Traversal uniting UTKI entities, edges,
+   * binary specifications, and proven non-secret operational/connection methods.
+   */
+  traverseKnowledgeGraph(entityId: string, maxDepth = 2) {
+    const graph = this.knowledge.traverseGraph(entityId, maxDepth);
+    const relatedEntityIds = new Set(graph.nodes.map((n) => n.entity.entityId));
+    const relatedRefsLower = new Set<string>();
+    for (const n of graph.nodes) {
+      relatedRefsLower.add(n.entity.entityId.toLowerCase());
+      relatedRefsLower.add(n.entity.name.toLowerCase());
+      if (n.entity.linkedSoSCIds.udcrDeviceId) {
+        relatedRefsLower.add(n.entity.linkedSoSCIds.udcrDeviceId.toLowerCase());
+      }
+    }
+    const relatedConnections = this.operationalMemory
+      .listConnections()
+      .filter(
+        (c) =>
+          (c.entityId && relatedEntityIds.has(c.entityId)) ||
+          relatedRefsLower.has(c.deviceIdentityRef.toLowerCase())
+      );
+    const relatedOperations = this.operationalMemory
+      .listOperations()
+      .filter(
+        (o) =>
+          (o.entityId && relatedEntityIds.has(o.entityId)) ||
+          relatedRefsLower.has(o.deviceOrSubsystemRef.toLowerCase())
+      );
+
+    const priorSuccessfulMethods = Array.from(
+      new Set([
+        ...relatedConnections
+          .filter((c) => c.establishmentResult === 'succeeded' && c.evidenceState !== 'OUTDATED')
+          .map((c) => `connection:${c.connectionMethod}(${c.transport})`),
+        ...relatedOperations
+          .filter((o) => o.outcome === 'succeeded')
+          .map((o) => `operation:${o.requestedOperation}@${o.approvedExecutionPath}`),
+      ])
+    );
+
+    return {
+      ...graph,
+      rootEntityId: graph.rootEntity.entityId,
+      priorSuccessfulMethods,
+      relatedConnectionCount: relatedConnections.length,
+      relatedOperationCount: relatedOperations.length,
+      advisoryOnly: true,
+      grantsFutureAuthority: false,
+    };
+  }
+
+  /**
+   * Adaptive Capability Discovery: identifies concrete knowledge gaps on a UTKI entity
+   * and executes bounded, strictly read-only UDIDE research targeting only missing dimensions.
+   */
+  async identifyKnowledgeGapsAndResearch(
+    entityId: string,
+    options: { providerIds?: string[]; actorId?: string } = {}
+  ) {
+    const entity = this.knowledge.getEntity(entityId);
+    if (!entity) {
+      throw new Error(`UTKI entity "${entityId}" not found.`);
+    }
+
+    const detectedGaps: Array<{
+      dimension: ResearchDimension;
+      field: string;
+      reason: string;
+    }> = [];
+
+    if (!entity.chipset) {
+      detectedGaps.push({
+        dimension: 'chipset_isa',
+        field: 'chipset',
+        reason: 'Processor/chipset architecture is not yet indexed.',
+      });
+    }
+    if (entity.protocols.length === 0) {
+      detectedGaps.push({
+        dimension: 'protocols',
+        field: 'protocols',
+        reason: 'No supported communication protocols recorded yet.',
+      });
+    }
+    if (
+      entity.physicalInterfaces.length === 0 &&
+      entity.wirelessInterfaces.length === 0 &&
+      entity.diagnosticInterfaces.length === 0
+    ) {
+      detectedGaps.push({
+        dimension: 'interfaces',
+        field: 'interfaces',
+        reason: 'Physical, wireless, and diagnostic interfaces are missing.',
+      });
+    }
+    if (entity.driversAndLibraries.length === 0 && entity.sdksAndApis.length === 0) {
+      detectedGaps.push({
+        dimension: 'drivers_libraries',
+        field: 'drivers_and_sdks',
+        reason: 'No official SDKs or open-source drivers/libraries linked yet.',
+      });
+    }
+    const disputedClaims = this.evidence
+      .listClaims({ entityId: entity.entityId })
+      .filter((c) => c.state === 'DISPUTED' || c.state === 'CONFLICTING');
+    if (disputedClaims.length > 0) {
+      detectedGaps.push({
+        dimension: 'binary_registers',
+        field: 'disputed_claims',
+        reason: `${disputedClaims.length} claim(s) are disputed/conflicting and need additional primary references.`,
+      });
+    }
+
+    const targetDimensions = Array.from(new Set(detectedGaps.map((g) => g.dimension)));
+    if (targetDimensions.length === 0) {
+      return {
+        entityId: entity.entityId,
+        entityName: entity.name,
+        gapsDetected: [],
+        researchExecuted: false,
+        note: 'All core technical metadata dimensions are populated; proceed to explicit operator/hardware verification.',
+      };
+    }
+
+    const research = await this.researchDevice({
+      query: [entity.manufacturer, entity.model, entity.name, ...targetDimensions].filter(Boolean).join(' '),
+      udcrDeviceId: entity.linkedSoSCIds.udcrDeviceId,
+      manufacturer: entity.manufacturer,
+      model: entity.model,
+      hardwareRevision: entity.hardwareRevision,
+      usbVendorId: entity.usbVendorId,
+      usbProductId: entity.usbProductId,
+      chipset: entity.chipset,
+      firmwareVersion: entity.firmwareVersion,
+      dimensions: targetDimensions,
+      providerIds: options.providerIds,
+      actorId: options.actorId ?? 'udide.adaptive_gap_discovery',
+    });
+
+    return {
+      entityId: research.entity.entityId,
+      entityName: research.entity.name,
+      gapsDetected: detectedGaps,
+      researchExecuted: true,
+      sessionId: research.session.sessionId,
+      deduplicatedResultsCount: research.session.deduplicatedItems.length,
+      createdClaimsCount: research.session.createdClaimIds.length,
+      updatedEvidenceState: research.entity.evidenceState,
+      note: 'Bounded read-only gap research completed; newly discovered attributes remain unverified until validated.',
+    };
+  }
+
+  /**
+   * Closed-Loop Knowledge Refinement: connects recorded operational outcomes (from CAB, UECL,
+   * ARE, or OrchestrationEngine) back to the matching UTKI entity so future consultations and
+   * UOIC/UECL planning learn from real operational successes and failures.
+   */
+  async refineKnowledgeFromOutcome(record: OperationalKnowledgeRecord): Promise<{
+    refinedEntityId?: string;
+    recordedOperationId: string;
+  }> {
+    const ref = record.deviceOrSubsystemRef.trim().toLowerCase();
+    const targetEntity =
+      (record.entityId ? this.knowledge.getEntity(record.entityId) : undefined) ??
+      this.knowledge.listEntities().find(
+        (e) =>
+          e.entityId.toLowerCase() === ref ||
+          e.linkedSoSCIds.udcrDeviceId?.toLowerCase() === ref ||
+          e.name.toLowerCase() === ref
+      );
+
+    if (!targetEntity) {
+      return { recordedOperationId: record.recordId };
+    }
+
+    const updated = await this.knowledge.recordOperationalRefinement(targetEntity.entityId, {
+      operation: record.requestedOperation,
+      executionPath: record.approvedExecutionPath,
+      succeeded: record.outcome === 'succeeded',
+      failureCategory: record.failureCategory,
+      evidenceSummary: record.evidenceSummary,
+      hardwareRevision: record.hardwareRevision,
+      firmwareVersion: record.firmwareVersion,
+    });
+
+    return {
+      refinedEntityId: updated?.entityId,
+      recordedOperationId: record.recordId,
     };
   }
 

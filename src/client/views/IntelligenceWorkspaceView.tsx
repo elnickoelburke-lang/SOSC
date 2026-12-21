@@ -149,6 +149,9 @@ export function IntelligenceWorkspaceView({
   );
   const [activeAiSessionId, setActiveAiSessionId] = useState<string | null>(null);
   const [showIndividualRounds, setShowIndividualRounds] = useState(true);
+  const [arbCapabilityId, setArbCapabilityId] = useState('');
+  const [arbOperationId, setArbOperationId] = useState('');
+  const [arbVerdict, setArbVerdict] = useState<any>(null);
 
   // Discovery & Research state
   const [searchQuery, setSearchQuery] = useState('');
@@ -167,6 +170,8 @@ export function IntelligenceWorkspaceView({
   const [entityTypeFilter, setEntityTypeFilter] = useState('ALL');
   const [selectedEntityId, setSelectedEntityId] = useState<string | null>(null);
   const [compatibilityReport, setCompatibilityReport] = useState<any>(null);
+  const [graphReport, setGraphReport] = useState<any>(null);
+  const [gapResearchReport, setGapResearchReport] = useState<any>(null);
   const [newEntityName, setNewEntityName] = useState('');
   const [newEntityType, setNewEntityType] = useState<'device' | 'chipset' | 'protocol' | 'sdk' | 'driver'>('device');
   const [newEntityManufacturer, setNewEntityManufacturer] = useState('');
@@ -371,6 +376,41 @@ export function IntelligenceWorkspaceView({
     await runAction('compatibility', async () => {
       const report = await soscApi.udideGetCompatibility(entityId);
       setCompatibilityReport(report);
+    });
+  }
+
+  async function handleTraverseGraph(entityId: string) {
+    await runAction('traverse_graph', async () => {
+      const report = await soscApi.udideGetKnowledgeGraph(entityId, 2);
+      setGraphReport(report);
+    });
+  }
+
+  async function handleFillKnowledgeGaps(entityId: string) {
+    await runAction('fill_gaps', async () => {
+      const report = await soscApi.udideFillKnowledgeGaps(entityId);
+      setGapResearchReport(report);
+      setBanner({
+        kind: 'success',
+        text: report.researchExecuted
+          ? `Adaptive gap discovery researched ${report.gapsDetected?.length ?? 0} missing dimension(s) and indexed ${report.deduplicatedResultsCount ?? 0} item(s).`
+          : report.note || 'No missing knowledge dimensions detected.',
+      });
+      await onRefresh();
+    });
+  }
+
+  async function handleArbitrateSession(sessionId: string) {
+    await runAction('arbitrate_ai', async () => {
+      const verdict = await soscApi.arbitrateIntelligenceSession(sessionId, {
+        capabilityId: arbCapabilityId.trim() || undefined,
+        operationId: arbOperationId.trim() || undefined,
+      });
+      setArbVerdict(verdict);
+      setBanner({
+        kind: verdict.verdict === 'eligible_for_operator_approval' ? 'success' : 'info',
+        text: `CAB arbitration completed (${verdict.verdict}; executed: false).`,
+      });
     });
   }
 
@@ -1102,6 +1142,72 @@ export function IntelligenceWorkspaceView({
                   </div>
                 ) : null}
 
+                {/* Central Application Brain (CAB) Arbitration Gate */}
+                <div className="p-4 bg-slate-50/70 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-semibold text-slate-900">
+                        Central Arbitration Gate (CAB + SDIM + SecurityEngine + URAL)
+                      </div>
+                      <div className="text-[11px] text-slate-600">
+                        Evaluates whether a candidate capability/operation informed by this session passes live authorization and resource checks without executing commands.
+                      </div>
+                    </div>
+                    <span className="font-mono text-[11px] text-slate-500">executed: false</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      value={arbCapabilityId}
+                      onChange={(e) => setArbCapabilityId(e.target.value)}
+                      placeholder="Capability ID (optional, e.g. cap.host.metrics)"
+                      className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+                    />
+                    <input
+                      type="text"
+                      value={arbOperationId}
+                      onChange={(e) => setArbOperationId(e.target.value)}
+                      placeholder="Operation ID (optional)"
+                      className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleArbitrateSession(activeAiSession.sessionId)}
+                      disabled={busyAction !== null}
+                      className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md disabled:opacity-50"
+                    >
+                      {busyAction === 'arbitrate_ai' ? 'Evaluating…' : 'Evaluate Through CAB'}
+                    </button>
+                  </div>
+                  {arbVerdict && arbVerdict.sessionId === activeAiSession.sessionId ? (
+                    <div className="border border-slate-200 rounded-md bg-white p-3 space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono font-semibold text-slate-900">
+                          Verdict: {arbVerdict.verdict}
+                        </span>
+                        <span className="font-mono text-[11px] text-slate-500">
+                          SDIM: {arbVerdict.liveSecurityStatus?.sdimLifecycleState} · URAL Contended:{' '}
+                          {String(Boolean(arbVerdict.uralContentionStatus?.contended))} · Executed: false
+                        </span>
+                      </div>
+                      <p className="text-slate-700">{arbVerdict.rationale}</p>
+                      {arbVerdict.selectedTarget?.systemId ? (
+                        <div className="font-mono text-[11px] text-slate-600">
+                          Selected Target: {arbVerdict.selectedTarget.nodeId}/{arbVerdict.selectedTarget.systemId} (
+                          {arbVerdict.selectedTarget.targetType})
+                        </div>
+                      ) : null}
+                      {(arbVerdict.blockingReasons ?? []).length > 0 ? (
+                        <ul className="list-disc pl-4 text-red-700 space-y-0.5">
+                          {arbVerdict.blockingReasons.map((r: string, idx: number) => (
+                            <li key={idx}>{r}</li>
+                          ))}
+                        </ul>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+
                 {/* Individual Blind Round 0 & Collaborative Discussion Rounds */}
                 <div className="p-4 space-y-3">
                   <div className="flex items-center justify-between">
@@ -1461,6 +1567,8 @@ export function IntelligenceWorkspaceView({
                       onClick={() => {
                         setSelectedEntityId(e.entityId);
                         setCompatibilityReport(null);
+                        setGraphReport(null);
+                        setGapResearchReport(null);
                       }}
                       className={`px-4 py-2.5 cursor-pointer hover:bg-slate-50 flex items-center justify-between gap-2 ${
                         selectedEntity?.entityId === e.entityId ? 'bg-blue-50/50' : ''
@@ -1555,14 +1663,30 @@ export function IntelligenceWorkspaceView({
                       Evidence State: {selectedEntity.evidenceState}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={() => void handleLoadCompatibility(selectedEntity.entityId)}
                       disabled={busyAction !== null}
-                      className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-white border border-blue-200 rounded-md hover:bg-blue-50"
+                      className="px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-white border border-blue-200 rounded-md hover:bg-blue-50"
                     >
-                      Explore Hardware Compatibility
+                      Compatibility
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleTraverseGraph(selectedEntity.entityId)}
+                      disabled={busyAction !== null}
+                      className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50"
+                    >
+                      Traverse Graph
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleFillKnowledgeGaps(selectedEntity.entityId)}
+                      disabled={busyAction !== null}
+                      className="px-2.5 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md disabled:opacity-50"
+                    >
+                      {busyAction === 'fill_gaps' ? 'Researching Gaps…' : 'Fill Knowledge Gaps'}
                     </button>
                     <button
                       type="button"
@@ -1649,6 +1773,80 @@ export function IntelligenceWorkspaceView({
                           .join(', ') || 'None'}
                       </span>
                     </div>
+                  </div>
+                ) : null}
+
+                {selectedEntity.attributes?.operationalLearning ? (
+                  <div className="p-4 bg-emerald-50/40 space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-900">Closed-Loop Operational Learning Summary</span>
+                      <span className="font-mono text-[11px] text-slate-500">grantsFutureAuthority: false</span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums">
+                      <div>
+                        Observed Successes:{' '}
+                        <span className="text-emerald-700 font-semibold">
+                          {selectedEntity.attributes.operationalLearning.observedSuccessCount ?? 0}
+                        </span>
+                      </div>
+                      <div>
+                        Observed Failures:{' '}
+                        <span className="text-red-700 font-semibold">
+                          {selectedEntity.attributes.operationalLearning.observedFailureCount ?? 0}
+                        </span>
+                      </div>
+                      <div>
+                        Revalidation Flag:{' '}
+                        <span className="text-slate-900">
+                          {String(Boolean(selectedEntity.attributes.operationalLearning.needsRevalidation))}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+
+                {graphReport && graphReport.rootEntityId === selectedEntity.entityId ? (
+                  <div className="p-4 bg-slate-50/70 space-y-2 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-900">
+                        Multi-Hop Knowledge Graph ({graphReport.nodes?.length ?? 0} nodes · {graphReport.edges?.length ?? 0} edges)
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-500">depth ≤ {graphReport.maxDepth}</span>
+                    </div>
+                    <div className="space-y-1">
+                      {(graphReport.nodes ?? []).map((n: any) => (
+                        <div key={n.entity.entityId} className="font-mono text-[11px] text-slate-700">
+                          [hop {n.depth}] {n.entity.type}: {n.entity.name} ({n.entity.evidenceState}
+                          {n.inheritedHypothesis ? ' · inherited hypothesis' : ''})
+                        </div>
+                      ))}
+                    </div>
+                    {(graphReport.priorSuccessfulMethods ?? []).length > 0 ? (
+                      <div>
+                        <span className="text-slate-500">Prior Successful Methods: </span>
+                        <span className="font-mono text-emerald-700">
+                          {graphReport.priorSuccessfulMethods.join(', ')}
+                        </span>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {gapResearchReport && gapResearchReport.entityId === selectedEntity.entityId ? (
+                  <div className="p-4 bg-blue-50/40 space-y-1.5 text-xs">
+                    <div className="font-semibold text-slate-900">
+                      Adaptive Capability Gap Discovery ({gapResearchReport.gapsDetected?.length ?? 0} gap(s))
+                    </div>
+                    <p className="text-slate-700">{gapResearchReport.note}</p>
+                    {(gapResearchReport.gapsDetected ?? []).length > 0 ? (
+                      <ul className="list-disc pl-4 text-slate-700 space-y-0.5">
+                        {gapResearchReport.gapsDetected.map((g: any, idx: number) => (
+                          <li key={idx}>
+                            <span className="font-mono">{g.dimension}</span> ({g.field}): {g.reason}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
                   </div>
                 ) : null}
 

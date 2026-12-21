@@ -782,6 +782,162 @@ export class UniversalTechnicalKnowledgeIndex {
     return spec;
   }
 
+  /**
+   * Multi-hop knowledge relationship traversal across devices, chipsets, protocols,
+   * interfaces, drivers, SDKs, and binary specs. Strictly preserves inheritedHypothesis flags.
+   */
+  traverseGraph(
+    startEntityId: string,
+    maxDepth = 2
+  ): {
+    rootEntity: KnowledgeEntity;
+    maxDepth: number;
+    nodes: Array<{ entity: KnowledgeEntity; depth: number; viaRelationType?: string; inheritedHypothesis: boolean }>;
+    edges: KnowledgeRelation[];
+    matchedBinarySpecs: BinaryProtocolSpec[];
+  } {
+    const root = this.entities.get(startEntityId);
+    if (!root) {
+      throw new Error(`UTKI entity "${startEntityId}" not found.`);
+    }
+    const clampedDepth = Math.max(1, Math.min(4, Math.floor(maxDepth)));
+    const visited = new Map<string, { entity: KnowledgeEntity; depth: number; viaRelationType?: string; inheritedHypothesis: boolean }>();
+    visited.set(root.entityId, { entity: root, depth: 0, inheritedHypothesis: false });
+    const collectedEdges = new Map<string, KnowledgeRelation>();
+
+    const queue: Array<{ entityId: string; depth: number; inherited: boolean }> = [
+      { entityId: root.entityId, depth: 0, inherited: false },
+    ];
+
+    const allRelations = Array.from(this.relations.values());
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (current.depth >= clampedDepth) continue;
+      for (const rel of allRelations) {
+        let neighborId: string | null = null;
+        if (rel.fromEntityId === current.entityId) neighborId = rel.toEntityId;
+        else if (rel.toEntityId === current.entityId) neighborId = rel.fromEntityId;
+        if (!neighborId) continue;
+
+        collectedEdges.set(rel.relationId, rel);
+        const neighbor = this.entities.get(neighborId);
+        if (!neighbor) continue;
+
+        if (!visited.has(neighborId)) {
+          const inherited = current.inherited || rel.inheritedHypothesis;
+          visited.set(neighborId, {
+            entity: neighbor,
+            depth: current.depth + 1,
+            viaRelationType: rel.relationType,
+            inheritedHypothesis: inherited,
+          });
+          queue.push({ entityId: neighborId, depth: current.depth + 1, inherited });
+        }
+      }
+    }
+
+    const protoTokens = new Set<string>();
+    for (const node of visited.values()) {
+      for (const p of node.entity.protocols) {
+        protoTokens.add(p.toLowerCase());
+      }
+    }
+    const matchedBinarySpecs = this.listBinarySpecs().filter((spec) => {
+      const pid = spec.protocolId.toLowerCase();
+      for (const tok of protoTokens) {
+        if (pid.includes(tok) || tok.includes(pid)) return true;
+      }
+      return false;
+    });
+
+    return {
+      rootEntity: root,
+      maxDepth: clampedDepth,
+      nodes: Array.from(visited.values()).sort((a, b) => a.depth - b.depth),
+      edges: Array.from(collectedEdges.values()),
+      matchedBinarySpecs,
+    };
+  }
+
+  /**
+   * Non-authoritative knowledge refinement triggered by real authorized execution outcomes.
+   * Updates observed operational reliability counters and revalidation flags without
+   * ever auto-promoting evidenceState to VERIFIED or granting future permissions.
+   */
+  async recordOperationalRefinement(
+    entityId: string,
+    outcome: {
+      operation: string;
+      executionPath: string;
+      succeeded: boolean;
+      failureCategory?: string;
+      evidenceSummary: string;
+      hardwareRevision?: string;
+      firmwareVersion?: string;
+    }
+  ): Promise<KnowledgeEntity | undefined> {
+    const entity = this.entities.get(entityId);
+    if (!entity) return undefined;
+
+    const now = new Date().toISOString();
+    const prev = (entity.attributes.operationalLearning as Record<string, unknown> | undefined) ?? {};
+    const prevSuccess = typeof prev.observedSuccessCount === 'number' ? prev.observedSuccessCount : 0;
+    const prevFailure = typeof prev.observedFailureCount === 'number' ? prev.observedFailureCount : 0;
+    const observedSuccessCount = outcome.succeeded ? prevSuccess + 1 : prevSuccess;
+    const observedFailureCount = outcome.succeeded ? prevFailure : prevFailure + 1;
+    const successfulPaths = Array.isArray(prev.observedSuccessfulPaths)
+      ? Array.from(new Set([...(prev.observedSuccessfulPaths as string[]), ...(outcome.succeeded ? [outcome.executionPath] : [])]))
+      : outcome.succeeded
+        ? [outcome.executionPath]
+        : [];
+    const failedPaths = Array.isArray(prev.observedFailedPaths)
+      ? Array.from(new Set([...(prev.observedFailedPaths as string[]), ...(!outcome.succeeded ? [outcome.executionPath] : [])]))
+      : !outcome.succeeded
+        ? [outcome.executionPath]
+        : [];
+
+    const revisionDrift =
+      Boolean(outcome.hardwareRevision && entity.hardwareRevision && outcome.hardwareRevision !== entity.hardwareRevision) ||
+      Boolean(outcome.firmwareVersion && entity.firmwareVersion && outcome.firmwareVersion !== entity.firmwareVersion);
+
+    const updated: KnowledgeEntity = {
+      ...entity,
+      version: entity.version + 1,
+      updatedAt: now,
+      attributes: {
+        ...entity.attributes,
+        operationalLearning: {
+          observedSuccessCount,
+          observedFailureCount,
+          observedSuccessfulPaths: successfulPaths.slice(0, 12),
+          observedFailedPaths: failedPaths.slice(0, 12),
+          lastOperation: outcome.operation,
+          lastExecutionPath: outcome.executionPath,
+          lastOutcome: outcome.succeeded ? 'succeeded' : 'failed',
+          lastFailureCategory: outcome.failureCategory,
+          lastObservedAt: now,
+          needsRevalidation: revisionDrift || (!outcome.succeeded && observedFailureCount >= 2),
+          grantsFutureAuthority: false,
+        },
+      },
+      revisionHistory: [
+        ...entity.revisionHistory,
+        {
+          version: entity.version + 1,
+          timestamp: now,
+          actorId: 'sosc.operational_feedback',
+          changeSummary: `Operational outcome refinement (${outcome.operation}: ${outcome.succeeded ? 'succeeded' : 'failed'} via ${outcome.executionPath}). ${outcome.evidenceSummary}`.slice(0, 280),
+          evidenceState: entity.evidenceState,
+          changedFields: ['attributes.operationalLearning'],
+        },
+      ].slice(-40),
+    };
+
+    this.entities.set(updated.entityId, updated);
+    await this.storage.set(ENTITIES_NS, updated.entityId, updated);
+    return updated;
+  }
+
   exportSnapshot(): {
     exportedAt: string;
     entityCount: number;

@@ -11,6 +11,7 @@ import type { SecurityEngine } from '../security/engine.js';
 import type { ResourceArbitrator } from '../udca/arbitrator.js';
 import type { UniversalNodeIdentityManager } from '../udca/identity.js';
 import type { UniversalProtocolFabric } from '../upf/fabric.js';
+import type { UniversalDeviceDiscoveryEngine } from '../udide/orchestrator.js';
 import { UniversalOperationCatalogue } from './catalogue.js';
 import {
   CompatibilityProfileManager,
@@ -279,6 +280,8 @@ export function computeUoicIrIntegritySha256(ir: UoicCompiledIR): string {
  * - Never marks a generic Layer A operation executable without a verified, authorised Layer B pathway.
  */
 export class UniversalOperationCompiler {
+  private udide?: UniversalDeviceDiscoveryEngine;
+
   constructor(
     private readonly deps: {
       catalogue: UniversalOperationCatalogue;
@@ -297,6 +300,10 @@ export class UniversalOperationCompiler {
       cache?: TranslationBlockCache;
     }
   ) {}
+
+  setUdide(udide: UniversalDeviceDiscoveryEngine): void {
+    this.udide = udide;
+  }
 
   /**
    * Step 1: Parse and normalize natural-language or structured operational intent
@@ -951,6 +958,56 @@ export class UniversalOperationCompiler {
       appliedCompatibilityProfile: resolvedProfile,
     };
 
+    // Advisory pre-operation consultation of UTKI + Persistent Operational Memory (never grants authority or weakens security)
+    if (this.udide) {
+      const deviceRef =
+        udcrDevice?.deviceId ??
+        brainTargetSystemId ??
+        normalized.targetDeviceId ??
+        normalized.targetSystemId ??
+        brainTargetNodeId;
+      const consult = this.udide.consultKnowledgeForDevice({
+        deviceRef,
+        manufacturer: udcrDevice?.manufacturer ?? selectedImpl?.manufacturerName,
+        model: udcrDevice?.model ?? selectedImpl?.supportedModels[0],
+        usbVendorId: udcrDevice?.hardwareIdentifiers.usbVendorIdHex,
+      });
+      const advisoryNotes = [...consult.advisoryNextSteps];
+      if (consult.revisionDriftDetected) {
+        advisoryNotes.push(
+          consult.revisionDriftNote ??
+            'Hardware or firmware revision drift detected relative to prior indexed records; revalidate before execution.'
+        );
+      }
+      if (consult.disputedOrOutdatedClaims.length > 0) {
+        advisoryNotes.push(`${consult.disputedOrOutdatedClaims.length} disputed or outdated knowledge claim(s) exist for this device.`);
+      }
+      const recommendedMethods: string[] = [];
+      if (consult.recommendedConnectionMethod) {
+        recommendedMethods.push(
+          `${consult.recommendedConnectionMethod.method}(${consult.recommendedConnectionMethod.transport})`
+        );
+      }
+      for (const s of consult.priorOperations.reusableSuccesses.slice(0, 5)) {
+        if (!recommendedMethods.includes(s.executionPath)) {
+          recommendedMethods.push(s.executionPath);
+        }
+      }
+      ir.knowledgeGuidance = {
+        consulted: true,
+        matchedEntityId: consult.matchedEntity?.entityId,
+        matchedEntityName: consult.matchedEntity?.name,
+        matchedEntityState: consult.matchedEntity?.evidenceState,
+        priorSuccessCount: consult.priorOperations.succeededCount,
+        priorFailureCount: consult.priorOperations.failedCount,
+        revisionDriftDetected: consult.revisionDriftDetected,
+        disputedClaimCount: consult.disputedOrOutdatedClaims.length,
+        recommendedMethods,
+        advisoryNotes,
+        grantsAuthority: false,
+      };
+    }
+
     const preExecutable =
       ir.authorizationCheck.authorized &&
       ir.blockingReasons.length === 0 &&
@@ -973,6 +1030,23 @@ export class UniversalOperationCompiler {
     ir.ssaValidation = ssaValidation;
 
     ir.compatibilityValidation = this.validateIR(ir, { skipIntegritySealCheck: true });
+    if (ir.knowledgeGuidance) {
+      if (ir.knowledgeGuidance.revisionDriftDetected) {
+        ir.compatibilityValidation.warnings.push(
+          'Persisted knowledge detected hardware/firmware revision drift — revalidate capability compatibility before mutating operations.'
+        );
+      }
+      if (ir.knowledgeGuidance.disputedClaimCount > 0) {
+        ir.compatibilityValidation.warnings.push(
+          `Persisted knowledge contains ${ir.knowledgeGuidance.disputedClaimCount} disputed/conflicting technical claim(s) for this target.`
+        );
+      }
+      if (ir.knowledgeGuidance.priorFailureCount > 0 && ir.knowledgeGuidance.priorSuccessCount === 0) {
+        ir.compatibilityValidation.warnings.push(
+          `Operational memory shows ${ir.knowledgeGuidance.priorFailureCount} prior failure(s) with 0 verified successes for this target/operation.`
+        );
+      }
+    }
     if (!ir.compatibilityValidation.valid) {
       ir.blockingReasons = Array.from(
         new Set([...ir.blockingReasons, ...ir.compatibilityValidation.errors])

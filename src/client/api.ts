@@ -848,6 +848,13 @@ export const soscApi = {
     }),
   udideGetCompatibility: (entityId: string) =>
     apiRequest<any>(`/udide/entities/${encodeURIComponent(entityId)}/compatibility`),
+  udideGetKnowledgeGraph: (entityId: string, depth = 2) =>
+    apiRequest<any>(`/udide/entities/${encodeURIComponent(entityId)}/graph?depth=${depth}`),
+  udideFillKnowledgeGaps: (entityId: string, providerIds?: string[]) =>
+    apiRequest<any>(`/udide/entities/${encodeURIComponent(entityId)}/fill-gaps`, {
+      method: 'POST',
+      body: JSON.stringify({ providerIds }),
+    }),
   udideSaveBinarySpec: (body: Record<string, unknown>) =>
     apiRequest<any>('/udide/binary-specs', {
       method: 'POST',
@@ -965,6 +972,19 @@ export const soscApi = {
   deleteIntelligenceSession: (sessionId: string) =>
     apiRequest<any>(`/intelligence/sessions/${encodeURIComponent(sessionId)}`, {
       method: 'DELETE',
+    }),
+  arbitrateIntelligenceSession: (
+    sessionId: string,
+    body: {
+      capabilityId?: string;
+      operationId?: string;
+      preferredSystemId?: string;
+      deviceIdentityRef?: string;
+    } = {}
+  ) =>
+    apiRequest<any>(`/intelligence/sessions/${encodeURIComponent(sessionId)}/arbitrate`, {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
   updateAiProviderConfig: (
     providerId: string,

@@ -13,6 +13,7 @@ import type { UniversalNodeIdentityManager } from '../udca/identity.js';
 import type { UniversalProtocolFabric } from '../upf/fabric.js';
 import type { IndustrialProtocolId } from '../upf/industrial-protocols.js';
 import type { WindowsHostAgentManager } from '../windows/windows-host-agent.js';
+import type { UniversalDeviceDiscoveryEngine } from '../udide/orchestrator.js';
 import { UniversalOperationCatalogue } from './catalogue.js';
 import {
   CompatibilityProfileManager,
@@ -156,12 +157,33 @@ function getNestedField(obj: Record<string, unknown>, path: string): unknown {
  * - Never escalates privilege tier during fallback.
  * - Never fabricates hardware verification when running on host or simulated evidence.
  */
+export interface UeclExecutionOutcomeEvent {
+  executionId: string;
+  irId: string;
+  operationKey: string;
+  genericCapabilityId: string;
+  executedMethod: UeclExecutionResult['executedMethod'];
+  implementationId?: string;
+  targetSystemId?: string;
+  targetDeviceId?: string;
+  targetNodeId: string;
+  succeeded: boolean;
+  status: UeclExecutionResult['status'];
+  durationMs: number;
+  errorCode?: string;
+  errorMessage?: string;
+  summary: string;
+  delegatedToCab: boolean;
+}
+
 export class UniversalExecutionCompatibilityLayer {
   readonly specVersion = UECL_SPEC_VERSION;
   readonly backends: TranslationBackendRegistry;
   readonly cache: TranslationBlockCache;
   readonly nativeBridges: NativeBridgeRegistry;
   readonly profiles: CompatibilityProfileManager;
+  private udide?: UniversalDeviceDiscoveryEngine;
+  private executionOutcomeListener?: (evt: UeclExecutionOutcomeEvent) => Promise<void> | void;
 
   constructor(
     private readonly deps: {
@@ -189,6 +211,16 @@ export class UniversalExecutionCompatibilityLayer {
     this.cache = deps.cache ?? new TranslationBlockCache();
     this.nativeBridges = deps.nativeBridges ?? new NativeBridgeRegistry();
     this.profiles = deps.profiles ?? new CompatibilityProfileManager();
+  }
+
+  setUdide(udide: UniversalDeviceDiscoveryEngine): void {
+    this.udide = udide;
+  }
+
+  setExecutionOutcomeListener(
+    listener: (evt: UeclExecutionOutcomeEvent) => Promise<void> | void
+  ): void {
+    this.executionOutcomeListener = listener;
   }
 
   /**
@@ -365,6 +397,39 @@ export class UniversalExecutionCompatibilityLayer {
       );
     }
 
+    let persistedKnowledgeSummary: TargetEnvironmentProfile['persistedKnowledgeSummary'];
+    if (this.udide) {
+      const consult = this.udide.consultKnowledgeForDevice({
+        deviceRef: udcrDevice?.deviceId ?? registeredSys?.systemId ?? this.deps.nodeIdentity.getNodeId(),
+        manufacturer: udcrDevice?.manufacturer,
+        model: udcrDevice?.model,
+        usbVendorId: udcrDevice?.hardwareIdentifiers.usbVendorIdHex,
+      });
+      const recommendedMethods: string[] = [];
+      if (consult.recommendedConnectionMethod) {
+        recommendedMethods.push(
+          `${consult.recommendedConnectionMethod.method}(${consult.recommendedConnectionMethod.transport})`
+        );
+      }
+      for (const s of consult.priorOperations.reusableSuccesses.slice(0, 5)) {
+        if (!recommendedMethods.includes(s.executionPath)) {
+          recommendedMethods.push(s.executionPath);
+        }
+      }
+      persistedKnowledgeSummary = {
+        consulted: true,
+        matchedEntityId: consult.matchedEntity?.entityId,
+        matchedEntityName: consult.matchedEntity?.name,
+        evidenceState: consult.matchedEntity?.evidenceState,
+        priorSuccessfulConnectionCount: consult.priorConnections.filter((c) => c.establishmentResult === 'succeeded').length,
+        priorSuccessfulOperationCount: consult.priorOperations.succeededCount,
+        priorFailureCount: consult.priorOperations.failedCount,
+        revisionDriftDetected: consult.revisionDriftDetected,
+        recommendedMethods,
+        grantsAuthority: false,
+      };
+    }
+
     return {
       inspectedAt,
       targetId: udcrDevice?.deviceId ?? registeredSys?.systemId ?? this.deps.nodeIdentity.getNodeId(),
@@ -386,6 +451,7 @@ export class UniversalExecutionCompatibilityLayer {
       progressiveIntegrationTiers,
       provenanceLevel,
       hostCpuFeatures,
+      persistedKnowledgeSummary,
     };
   }
 
@@ -994,10 +1060,31 @@ export class UniversalExecutionCompatibilityLayer {
         contentionOccurred: Boolean(executionError.isContention),
         errorCode: executionError.code,
       });
-      return makeFailResult(status, executionError.code, executionError.message, {
+      const failResult = makeFailResult(status, executionError.code, executionError.message, {
         uralArbitrated,
         uralLeaseId: acquiredLeaseId,
       });
+      if (this.executionOutcomeListener) {
+        await this.executionOutcomeListener({
+          executionId,
+          irId: ir.irId,
+          operationKey: ir.genericOperation.operationKey,
+          genericCapabilityId: ir.genericOperation.genericCapabilityId,
+          executedMethod: instruction.method,
+          implementationId: ir.selectedImplementation.implementationId,
+          targetSystemId: ir.selectedTarget.systemId,
+          targetDeviceId: ir.selectedTarget.deviceId,
+          targetNodeId: ir.selectedTarget.nodeId || localNodeId,
+          succeeded: false,
+          status,
+          durationMs: failResult.durationMs,
+          errorCode: executionError.code,
+          errorMessage: executionError.message,
+          summary: failResult.summary,
+          delegatedToCab: instruction.method === 'usic_bus_operation',
+        });
+      }
+      return failResult;
     }
 
     // 6. Strict outcome verification (required fields + SHA-256 digest + honest provenance)
@@ -1065,7 +1152,7 @@ export class UniversalExecutionCompatibilityLayer {
         ? 'interpreted_fallback'
         : ir.translationBackend?.executionPathwayMode ?? 'native_forwarded';
 
-    return {
+    const finalResult: UeclExecutionResult = {
       executionId,
       irId: ir.irId,
       operationKey: ir.genericOperation.operationKey,
@@ -1098,6 +1185,29 @@ export class UniversalExecutionCompatibilityLayer {
       nativeBridgesInvoked,
       appliedProfileId: ir.appliedCompatibilityProfile?.resolvedProfileId,
     };
+
+    if (this.executionOutcomeListener) {
+      await this.executionOutcomeListener({
+        executionId,
+        irId: ir.irId,
+        operationKey: ir.genericOperation.operationKey,
+        genericCapabilityId: ir.genericOperation.genericCapabilityId,
+        executedMethod: instruction.method,
+        implementationId: ir.selectedImplementation.implementationId,
+        targetSystemId: ir.selectedTarget.systemId,
+        targetDeviceId: ir.selectedTarget.deviceId,
+        targetNodeId: ir.selectedTarget.nodeId || localNodeId,
+        succeeded: finalResult.succeeded,
+        status: finalResult.status,
+        durationMs,
+        errorCode: finalResult.error?.code,
+        errorMessage: finalResult.error?.message,
+        summary: finalResult.summary,
+        delegatedToCab: instruction.method === 'usic_bus_operation',
+      });
+    }
+
+    return finalResult;
   }
 
   private verifyOutcome(

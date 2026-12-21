@@ -312,6 +312,20 @@ export interface UoicCompiledIR {
   };
   executable: boolean;
   blockingReasons: string[];
+  /** Advisory pre-operation consultation from UDIDE UTKI + Persistent Operational Memory (never grants authority) */
+  knowledgeGuidance?: {
+    consulted: boolean;
+    matchedEntityId?: string;
+    matchedEntityName?: string;
+    matchedEntityState?: string;
+    priorSuccessCount: number;
+    priorFailureCount: number;
+    revisionDriftDetected: boolean;
+    disputedClaimCount: number;
+    recommendedMethods: string[];
+    advisoryNotes: string[];
+    grantsAuthority: false;
+  };
   /** FEX-inspired typed, explicitly-sized SSA IR graph + optimization & validation metrics */
   ssaProgram?: UoicSsaProgram;
   ssaValidation?: SsaValidationReport;
@@ -349,6 +363,19 @@ export interface TargetEnvironmentProfile {
   provenanceLevel: HardwareProvenanceLevel;
   /** Live host CPU / ISA extension inspection (FEX HostFeatures + Box64 multi-arch adaptation) */
   hostCpuFeatures?: HostCpuFeatureReport;
+  /** Advisory persisted knowledge consultation from UDIDE UTKI + Operational Memory (never grants authority) */
+  persistedKnowledgeSummary?: {
+    consulted: boolean;
+    matchedEntityId?: string;
+    matchedEntityName?: string;
+    evidenceState?: string;
+    priorSuccessfulConnectionCount: number;
+    priorSuccessfulOperationCount: number;
+    priorFailureCount: number;
+    revisionDriftDetected: boolean;
+    recommendedMethods: string[];
+    grantsAuthority: false;
+  };
 }
 
 export interface UeclExecutionOptions {

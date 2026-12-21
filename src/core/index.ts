@@ -328,6 +328,30 @@ export class SoSCPlatform {
       udide: this.udide,
     });
 
+    // Close the 7-stage continuous operational learning feedback loop:
+    // CAB, UOIC, and UECL consult UDIDE/UTKI + Operational Memory (advisory only)
+    // and feed verified execution outcomes back into persistent operational memory & UTKI refinement.
+    this.brain.setUdide(this.udide);
+    this.operations.setUdide(this.udide);
+    this.operations.uecl.setExecutionOutcomeListener(async (evt) => {
+      if (evt.delegatedToCab) return; // Recorded with full CAB arbitration context inside CentralApplicationBrain
+      const opRec = await this.udide.operationalMemory.recordOperation({
+        requestedOperation: evt.operationKey,
+        deviceOrSubsystemRef: evt.targetDeviceId ?? evt.targetSystemId ?? evt.targetNodeId,
+        requiredCapabilities: [evt.genericCapabilityId],
+        approvedExecutionPath: `uecl:${evt.executedMethod}`,
+        outcome: evt.succeeded
+          ? 'succeeded'
+          : evt.status === 'cancelled'
+            ? 'aborted'
+            : 'failed',
+        failureCategory: evt.errorCode,
+        errorSummary: evt.errorMessage,
+        evidenceSummary: evt.summary,
+      });
+      await this.udide.refineKnowledgeFromOutcome(opRec);
+    });
+
     // Propagate mid-session SecurityEngine grant revocations immediately into URAL, ARE, and Authority Memory
     // so revoked actors cannot hold active leases, remain waiting in queues, or keep routines alive.
     this.security.setGrantRevocationListener(async (grant, reason) => {
@@ -382,11 +406,12 @@ export class SoSCPlatform {
     });
 
     this.orchestration.setStepOutcomeListener(async (evt) => {
-      await this.udide.operationalMemory.recordOperation({
+      if (evt.handledByBrain) return; // Already recorded with full node/resource/knowledge context by CAB
+      const opRec = await this.udide.operationalMemory.recordOperation({
         requestedOperation: evt.operationId,
         deviceOrSubsystemRef: evt.systemId,
         requiredCapabilities: [evt.capabilityId],
-        approvedExecutionPath: evt.handledByBrain ? 'central_application_brain' : 'orchestration_engine',
+        approvedExecutionPath: 'orchestration_engine',
         outcome: evt.succeeded ? 'succeeded' : 'failed',
         failureCategory: evt.errorCode,
         errorSummary: evt.errorCode ? `Step failed (${evt.errorCode})` : undefined,
@@ -394,7 +419,7 @@ export class SoSCPlatform {
           ? `Authorized step ${evt.operationId} succeeded in ${evt.durationMs}ms.`
           : `Authorized step ${evt.operationId} failed (${evt.errorCode ?? 'error'}).`,
       });
-      if (evt.handledByBrain) return; // Already recorded with full node/resource context by CAB
+      await this.udide.refineKnowledgeFromOutcome(opRec);
       const localNodeId = this.nodeIdentity.getNodeId();
       await this.saie.recordOutcomeFeedback({
         actorId: 'sosc.orchestrator',

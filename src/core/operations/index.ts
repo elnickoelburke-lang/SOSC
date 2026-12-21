@@ -12,6 +12,7 @@ import type { ResourceArbitrator } from '../udca/arbitrator.js';
 import type { UniversalNodeIdentityManager } from '../udca/identity.js';
 import type { UniversalProtocolFabric } from '../upf/fabric.js';
 import type { WindowsHostAgentManager } from '../windows/windows-host-agent.js';
+import type { UniversalDeviceDiscoveryEngine } from '../udide/orchestrator.js';
 import { AutonomousRoutineEngine } from './are-engine.js';
 import { runOperationalBenchmarks } from './benchmarks.js';
 import { UniversalOperationCatalogue } from './catalogue.js';
@@ -291,6 +292,11 @@ export class OperationalIntelligenceCoordinator {
       dacp: deps.dacp,
       storage: deps.storage,
     });
+  }
+
+  setUdide(udide: UniversalDeviceDiscoveryEngine): void {
+    this.uoic.setUdide(udide);
+    this.uecl.setUdide(udide);
   }
 
   async hydrate(): Promise<void> {

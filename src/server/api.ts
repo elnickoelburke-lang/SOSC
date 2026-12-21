@@ -3911,6 +3911,29 @@ export function createApiRouter(
     }
   });
 
+  router.get('/udide/entities/:entityId/graph', (req, res) => {
+    try {
+      const depthRaw = req.query.depth ? Number(req.query.depth) : 2;
+      const depth = Number.isFinite(depthRaw) ? Math.max(1, Math.min(4, Math.floor(depthRaw))) : 2;
+      res.json(platform.udide.traverseKnowledgeGraph(String(req.params.entityId), depth));
+    } catch (err) {
+      sendError(res, 404, 'UDIDE_GRAPH_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udide/entities/:entityId/fill-gaps', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const result = await platform.udide.identifyKnowledgeGapsAndResearch(String(req.params.entityId), {
+        providerIds: Array.isArray(body.providerIds) ? body.providerIds : undefined,
+        actorId: getOperatorId(req),
+      });
+      res.json(result);
+    } catch (err) {
+      sendError(res, 400, 'UDIDE_GAP_RESEARCH_ERROR', (err as Error).message);
+    }
+  });
+
   router.get('/udide/binary-specs', (req, res) => {
     try {
       const layer = req.query.osiLayer ? Number(req.query.osiLayer) : undefined;
@@ -4153,6 +4176,38 @@ export function createApiRouter(
       sendError(res, 400, 'INTELLIGENCE_DELETE_ERROR', (err as Error).message);
     }
   });
+
+  router.post(
+    '/intelligence/sessions/:sessionId/arbitrate',
+    sessionGuard.requireOperatorSession,
+    async (req, res) => {
+      try {
+        const session = platform.intelligence.getSession(String(req.params.sessionId));
+        if (!session) {
+          sendError(res, 404, 'INTELLIGENCE_SESSION_NOT_FOUND', `Session "${req.params.sessionId}" not found.`);
+          return;
+        }
+        const body = req.body ?? {};
+        const verdict = await platform.brain.evaluateIntelligenceRecommendation({
+          session,
+          actorId: getOperatorId(req),
+          capabilityId: typeof body.capabilityId === 'string' && body.capabilityId.trim() ? body.capabilityId.trim() : undefined,
+          operationId: typeof body.operationId === 'string' && body.operationId.trim() ? body.operationId.trim() : undefined,
+          preferredSystemId:
+            typeof body.preferredSystemId === 'string' && body.preferredSystemId.trim()
+              ? body.preferredSystemId.trim()
+              : undefined,
+          deviceIdentityRef:
+            typeof body.deviceIdentityRef === 'string' && body.deviceIdentityRef.trim()
+              ? body.deviceIdentityRef.trim()
+              : undefined,
+        });
+        res.json(verdict);
+      } catch (err) {
+        sendError(res, 400, 'INTELLIGENCE_ARBITRATION_ERROR', (err as Error).message);
+      }
+    }
+  );
 
   router.post('/intelligence/providers/:providerId/config', sessionGuard.requireOperatorSession, async (req, res) => {
     try {

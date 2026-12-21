@@ -671,5 +671,174 @@ describe('UDIDE & Collaborative Intelligence Authenticated REST API (/api/v1/*)'
     const exportJson = (await exportRes.json()) as any;
     assert.ok(exportJson.utki);
     assert.ok(exportJson.operationalMemory);
+
+    // 6. Multi-hop graph traversal, adaptive gap discovery, and CAB arbitration REST endpoints
+    const graphRes = await fetch(`${baseUrl}/udide/entities/${encodeURIComponent(entityJson.entity.entityId)}/graph?depth=2`);
+    assert.equal(graphRes.status, 200);
+    const graphJson = (await graphRes.json()) as any;
+    assert.equal(graphJson.rootEntityId, entityJson.entity.entityId);
+    assert.equal(graphJson.grantsFutureAuthority, false);
+    assert.ok(Array.isArray(graphJson.nodes) && graphJson.nodes.length >= 1);
+
+    const gapsRes = await fetch(
+      `${baseUrl}/udide/entities/${encodeURIComponent(entityJson.entity.entityId)}/fill-gaps`,
+      {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({ providerIds: ['internal_sosc'] }),
+      }
+    );
+    assert.equal(gapsRes.status, 200);
+    const gapsJson = (await gapsRes.json()) as any;
+    assert.ok(Array.isArray(gapsJson.gapsDetected) && gapsJson.gapsDetected.length >= 1);
+    assert.notEqual(gapsJson.updatedEvidenceState, 'VERIFIED');
+
+    const arbRes = await fetch(
+      `${baseUrl}/intelligence/sessions/${encodeURIComponent(aiJson.sessionId)}/arbitrate`,
+      {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({}),
+      }
+    );
+    assert.equal(arbRes.status, 200);
+    const arbJson = (await arbRes.json()) as any;
+    assert.equal(arbJson.sessionId, aiJson.sessionId);
+    assert.equal(arbJson.executed, false);
+    assert.equal(arbJson.requiresOperatorApproval, true);
+    assert.equal(arbJson.verdict, 'advisory_research_only');
   });
 });
+
+describe('Closed-Loop Continuous Operational Learning & CAB Arbitration', () => {
+  it('closes the full loop across UTKI graph, UOIC compilation, UECL execution, Operational Memory, restart persistence, and CAB arbitration', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sosc-closed-loop-'));
+    const dataDir = path.join(tempRoot, 'data');
+
+    try {
+      const platform1 = new SoSCPlatform({ storage: new FileSystemStorageAdapter(dataDir) });
+      await platform1.initialize();
+      const localNodeId = platform1.nodeIdentity.getNodeId();
+
+      // 1. Seed a multi-hop UTKI graph: Local Host Device -> Chipset -> Protocol
+      const { entity: hostEntity } = await platform1.udide.knowledge.upsertEntity({
+        type: 'device',
+        name: localNodeId,
+        manufacturer: 'Linux Foundation',
+        model: 'Local Host Runtime',
+        protocols: ['sosc_communication_bus'],
+        evidenceState: 'DOCUMENTED',
+      });
+      const { entity: chipsetEntity } = await platform1.udide.knowledge.upsertEntity({
+        type: 'chipset',
+        name: 'x86_64 Host CPU',
+        architectureIsa: process.arch,
+        evidenceState: 'DOCUMENTED',
+      });
+      const { entity: protoEntity } = await platform1.udide.knowledge.upsertEntity({
+        type: 'protocol',
+        name: 'SoSC USIC Bus Protocol',
+        protocols: ['sosc_communication_bus'],
+        evidenceState: 'DOCUMENTED',
+      });
+      await platform1.udide.knowledge.linkEntities({
+        fromEntityId: hostEntity.entityId,
+        toEntityId: chipsetEntity.entityId,
+        relationType: 'USES_CHIPSET',
+        evidenceState: 'DOCUMENTED',
+        rationale: 'Local host runs on detected host CPU architecture.',
+      });
+      await platform1.udide.knowledge.linkEntities({
+        fromEntityId: chipsetEntity.entityId,
+        toEntityId: protoEntity.entityId,
+        relationType: 'SPEAKS_PROTOCOL',
+        evidenceState: 'DOCUMENTED',
+        inheritedHypothesis: true,
+        rationale: 'Shared architecture hypothesis for USIC communication bus support.',
+      });
+
+      // 2. Verify multi-hop graph traversal preserves depth and inheritedHypothesis flags
+      const graphBefore = platform1.udide.traverseKnowledgeGraph(hostEntity.entityId, 2);
+      assert.equal(graphBefore.nodes.length, 3);
+      assert.equal(graphBefore.edges.length, 2);
+      const protoNode = graphBefore.nodes.find((n) => n.entity.entityId === protoEntity.entityId);
+      assert.equal(protoNode?.depth, 2);
+      assert.equal(protoNode?.inheritedHypothesis, true);
+
+      // 3. Verify UOIC compilation and UECL environment inspection actively consult persisted knowledge
+      const envProfile = await platform1.operations.uecl.inspectTargetEnvironment();
+      assert.equal(envProfile.persistedKnowledgeSummary?.consulted, true);
+      assert.equal(envProfile.persistedKnowledgeSummary?.matchedEntityId, hostEntity.entityId);
+      assert.equal(envProfile.persistedKnowledgeSummary?.grantsAuthority, false);
+
+      const compiledIr = await platform1.operations.uoic.compile({
+        operationKey: 'op.host.inspect_telemetry',
+        actorId: 'operator.closed_loop',
+        parameters: { includeNetworkInterfaces: true },
+      });
+      assert.equal(compiledIr.executable, true);
+      assert.equal(compiledIr.knowledgeGuidance?.consulted, true);
+      assert.equal(compiledIr.knowledgeGuidance?.grantsAuthority, false);
+
+      // 4. Execute through UECL -> must automatically feed back into Operational Memory + refine UTKI entity
+      const execResult = await platform1.operations.uecl.executeCompiledIR(compiledIr, {
+        actorId: 'operator.closed_loop',
+      });
+      assert.equal(execResult.succeeded, true);
+
+      const recordedOps = platform1.udide.operationalMemory.listOperations();
+      const matchedOp = recordedOps.find((o) => o.requestedOperation === 'op.host.inspect_telemetry');
+      assert.ok(matchedOp, 'UECL execution must automatically record operational memory');
+      assert.equal(matchedOp.outcome, 'succeeded');
+      assert.equal(matchedOp.grantsFutureAuthority, false);
+
+      const refinedHost = platform1.udide.knowledge.getEntity(hostEntity.entityId);
+      const learning = refinedHost?.attributes?.operationalLearning as any;
+      assert.ok(learning, 'UTKI entity must receive closed-loop operational refinement metadata');
+      assert.ok(learning.observedSuccessCount >= 1);
+      assert.equal(learning.grantsFutureAuthority, false);
+      assert.notEqual(refinedHost?.evidenceState, 'VERIFIED', 'Operational refinement must never auto-promote to VERIFIED');
+
+      // Graph traversal now surfaces the newly proven operational method
+      const graphAfter = platform1.udide.traverseKnowledgeGraph(hostEntity.entityId, 2);
+      assert.ok(
+        graphAfter.priorSuccessfulMethods.some((m) => m.includes('op.host.inspect_telemetry')),
+        'Graph traversal should surface prior successful operational methods'
+      );
+
+      // 5. Collaborative AI session evaluated through live Central Application Brain arbitration
+      const aiSession = await platform1.intelligence.runSession({
+        prompt: 'Evaluate host telemetry collection readiness',
+        mode: 'single_intelligence',
+        providerIds: ['sosc_evidence_synthesizer'],
+        entityId: hostEntity.entityId,
+        includeUdideResearch: false,
+      });
+
+      const cabVerdict = await platform1.brain.evaluateIntelligenceRecommendation({
+        session: aiSession,
+        actorId: 'operator.closed_loop',
+        capabilityId: 'cap.nonexistent.capability',
+        operationId: 'op.missing',
+      });
+      assert.equal(cabVerdict.executed, false);
+      assert.equal(cabVerdict.requiresOperatorApproval, true);
+      assert.equal(cabVerdict.verdict, 'blocked_no_eligible_target');
+      assert.equal(cabVerdict.knowledgeConsultation?.consulted, true);
+
+      await platform1.close();
+
+      // 6. Full restart persistence verification
+      const platform2 = new SoSCPlatform({ storage: new FileSystemStorageAdapter(dataDir) });
+      await platform2.initialize();
+      const restoredOps = platform2.udide.operationalMemory.listOperations();
+      assert.ok(restoredOps.some((o) => o.requestedOperation === 'op.host.inspect_telemetry'));
+      const restoredEntity = platform2.udide.knowledge.getEntity(hostEntity.entityId);
+      assert.ok((restoredEntity?.attributes?.operationalLearning as any)?.observedSuccessCount >= 1);
+      await platform2.close();
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+});
+

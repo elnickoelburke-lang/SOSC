@@ -27,6 +27,8 @@ import type {
   ExecutionEnvironmentProbe,
   PrivilegeExecutionRouter,
 } from '../eac/privilege-router.js';
+import type { UniversalDeviceDiscoveryEngine } from '../udide/orchestrator.js';
+import type { CollaborativeSession } from '../intelligence/types.js';
 
 const CAB_DECISIONS_NS = 'cab_decisions';
 
@@ -94,6 +96,57 @@ export interface CabCoordinatedExecutionResult {
   failoverPlan?: CapabilityFailoverPlan;
   output?: Record<string, unknown>;
   error?: { code: string; message: string };
+  priorKnowledgeConsulted?: {
+    consulted: boolean;
+    matchedEntityId?: string;
+    priorSuccessCount: number;
+    priorFailureCount: number;
+    revisionDriftDetected: boolean;
+    grantsAuthority: false;
+  };
+}
+
+export interface CabIntelligenceArbitrationVerdict {
+  arbitrationId: string;
+  evaluatedAt: string;
+  sessionId: string;
+  actorId: string;
+  verdict: 'eligible_for_operator_approval' | 'blocked_security_policy' | 'blocked_resource_contention' | 'blocked_no_eligible_target' | 'advisory_research_only';
+  executed: false;
+  requiresOperatorApproval: true;
+  requestedCapabilityId?: string;
+  requestedOperationId?: string;
+  selectedTarget?: {
+    targetType: 'local' | 'remote' | 'none';
+    nodeId?: string;
+    systemId?: string;
+    saieScore?: number;
+    rationale: string;
+  };
+  liveSecurityStatus: {
+    sdimLifecycleState: string;
+    sdimAllowed: boolean;
+    permissionsChecked: boolean;
+    authorized: boolean;
+    missingScopes: string[];
+  };
+  uralContentionStatus: {
+    resourceKey?: string;
+    fenced: boolean;
+    contended: boolean;
+    activeLeaseCount: number;
+    waitingQueueDepth: number;
+  };
+  knowledgeConsultation?: {
+    consulted: boolean;
+    matchedEntityId?: string;
+    evidenceState?: string;
+    revisionDriftDetected: boolean;
+    priorSuccessCount: number;
+    priorFailureCount: number;
+  };
+  blockingReasons: string[];
+  rationale: string;
 }
 
 export interface CabDecisionRecord {
@@ -115,6 +168,13 @@ export interface CabDecisionRecord {
   succeeded: boolean;
   durationMs: number;
   summary: string;
+  priorKnowledgeConsulted?: {
+    consulted: boolean;
+    matchedEntityId?: string;
+    priorSuccessCount: number;
+    priorFailureCount: number;
+    revisionDriftDetected: boolean;
+  };
 }
 
 export interface CabAnticipatoryRecommendation {
@@ -292,6 +352,7 @@ export class CentralApplicationBrain {
   private decisions: CabDecisionRecord[] = [];
   private readonly storage: StorageAdapter;
   private privilegeRouter?: PrivilegeExecutionRouter;
+  private udide?: UniversalDeviceDiscoveryEngine;
 
   constructor(
     private readonly deps: {
@@ -321,6 +382,10 @@ export class CentralApplicationBrain {
 
   setPrivilegeRouter(router: PrivilegeExecutionRouter): void {
     this.privilegeRouter = router;
+  }
+
+  setUdide(udide: UniversalDeviceDiscoveryEngine): void {
+    this.udide = udide;
   }
 
   async hydrate(): Promise<void> {
@@ -1082,7 +1147,7 @@ export class CentralApplicationBrain {
 
     const durationMs = Math.max(1, Date.now() - startedMs);
 
-    // 7. Feed verified operational outcome back into SAIE continuous learning
+    // 7. Feed verified operational outcome back into SAIE continuous learning + UDIDE Operational Memory & UTKI refinement
     const localAtt = this.deps.sdim.getAttestation();
     await this.deps.saie.recordOutcomeFeedback({
       actorId: `cab:${req.sourcePath}`,
@@ -1100,6 +1165,35 @@ export class CentralApplicationBrain {
         ? `CAB executed failover to ${execOutcome.executedOnNodeId}/${execOutcome.targetSystemId}`
         : `CAB ${req.sourcePath} executed ${req.operationId} on ${execOutcome.executedOnNodeId}/${execOutcome.targetSystemId}`,
     });
+
+    let priorKnowledgeConsulted: CabCoordinatedExecutionResult['priorKnowledgeConsulted'];
+    if (this.udide) {
+      const consult = this.udide.consultKnowledgeForDevice({
+        deviceRef: execOutcome.targetSystemId,
+      });
+      priorKnowledgeConsulted = {
+        consulted: true,
+        matchedEntityId: consult.matchedEntity?.entityId,
+        priorSuccessCount: consult.priorOperations.succeededCount,
+        priorFailureCount: consult.priorOperations.failedCount,
+        revisionDriftDetected: consult.revisionDriftDetected,
+        grantsAuthority: false,
+      };
+      const opRec = await this.udide.operationalMemory.recordOperation({
+        entityId: consult.matchedEntity?.entityId,
+        requestedOperation: req.operationId,
+        deviceOrSubsystemRef: execOutcome.targetSystemId,
+        requiredCapabilities: [req.capabilityId],
+        approvedExecutionPath: `cab:${req.sourcePath}:${execOutcome.targetType}`,
+        outcome: execOutcome.succeeded ? 'succeeded' : 'failed',
+        failureCategory: execOutcome.error?.code,
+        errorSummary: execOutcome.error?.message,
+        evidenceSummary: execOutcome.succeeded
+          ? `CAB executed ${req.operationId} on ${execOutcome.executedOnNodeId}/${execOutcome.targetSystemId} in ${durationMs}ms${failoverUsed ? ' (via failover)' : ''}.`
+          : `CAB execution of ${req.operationId} failed: ${execOutcome.error?.message ?? 'unknown error'}`,
+      });
+      await this.udide.refineKnowledgeFromOutcome(opRec);
+    }
 
     await this.recordDecision({
       decisionId,
@@ -1122,6 +1216,15 @@ export class CentralApplicationBrain {
       summary: execOutcome.succeeded
         ? `Executed ${req.operationId} on ${execOutcome.targetType} target ${execOutcome.executedOnNodeId}/${execOutcome.targetSystemId}${failoverUsed ? ' (via executable failover)' : ''}.`
         : `Execution of ${req.operationId} failed: ${execOutcome.error?.message ?? 'unknown error'}`,
+      priorKnowledgeConsulted: priorKnowledgeConsulted
+        ? {
+            consulted: priorKnowledgeConsulted.consulted,
+            matchedEntityId: priorKnowledgeConsulted.matchedEntityId,
+            priorSuccessCount: priorKnowledgeConsulted.priorSuccessCount,
+            priorFailureCount: priorKnowledgeConsulted.priorFailureCount,
+            revisionDriftDetected: priorKnowledgeConsulted.revisionDriftDetected,
+          }
+        : undefined,
     });
 
     return {
@@ -1142,6 +1245,190 @@ export class CentralApplicationBrain {
       failoverPlan,
       output: execOutcome.output,
       error: execOutcome.error,
+      priorKnowledgeConsulted,
+    };
+  }
+
+  /**
+   * Central Arbitration Gate for Collaborative AI Recommendations:
+   * Evaluates an advisory CollaborativeSession recommendation against live SDIM,
+   * SecurityEngine, URAL contention, CAB target selection, and UDIDE knowledge.
+   * Strictly non-executing (`executed: false`) — operator approval and live authorization
+   * are always required before any action executes.
+   */
+  async evaluateIntelligenceRecommendation(params: {
+    session: CollaborativeSession;
+    actorId: string;
+    capabilityId?: string;
+    operationId?: string;
+    preferredSystemId?: string;
+    deviceIdentityRef?: string;
+  }): Promise<CabIntelligenceArbitrationVerdict> {
+    const arbitrationId = `cab_ai_${crypto.randomBytes(6).toString('hex')}`;
+    const evaluatedAt = new Date().toISOString();
+    const blockingReasons: string[] = [];
+
+    const sdimLifecycleState = this.deps.sdim.getLifecycleState();
+    const sdimAllowed = sdimLifecycleState !== 'REVOKED';
+    if (!sdimAllowed) {
+      blockingReasons.push('Local SDIM identity is REVOKED; all operational execution is fail-closed.');
+    }
+
+    let knowledgeConsultation: CabIntelligenceArbitrationVerdict['knowledgeConsultation'];
+    if (this.udide) {
+      const ref =
+        params.deviceIdentityRef ??
+        params.preferredSystemId ??
+        params.session.deviceRef ??
+        this.deps.nodeIdentity.getNodeId();
+      const consult = this.udide.consultKnowledgeForDevice({
+        deviceRef: ref,
+      });
+      knowledgeConsultation = {
+        consulted: true,
+        matchedEntityId: consult.matchedEntity?.entityId,
+        evidenceState: consult.matchedEntity?.evidenceState,
+        revisionDriftDetected: consult.revisionDriftDetected,
+        priorSuccessCount: consult.priorOperations.succeededCount,
+        priorFailureCount: consult.priorOperations.failedCount,
+      };
+    }
+
+    let selectedTarget: CabIntelligenceArbitrationVerdict['selectedTarget'];
+    let permissionsChecked = false;
+    let authorized = sdimAllowed;
+    let missingScopes: string[] = [];
+    let resourceKey: string | undefined;
+    let fenced = false;
+    let contended = false;
+    let activeLeaseCount = 0;
+    let waitingQueueDepth = 0;
+
+    if (params.capabilityId) {
+      const selection = await this.selectOptimalTarget({
+        capabilityId: params.capabilityId,
+        operationId: params.operationId,
+        preferredSystemId: params.preferredSystemId,
+        allowRemote: true,
+        requireVerified: false,
+      });
+      selectedTarget = {
+        targetType: selection.targetType,
+        nodeId: selection.nodeId ?? undefined,
+        systemId: selection.systemId ?? undefined,
+        saieScore: selection.selectedScore,
+        rationale: selection.rationale,
+      };
+
+      if (!selection.found || !selection.systemId || selection.targetType === 'none') {
+        blockingReasons.push(`No eligible SoSC target found for capability "${params.capabilityId}": ${selection.rationale}`);
+      } else {
+        resourceKey = `cap:${selection.systemId}:${params.capabilityId}`;
+        const activeLeases = this.deps.arbitrator.listLeases(false).filter((l) => l.resourceKey === resourceKey);
+        const waiters = this.deps.arbitrator.listWaitQueue(false).filter((w) => w.resourceKey === resourceKey);
+        const policy = this.deps.arbitrator.getResourcePolicy(resourceKey);
+        fenced = this.deps.arbitrator.isResourceFenced(resourceKey);
+        activeLeaseCount = activeLeases.length;
+        waitingQueueDepth = waiters.length;
+        contended = fenced || (activeLeases.length > 0 && policy?.accessPolicy !== 'shared');
+        if (fenced) {
+          blockingReasons.push(`URAL resource "${resourceKey}" is currently FENCED.`);
+        } else if (contended) {
+          blockingReasons.push(`URAL resource "${resourceKey}" is currently held by ${activeLeaseCount} active exclusive lease(s).`);
+        }
+
+        if (selection.targetType === 'local' && params.operationId) {
+          const sys = this.deps.registry.getSystem(selection.systemId);
+          const opDef = sys?.contract.operations.find(
+            (o) => o.operationId === params.operationId && o.capabilityId === params.capabilityId
+          );
+          if (opDef && opDef.requiredPermissions.length > 0) {
+            permissionsChecked = true;
+            const auth = await this.deps.security.authorize({
+              subjectSystemId: ORCHESTRATOR_SYSTEM_ID,
+              targetSystemId: selection.systemId,
+              capabilityId: params.capabilityId,
+              operationId: params.operationId,
+              requiredScopes: opDef.requiredPermissions,
+              correlationId: arbitrationId,
+            });
+            authorized = authorized && auth.allowed;
+            missingScopes = auth.missingScopes;
+            if (!auth.allowed) {
+              blockingReasons.push(
+                `SecurityEngine denied live permissions on ${selection.systemId}/${params.operationId}: missing ${auth.missingScopes.join(', ')}.`
+              );
+            }
+          }
+        }
+      }
+    }
+
+    let verdict: CabIntelligenceArbitrationVerdict['verdict'];
+    if (!params.capabilityId) {
+      verdict = 'advisory_research_only';
+    } else if (!sdimAllowed || (permissionsChecked && !authorized)) {
+      verdict = 'blocked_security_policy';
+    } else if (selectedTarget?.targetType === 'none' || !selectedTarget?.systemId) {
+      verdict = 'blocked_no_eligible_target';
+    } else if (fenced || contended) {
+      verdict = 'blocked_resource_contention';
+    } else {
+      verdict = 'eligible_for_operator_approval';
+    }
+
+    const rationale =
+      verdict === 'advisory_research_only'
+        ? `Session "${params.session.sessionId}" evaluated as advisory research only (no executable capability specified). AI consensus never grants execution authority.`
+        : verdict === 'eligible_for_operator_approval'
+          ? `CAB verified live target ${selectedTarget?.nodeId}/${selectedTarget?.systemId}, SDIM (${sdimLifecycleState}), SecurityEngine, and URAL (${resourceKey}). Ready for explicit operator approval and UOIC/UECL compilation; zero commands were executed.`
+          : `CAB blocked automated progression for session "${params.session.sessionId}": ${blockingReasons.join(' ')}`;
+
+    await this.deps.security.recordAudit({
+      category: 'orchestration',
+      actorId: params.actorId,
+      targetSystemId: selectedTarget?.systemId ?? params.preferredSystemId ?? params.session.sessionId,
+      action: 'cab_intelligence_arbitration',
+      outcome: verdict === 'blocked_security_policy' ? 'denied' : 'allowed',
+      details: {
+        arbitrationId,
+        sessionId: params.session.sessionId,
+        verdict,
+        executed: false,
+        capabilityId: params.capabilityId,
+        operationId: params.operationId,
+        blockingReasons,
+      },
+    });
+
+    return {
+      arbitrationId,
+      evaluatedAt,
+      sessionId: params.session.sessionId,
+      actorId: params.actorId,
+      verdict,
+      executed: false,
+      requiresOperatorApproval: true,
+      requestedCapabilityId: params.capabilityId,
+      requestedOperationId: params.operationId,
+      selectedTarget,
+      liveSecurityStatus: {
+        sdimLifecycleState,
+        sdimAllowed,
+        permissionsChecked,
+        authorized,
+        missingScopes,
+      },
+      uralContentionStatus: {
+        resourceKey,
+        fenced,
+        contended,
+        activeLeaseCount,
+        waitingQueueDepth,
+      },
+      knowledgeConsultation,
+      blockingReasons,
+      rationale,
     };
   }
 
