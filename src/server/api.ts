@@ -3786,5 +3786,421 @@ export function createApiRouter(
     }
   });
 
+  // =========================================================================
+  // UDIDE — Universal Device Intelligence & Discovery Engine + Operational Memory
+  // =========================================================================
+
+  router.get('/udide/overview', (_req, res) => {
+    try {
+      res.json(platform.udide.getOverview());
+    } catch (err) {
+      sendError(res, 500, 'UDIDE_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/udide/providers', (_req, res) => {
+    try {
+      res.json({
+        providers: platform.udide.providers.listDescriptors(),
+        securityPolicy: platform.udide.governor.policy,
+      });
+    } catch (err) {
+      sendError(res, 500, 'UDIDE_PROVIDERS_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udide/search', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const session = await platform.udide.universalSearch(
+        {
+          query: typeof body.query === 'string' ? body.query : '',
+          manufacturer: typeof body.manufacturer === 'string' ? body.manufacturer : undefined,
+          model: typeof body.model === 'string' ? body.model : undefined,
+          productId: typeof body.productId === 'string' ? body.productId : undefined,
+          usbVendorId: typeof body.usbVendorId === 'string' ? body.usbVendorId : undefined,
+          usbProductId: typeof body.usbProductId === 'string' ? body.usbProductId : undefined,
+          chipset: typeof body.chipset === 'string' ? body.chipset : undefined,
+          protocolHint: typeof body.protocolHint === 'string' ? body.protocolHint : undefined,
+          dimensions: Array.isArray(body.dimensions) ? body.dimensions : undefined,
+          providerIds: Array.isArray(body.providerIds) ? body.providerIds : undefined,
+          maxResultsPerProvider: typeof body.maxResultsPerProvider === 'number' ? body.maxResultsPerProvider : undefined,
+        },
+        getOperatorId(req)
+      );
+      res.json(session);
+    } catch (err) {
+      sendError(res, 400, 'UDIDE_SEARCH_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udide/research', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const result = await platform.udide.researchDevice({
+        query: typeof body.query === 'string' ? body.query : undefined,
+        udcrDeviceId: typeof body.udcrDeviceId === 'string' ? body.udcrDeviceId : undefined,
+        manufacturer: typeof body.manufacturer === 'string' ? body.manufacturer : undefined,
+        model: typeof body.model === 'string' ? body.model : undefined,
+        productId: typeof body.productId === 'string' ? body.productId : undefined,
+        hardwareRevision: typeof body.hardwareRevision === 'string' ? body.hardwareRevision : undefined,
+        usbVendorId: typeof body.usbVendorId === 'string' ? body.usbVendorId : undefined,
+        usbProductId: typeof body.usbProductId === 'string' ? body.usbProductId : undefined,
+        chipset: typeof body.chipset === 'string' ? body.chipset : undefined,
+        osName: typeof body.osName === 'string' ? body.osName : undefined,
+        firmwareVersion: typeof body.firmwareVersion === 'string' ? body.firmwareVersion : undefined,
+        protocolHint: typeof body.protocolHint === 'string' ? body.protocolHint : undefined,
+        dimensions: Array.isArray(body.dimensions) ? body.dimensions : undefined,
+        providerIds: Array.isArray(body.providerIds) ? body.providerIds : undefined,
+        actorId: getOperatorId(req),
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      sendError(res, 400, 'UDIDE_RESEARCH_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/udide/entities', (req, res) => {
+    try {
+      const entities = platform.udide.knowledge.listEntities({
+        query: typeof req.query.query === 'string' ? req.query.query : undefined,
+        type: typeof req.query.type === 'string' ? (req.query.type as any) : undefined,
+        evidenceState: typeof req.query.evidenceState === 'string' ? (req.query.evidenceState as any) : undefined,
+        manufacturer: typeof req.query.manufacturer === 'string' ? req.query.manufacturer : undefined,
+        chipset: typeof req.query.chipset === 'string' ? req.query.chipset : undefined,
+        protocol: typeof req.query.protocol === 'string' ? req.query.protocol : undefined,
+      });
+      res.json({ entities, relations: platform.udide.knowledge.listRelations() });
+    } catch (err) {
+      sendError(res, 500, 'UDIDE_ENTITIES_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udide/entities', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.name !== 'string' || !body.name.trim() || typeof body.type !== 'string') {
+        sendError(res, 400, 'INVALID_ENTITY', 'type and name are required.');
+        return;
+      }
+      const saved = await platform.udide.knowledge.upsertEntity({
+        ...body,
+        evidenceState: body.evidenceState === 'VERIFIED' ? 'DOCUMENTED' : body.evidenceState,
+        actorId: getOperatorId(req),
+      });
+      res.status(saved.created ? 201 : 200).json(saved);
+    } catch (err) {
+      sendError(res, 400, 'UDIDE_ENTITY_SAVE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.delete('/udide/entities/:entityId', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const deleted = await platform.udide.knowledge.deleteEntity(String(req.params.entityId));
+      res.json({ deleted });
+    } catch (err) {
+      sendError(res, 400, 'UDIDE_ENTITY_DELETE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/udide/entities/:entityId/compatibility', (req, res) => {
+    try {
+      res.json(platform.udide.getCompatibilityRecommendations(String(req.params.entityId)));
+    } catch (err) {
+      sendError(res, 404, 'UDIDE_COMPATIBILITY_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/udide/binary-specs', (req, res) => {
+    try {
+      const layer = req.query.osiLayer ? Number(req.query.osiLayer) : undefined;
+      res.json({
+        binarySpecs: platform.udide.knowledge.listBinarySpecs({
+          query: typeof req.query.query === 'string' ? req.query.query : undefined,
+          osiLayer: layer && layer >= 1 && layer <= 7 ? (layer as any) : undefined,
+        }),
+      });
+    } catch (err) {
+      sendError(res, 500, 'UDIDE_SPECS_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udide/binary-specs', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const saved = await platform.udide.knowledge.saveBinarySpec({
+        ...body,
+        evidenceState: body.evidenceState === 'VERIFIED' ? 'DOCUMENTED' : body.evidenceState,
+      });
+      res.status(201).json(saved);
+    } catch (err) {
+      sendError(res, 400, 'UDIDE_SPEC_SAVE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/udide/claims', (req, res) => {
+    try {
+      res.json({
+        claims: platform.udide.evidence.listClaims({
+          entityId: typeof req.query.entityId === 'string' ? req.query.entityId : undefined,
+          state: typeof req.query.state === 'string' ? (req.query.state as any) : undefined,
+        }),
+        stateCounts: platform.udide.evidence.getStateCounts(),
+      });
+    } catch (err) {
+      sendError(res, 500, 'UDIDE_CLAIMS_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udide/claims/:claimId/verify', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const updated = await platform.udide.evidence.recordVerification(String(req.params.claimId), {
+        verifiedBy: getOperatorId(req),
+        outcome: body.outcome === 'failed' || body.outcome === 'inconclusive' ? body.outcome : 'passed',
+        method:
+          body.method === 'protocol_capture_validation' ||
+          body.method === 'isolated_decoder_test' ||
+          body.method === 'driver_conformance'
+            ? body.method
+            : 'physical_hardware_test',
+        hardwareRevision: typeof body.hardwareRevision === 'string' ? body.hardwareRevision : undefined,
+        firmwareVersion: typeof body.firmwareVersion === 'string' ? body.firmwareVersion : undefined,
+        testConditions: typeof body.testConditions === 'string' ? body.testConditions : '',
+        notes: typeof body.notes === 'string' ? body.notes : undefined,
+      });
+      const agg = platform.udide.evidence.computeAggregateEntityState(updated.entityId);
+      await platform.udide.knowledge.syncEntityEvidenceState(updated.entityId, agg, getOperatorId(req));
+      res.json(updated);
+    } catch (err) {
+      sendError(res, 400, 'UDIDE_VERIFY_CLAIM_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udide/adaptive-analyze', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const result = await platform.udide.analyzeUnknownDevice({
+        deviceLabel: typeof body.deviceLabel === 'string' ? body.deviceLabel : 'Unknown Device',
+        usbVendorId: typeof body.usbVendorId === 'string' ? body.usbVendorId : undefined,
+        usbProductId: typeof body.usbProductId === 'string' ? body.usbProductId : undefined,
+        chipsetHint: typeof body.chipsetHint === 'string' ? body.chipsetHint : undefined,
+        interfaceHint: typeof body.interfaceHint === 'string' ? body.interfaceHint : undefined,
+        sampleFrameHex: typeof body.sampleFrameHex === 'string' ? body.sampleFrameHex : undefined,
+        sampleFrameUtf8: typeof body.sampleFrameUtf8 === 'string' ? body.sampleFrameUtf8 : undefined,
+        providerIds: Array.isArray(body.providerIds) ? body.providerIds : undefined,
+        actorId: getOperatorId(req),
+      });
+      res.json(result);
+    } catch (err) {
+      sendError(res, 400, 'UDIDE_ADAPTIVE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udide/consult', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.deviceRef !== 'string' || !body.deviceRef.trim()) {
+        sendError(res, 400, 'INVALID_CONSULTATION', 'deviceRef is required.');
+        return;
+      }
+      const consultation = platform.udide.consultKnowledgeForDevice({
+        deviceRef: body.deviceRef,
+        manufacturer: typeof body.manufacturer === 'string' ? body.manufacturer : undefined,
+        model: typeof body.model === 'string' ? body.model : undefined,
+        usbVendorId: typeof body.usbVendorId === 'string' ? body.usbVendorId : undefined,
+        chipset: typeof body.chipset === 'string' ? body.chipset : undefined,
+        hardwareRevision: typeof body.hardwareRevision === 'string' ? body.hardwareRevision : undefined,
+        firmwareVersion: typeof body.firmwareVersion === 'string' ? body.firmwareVersion : undefined,
+        subjectSystemId: typeof body.subjectSystemId === 'string' ? body.subjectSystemId : undefined,
+      });
+      res.json(consultation);
+    } catch (err) {
+      sendError(res, 400, 'UDIDE_CONSULT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udide/memory/connections', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const result = await platform.udide.operationalMemory.recordConnection({
+        deviceIdentityRef: String(body.deviceIdentityRef ?? ''),
+        entityId: typeof body.entityId === 'string' ? body.entityId : undefined,
+        connectionMethod: String(body.connectionMethod ?? ''),
+        transport: String(body.transport ?? ''),
+        config: body.config && typeof body.config === 'object' ? body.config : undefined,
+        prerequisites: Array.isArray(body.prerequisites) ? body.prerequisites : undefined,
+        compatibleSoftwareVersions: Array.isArray(body.compatibleSoftwareVersions) ? body.compatibleSoftwareVersions : undefined,
+        hardwareRevision: typeof body.hardwareRevision === 'string' ? body.hardwareRevision : undefined,
+        firmwareVersion: typeof body.firmwareVersion === 'string' ? body.firmwareVersion : undefined,
+        establishmentResult:
+          body.establishmentResult === 'failed' || body.establishmentResult === 'degraded'
+            ? body.establishmentResult
+            : 'succeeded',
+        knownLimitations: Array.isArray(body.knownLimitations) ? body.knownLimitations : undefined,
+        approvedFallbackMethods: Array.isArray(body.approvedFallbackMethods) ? body.approvedFallbackMethods : undefined,
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      sendError(res, 400, 'UDIDE_MEMORY_CONNECTION_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udide/memory/connections/:recordId/outdated', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const updated = await platform.udide.operationalMemory.markConnectionOutdated(
+        String(req.params.recordId),
+        typeof req.body?.reason === 'string' ? req.body.reason : 'Flagged outdated by operator'
+      );
+      res.json(updated);
+    } catch (err) {
+      sendError(res, 400, 'UDIDE_MEMORY_OUTDATED_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/udide/memory/operations', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const saved = await platform.udide.operationalMemory.recordOperation({
+        requestedOperation: String(body.requestedOperation ?? ''),
+        deviceOrSubsystemRef: String(body.deviceOrSubsystemRef ?? ''),
+        entityId: typeof body.entityId === 'string' ? body.entityId : undefined,
+        approvedExecutionPath: String(body.approvedExecutionPath ?? 'manual_operator_verification'),
+        outcome:
+          body.outcome === 'failed' || body.outcome === 'partially_succeeded' || body.outcome === 'aborted'
+            ? body.outcome
+            : 'succeeded',
+        failureCategory: typeof body.failureCategory === 'string' ? body.failureCategory : undefined,
+        errorSummary: typeof body.errorSummary === 'string' ? body.errorSummary : undefined,
+        recoveryOutcome: typeof body.recoveryOutcome === 'string' ? body.recoveryOutcome : undefined,
+        evidenceSummary: String(body.evidenceSummary ?? 'Recorded operational outcome.'),
+        hardwareRevision: typeof body.hardwareRevision === 'string' ? body.hardwareRevision : undefined,
+        firmwareVersion: typeof body.firmwareVersion === 'string' ? body.firmwareVersion : undefined,
+        reusedKnowledgeRecordIds: Array.isArray(body.reusedKnowledgeRecordIds) ? body.reusedKnowledgeRecordIds : undefined,
+      });
+      res.status(201).json(saved);
+    } catch (err) {
+      sendError(res, 400, 'UDIDE_MEMORY_OP_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/udide/export', (_req, res) => {
+    try {
+      res.json({
+        utki: platform.udide.knowledge.exportSnapshot(),
+        operationalMemory: platform.udide.operationalMemory.exportSnapshot(),
+        evidenceClaims: platform.udide.evidence.listClaims(),
+        aiSessions: platform.intelligence.listSessions(100),
+      });
+    } catch (err) {
+      sendError(res, 500, 'UDIDE_EXPORT_ERROR', (err as Error).message);
+    }
+  });
+
+  // =========================================================================
+  // Collaborative Multi-Model AI Intelligence Engine
+  // =========================================================================
+
+  router.get('/intelligence/overview', (_req, res) => {
+    try {
+      res.json(platform.intelligence.getOverview());
+    } catch (err) {
+      sendError(res, 500, 'INTELLIGENCE_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/intelligence/sessions', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.prompt !== 'string' || !body.prompt.trim()) {
+        sendError(res, 400, 'INVALID_PROMPT', 'prompt is required.');
+        return;
+      }
+      const session = await platform.intelligence.runSession({
+        prompt: body.prompt,
+        mode: typeof body.mode === 'string' ? (body.mode as any) : 'auto',
+        providerIds: Array.isArray(body.providerIds) ? body.providerIds : undefined,
+        deviceRef: typeof body.deviceRef === 'string' ? body.deviceRef : undefined,
+        entityId: typeof body.entityId === 'string' ? body.entityId : undefined,
+        includeUdideResearch: typeof body.includeUdideResearch === 'boolean' ? body.includeUdideResearch : undefined,
+        maxDiscussionRounds: typeof body.maxDiscussionRounds === 'number' ? body.maxDiscussionRounds : undefined,
+        budgetLimitUsd: typeof body.budgetLimitUsd === 'number' ? body.budgetLimitUsd : undefined,
+        timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
+        stopOnConsensus: typeof body.stopOnConsensus === 'boolean' ? body.stopOnConsensus : undefined,
+        dataSharingOverride: typeof body.dataSharingOverride === 'string' ? (body.dataSharingOverride as any) : undefined,
+        actorId: getOperatorId(req),
+      });
+      res.status(201).json(session);
+    } catch (err) {
+      sendError(res, 400, 'INTELLIGENCE_SESSION_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/intelligence/sessions/:sessionId/cancel', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const cancelled = platform.intelligence.cancelSession(String(req.params.sessionId));
+      res.json({ cancelled });
+    } catch (err) {
+      sendError(res, 400, 'INTELLIGENCE_CANCEL_ERROR', (err as Error).message);
+    }
+  });
+
+  router.delete('/intelligence/sessions/:sessionId', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const deleted = await platform.intelligence.deleteSession(String(req.params.sessionId));
+      res.json({ deleted });
+    } catch (err) {
+      sendError(res, 400, 'INTELLIGENCE_DELETE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/intelligence/providers/:providerId/config', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const updated = await platform.intelligence.providers.updateProviderConfig(String(req.params.providerId), {
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+        modelId: typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : undefined,
+        maxCostUsdPerSession: typeof body.maxCostUsdPerSession === 'number' ? body.maxCostUsdPerSession : undefined,
+        maxContextChars: typeof body.maxContextChars === 'number' ? body.maxContextChars : undefined,
+        timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
+        dataSharingPolicy:
+          body.dataSharingPolicy === 'local_only' ||
+          body.dataSharingPolicy === 'redacted_technical' ||
+          body.dataSharingPolicy === 'full_non_secret'
+            ? body.dataSharingPolicy
+            : undefined,
+      });
+      res.json(updated);
+    } catch (err) {
+      sendError(res, 400, 'INTELLIGENCE_PROVIDER_CONFIG_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/intelligence/governance', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const updated = await platform.intelligence.updateGovernance({
+        defaultMaxDiscussionRounds: typeof body.defaultMaxDiscussionRounds === 'number' ? body.defaultMaxDiscussionRounds : undefined,
+        hardCapDiscussionRounds: typeof body.hardCapDiscussionRounds === 'number' ? body.hardCapDiscussionRounds : undefined,
+        defaultSessionBudgetUsd: typeof body.defaultSessionBudgetUsd === 'number' ? body.defaultSessionBudgetUsd : undefined,
+        defaultTimeoutMs: typeof body.defaultTimeoutMs === 'number' ? body.defaultTimeoutMs : undefined,
+        defaultExternalDataSharing:
+          body.defaultExternalDataSharing === 'local_only' ||
+          body.defaultExternalDataSharing === 'redacted_technical' ||
+          body.defaultExternalDataSharing === 'full_non_secret'
+            ? body.defaultExternalDataSharing
+            : undefined,
+        allowBackgroundContinuousKnowledge:
+          typeof body.allowBackgroundContinuousKnowledge === 'boolean' ? body.allowBackgroundContinuousKnowledge : undefined,
+        backgroundResearchRateLimitPerHour:
+          typeof body.backgroundResearchRateLimitPerHour === 'number' ? body.backgroundResearchRateLimitPerHour : undefined,
+        retentionDays: typeof body.retentionDays === 'number' ? body.retentionDays : undefined,
+      });
+      res.json(updated);
+    } catch (err) {
+      sendError(res, 400, 'INTELLIGENCE_GOVERNANCE_ERROR', (err as Error).message);
+    }
+  });
+
   return { router, sessionGuard };
 }

@@ -9,6 +9,7 @@ import { ConnectorsView } from './client/views/ConnectorsView';
 import { DeveloperView } from './client/views/DeveloperView';
 import { DiscoveryView } from './client/views/DiscoveryView';
 import { EacView } from './client/views/EacView';
+import { IntelligenceWorkspaceView } from './client/views/IntelligenceWorkspaceView';
 import { OrchestrationView } from './client/views/OrchestrationView';
 import { OverviewView } from './client/views/OverviewView';
 import { RegistryView } from './client/views/RegistryView';
@@ -45,6 +46,8 @@ export default function App() {
   const [ecosystemData, setEcosystemData] = useState<any>(null);
   const [saieData, setSaieData] = useState<any>(null);
   const [eacData, setEacData] = useState<any>(null);
+  const [udideData, setUdideData] = useState<any>(null);
+  const [intelligenceData, setIntelligenceData] = useState<any>(null);
 
   const refreshAll = useCallback(async () => {
     setRefreshing(true);
@@ -70,6 +73,8 @@ export default function App() {
         ecoRes,
         saieRes,
         eacRes,
+        udideRes,
+        intelRes,
       ] = await Promise.all([
         soscApi.getAuthStatus(),
         soscApi.getOverview(),
@@ -90,6 +95,8 @@ export default function App() {
         soscApi.getEcosystemOverview(),
         soscApi.getSaieOverview(),
         soscApi.getEacOverview(),
+        soscApi.getUdideOverview(),
+        soscApi.getIntelligenceOverview(),
       ]);
 
       setAuthStatus(authRes);
@@ -111,6 +118,8 @@ export default function App() {
       setEcosystemData(ecoRes);
       setSaieData(saieRes);
       setEacData(eacRes);
+      setUdideData(udideRes);
+      setIntelligenceData(intelRes);
     } catch (err) {
       setLoadError((err as Error).message);
     } finally {
@@ -166,6 +175,15 @@ export default function App() {
             <OverviewView
               data={overview}
               onNavigate={setActive}
+            />
+          ) : null}
+
+          {active === 'intelligence' ? (
+            <IntelligenceWorkspaceView
+              udideData={udideData}
+              intelligenceData={intelligenceData}
+              udcrData={udcrData}
+              onRefresh={refreshAll}
             />
           ) : null}
 

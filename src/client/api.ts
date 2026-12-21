@@ -6,6 +6,7 @@
 
 export type NavSectionId =
   | 'overview'
+  | 'intelligence'
   | 'eac'
   | 'discovery'
   | 'registry'
@@ -794,5 +795,204 @@ export const soscApi = {
     apiRequest<any>('/operations/benchmarks/run', {
       method: 'POST',
       body: JSON.stringify({ iterations }),
+    }),
+
+  // UDIDE — Universal Device Intelligence, Discovery Engine & Persistent Operational Memory
+  getUdideOverview: () => apiRequest<any>('/udide/overview'),
+  getUdideProviders: () => apiRequest<any>('/udide/providers'),
+  udideSearch: (body: {
+    query: string;
+    manufacturer?: string;
+    model?: string;
+    productId?: string;
+    usbVendorId?: string;
+    usbProductId?: string;
+    chipset?: string;
+    protocolHint?: string;
+    dimensions?: string[];
+    providerIds?: string[];
+    maxResultsPerProvider?: number;
+  }) =>
+    apiRequest<any>('/udide/search', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  udideResearchDevice: (body: {
+    query?: string;
+    udcrDeviceId?: string;
+    manufacturer?: string;
+    model?: string;
+    productId?: string;
+    hardwareRevision?: string;
+    usbVendorId?: string;
+    usbProductId?: string;
+    chipset?: string;
+    osName?: string;
+    firmwareVersion?: string;
+    protocolHint?: string;
+    dimensions?: string[];
+    providerIds?: string[];
+  }) =>
+    apiRequest<any>('/udide/research', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  udideUpsertEntity: (body: Record<string, unknown>) =>
+    apiRequest<any>('/udide/entities', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  udideDeleteEntity: (entityId: string) =>
+    apiRequest<any>(`/udide/entities/${encodeURIComponent(entityId)}`, {
+      method: 'DELETE',
+    }),
+  udideGetCompatibility: (entityId: string) =>
+    apiRequest<any>(`/udide/entities/${encodeURIComponent(entityId)}/compatibility`),
+  udideSaveBinarySpec: (body: Record<string, unknown>) =>
+    apiRequest<any>('/udide/binary-specs', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  udideVerifyClaim: (
+    claimId: string,
+    body: {
+      outcome: 'passed' | 'failed' | 'inconclusive';
+      method: 'physical_hardware_test' | 'protocol_capture_validation' | 'isolated_decoder_test' | 'driver_conformance';
+      hardwareRevision?: string;
+      firmwareVersion?: string;
+      testConditions: string;
+      notes?: string;
+    }
+  ) =>
+    apiRequest<any>(`/udide/claims/${encodeURIComponent(claimId)}/verify`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  udideAdaptiveAnalyze: (body: {
+    deviceLabel: string;
+    usbVendorId?: string;
+    usbProductId?: string;
+    chipsetHint?: string;
+    interfaceHint?: string;
+    sampleFrameHex?: string;
+    sampleFrameUtf8?: string;
+    providerIds?: string[];
+  }) =>
+    apiRequest<any>('/udide/adaptive-analyze', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  udideConsultDevice: (body: {
+    deviceRef: string;
+    manufacturer?: string;
+    model?: string;
+    usbVendorId?: string;
+    chipset?: string;
+    hardwareRevision?: string;
+    firmwareVersion?: string;
+    subjectSystemId?: string;
+  }) =>
+    apiRequest<any>('/udide/consult', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  udideRecordConnection: (body: {
+    deviceIdentityRef: string;
+    entityId?: string;
+    connectionMethod: string;
+    transport: string;
+    config?: Record<string, unknown>;
+    prerequisites?: string[];
+    compatibleSoftwareVersions?: string[];
+    hardwareRevision?: string;
+    firmwareVersion?: string;
+    establishmentResult: 'succeeded' | 'failed' | 'degraded';
+    knownLimitations?: string[];
+    approvedFallbackMethods?: string[];
+  }) =>
+    apiRequest<any>('/udide/memory/connections', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  udideMarkConnectionOutdated: (recordId: string, reason: string) =>
+    apiRequest<any>(`/udide/memory/connections/${encodeURIComponent(recordId)}/outdated`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  udideRecordOperation: (body: {
+    requestedOperation: string;
+    deviceOrSubsystemRef: string;
+    entityId?: string;
+    approvedExecutionPath: string;
+    outcome: 'succeeded' | 'failed' | 'partially_succeeded' | 'aborted';
+    failureCategory?: string;
+    errorSummary?: string;
+    recoveryOutcome?: string;
+    evidenceSummary: string;
+    hardwareRevision?: string;
+    firmwareVersion?: string;
+  }) =>
+    apiRequest<any>('/udide/memory/operations', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  udideExportSnapshot: () => apiRequest<any>('/udide/export'),
+
+  // Collaborative Multi-Model AI Intelligence Engine
+  getIntelligenceOverview: () => apiRequest<any>('/intelligence/overview'),
+  runIntelligenceSession: (body: {
+    prompt: string;
+    mode?: string;
+    providerIds?: string[];
+    deviceRef?: string;
+    entityId?: string;
+    includeUdideResearch?: boolean;
+    maxDiscussionRounds?: number;
+    budgetLimitUsd?: number;
+    timeoutMs?: number;
+    stopOnConsensus?: boolean;
+    dataSharingOverride?: 'local_only' | 'redacted_technical' | 'full_non_secret';
+  }) =>
+    apiRequest<any>('/intelligence/sessions', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  cancelIntelligenceSession: (sessionId: string) =>
+    apiRequest<any>(`/intelligence/sessions/${encodeURIComponent(sessionId)}/cancel`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  deleteIntelligenceSession: (sessionId: string) =>
+    apiRequest<any>(`/intelligence/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    }),
+  updateAiProviderConfig: (
+    providerId: string,
+    patch: {
+      enabled?: boolean;
+      modelId?: string;
+      maxCostUsdPerSession?: number;
+      maxContextChars?: number;
+      timeoutMs?: number;
+      dataSharingPolicy?: 'local_only' | 'redacted_technical' | 'full_non_secret';
+    }
+  ) =>
+    apiRequest<any>(`/intelligence/providers/${encodeURIComponent(providerId)}/config`, {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+  updateIntelligenceGovernance: (patch: {
+    defaultMaxDiscussionRounds?: number;
+    hardCapDiscussionRounds?: number;
+    defaultSessionBudgetUsd?: number;
+    defaultTimeoutMs?: number;
+    defaultExternalDataSharing?: 'local_only' | 'redacted_technical' | 'full_non_secret';
+    allowBackgroundContinuousKnowledge?: boolean;
+    backgroundResearchRateLimitPerHour?: number;
+    retentionDays?: number;
+  }) =>
+    apiRequest<any>('/intelligence/governance', {
+      method: 'POST',
+      body: JSON.stringify(patch),
     }),
 };

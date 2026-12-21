@@ -16,6 +16,7 @@ const SDIM_KEK_SALT_ENTRY = 'vault_kek_salt';
 
 interface EncryptedKeyEnvelope {
   format: 'sdim-aes-256-gcm-v1';
+  kekBinding?: 'portable-host-v2' | 'legacy-path-v1';
   ivBase64: string;
   authTagBase64: string;
   ciphertextBase64: string;
@@ -90,8 +91,13 @@ export class EncryptedVaultKeyProvider implements SdimKeyProvider {
     };
   }
 
-  private async deriveKek(): Promise<Buffer> {
-    const envSecret = this.vaultSecretOverride ?? process.env.SOSC_SDIM_VAULT_SECRET;
+  private getConfiguredSecret(): string | undefined {
+    const raw = this.vaultSecretOverride ?? process.env.SOSC_SDIM_VAULT_SECRET;
+    return raw && raw.trim().length > 0 ? raw.trim() : undefined;
+  }
+
+  private async deriveKek(binding: 'portable-host-v2' | 'legacy-path-v1' = 'portable-host-v2'): Promise<Buffer> {
+    const envSecret = this.getConfiguredSecret();
     let saltRecord = await this.storage.get<StoredVaultSalt>(SDIM_VAULT_NS, SDIM_KEK_SALT_ENTRY);
     if (!saltRecord?.saltHex) {
       saltRecord = {
@@ -101,8 +107,8 @@ export class EncryptedVaultKeyProvider implements SdimKeyProvider {
       await this.storage.set(SDIM_VAULT_NS, SDIM_KEK_SALT_ENTRY, saltRecord);
     }
 
-    if (envSecret && envSecret.trim().length > 0) {
-      return crypto.scryptSync(envSecret.trim(), Buffer.from(saltRecord.saltHex, 'hex'), 32);
+    if (envSecret) {
+      return crypto.scryptSync(envSecret, Buffer.from(saltRecord.saltHex, 'hex'), 32);
     }
 
     if (this.storage.driver === 'filesystem') {
@@ -111,6 +117,7 @@ export class EncryptedVaultKeyProvider implements SdimKeyProvider {
       if (fs.existsSync(seedPath)) {
         seedHex = fs.readFileSync(seedPath, 'utf8').trim();
       } else {
+        fs.mkdirSync(path.dirname(seedPath), { recursive: true });
         seedHex = crypto.randomBytes(32).toString('hex');
         const tmp = `${seedPath}.${process.pid}.tmp`;
         fs.writeFileSync(tmp, seedHex, { encoding: 'utf8', mode: 0o600 });
@@ -121,7 +128,10 @@ export class EncryptedVaultKeyProvider implements SdimKeyProvider {
           // Best-effort on non-POSIX filesystems
         }
       }
-      const hostContext = `${os.platform()}:${os.arch()}:${this.storage.location}`;
+      const hostContext =
+        binding === 'legacy-path-v1'
+          ? `${os.platform()}:${os.arch()}:${this.storage.location}`
+          : `${os.platform()}:${os.arch()}:sosc-sdim-vault-v2`;
       return crypto.scryptSync(`${seedHex}:${hostContext}`, Buffer.from(saltRecord.saltHex, 'hex'), 32);
     }
 
@@ -129,6 +139,16 @@ export class EncryptedVaultKeyProvider implements SdimKeyProvider {
       this.ephemeralMemoryKey = crypto.randomBytes(32);
     }
     return this.ephemeralMemoryKey;
+  }
+
+  private decryptEnvelope(envelope: EncryptedKeyEnvelope, kek: Buffer): SdimStoredKeyMaterial {
+    const iv = Buffer.from(envelope.ivBase64, 'base64');
+    const authTag = Buffer.from(envelope.authTagBase64, 'base64');
+    const ciphertext = Buffer.from(envelope.ciphertextBase64, 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', kek, iv);
+    decipher.setAuthTag(authTag);
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    return JSON.parse(plaintext) as SdimStoredKeyMaterial;
   }
 
   async loadKeyMaterial(): Promise<SdimStoredKeyMaterial | null> {
@@ -141,20 +161,51 @@ export class EncryptedVaultKeyProvider implements SdimKeyProvider {
       return null;
     }
 
-    const kek = await this.deriveKek();
-    const iv = Buffer.from(envelope.ivBase64, 'base64');
-    const authTag = Buffer.from(envelope.authTagBase64, 'base64');
-    const ciphertext = Buffer.from(envelope.ciphertextBase64, 'base64');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', kek, iv);
-    decipher.setAuthTag(authTag);
-    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
-    const parsed = JSON.parse(plaintext) as SdimStoredKeyMaterial;
-    this.cachedKeyMaterial = parsed;
-    return { ...parsed };
+    const explicitSecret = this.getConfiguredSecret();
+    const candidateBindings: Array<'portable-host-v2' | 'legacy-path-v1'> =
+      envelope.kekBinding === 'portable-host-v2'
+        ? ['portable-host-v2', 'legacy-path-v1']
+        : ['legacy-path-v1', 'portable-host-v2'];
+
+    let lastError: unknown;
+    for (const binding of explicitSecret ? (['portable-host-v2'] as const) : candidateBindings) {
+      try {
+        const kek = await this.deriveKek(binding);
+        const parsed = this.decryptEnvelope(envelope, kek);
+        this.cachedKeyMaterial = parsed;
+        if (!explicitSecret && binding === 'legacy-path-v1' && envelope.kekBinding !== 'portable-host-v2') {
+          await this.saveKeyMaterial(parsed);
+        }
+        return { ...parsed };
+      } catch (err) {
+        lastError = err;
+      }
+    }
+
+    // Fail closed whenever an explicit operator vault secret is configured and cannot authenticate the envelope.
+    if (explicitSecret) {
+      throw lastError instanceof Error
+        ? lastError
+        : new Error('Unable to authenticate SDIM encrypted key envelope with configured vault secret.');
+    }
+
+    // In auto-seed filesystem mode (e.g. workspace moved to a new container/host without the 0600 local seed),
+    // archive the unreadable envelope and allow SDIM to provision a fresh operational identity cleanly.
+    const backupKey = `${SDIM_KEY_ENTRY}_migrated_${Date.now()}`;
+    await this.storage.set(SDIM_VAULT_NS, backupKey, {
+      ...envelope,
+      archivedAt: new Date().toISOString(),
+      archiveReason: 'host_seed_or_path_mismatch_recovery',
+    });
+    await this.storage.delete(SDIM_VAULT_NS, SDIM_KEY_ENTRY);
+    console.warn(
+      `[SoSC SDIM] Archived unreadable auto-seed key envelope (${backupKey}) after host/seed migration; provisioning a fresh operational identity.`
+    );
+    return null;
   }
 
   async saveKeyMaterial(material: SdimStoredKeyMaterial): Promise<void> {
-    const kek = await this.deriveKek();
+    const kek = await this.deriveKek('portable-host-v2');
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', kek, iv);
     const serialized = JSON.stringify(material);
@@ -163,6 +214,7 @@ export class EncryptedVaultKeyProvider implements SdimKeyProvider {
 
     const envelope: EncryptedKeyEnvelope = {
       format: 'sdim-aes-256-gcm-v1',
+      kekBinding: 'portable-host-v2',
       ivBase64: iv.toString('base64'),
       authTagBase64: authTag.toString('base64'),
       ciphertextBase64: ciphertext.toString('base64'),

@@ -60,6 +60,8 @@ import { UniversalNodeIdentityManager } from './udca/identity.js';
 import { CapabilityNegotiator } from './udca/negotiator.js';
 import { SignedNodeStateSnapshot, SignedUdcaNodeManifest, UDCA_SPEC_VERSION } from './udca/types.js';
 import { UniversalProtocolFabric } from './upf/index.js';
+import { UniversalDeviceDiscoveryEngine } from './udide/index.js';
+import { CollaborativeIntelligenceEngine } from './intelligence/index.js';
 import { USIC_CURRENT_VERSION } from './usic/types.js';
 import { WindowsHostAgentManager } from './windows/windows-host-agent.js';
 
@@ -105,6 +107,8 @@ export class SoSCPlatform {
   readonly brain: CentralApplicationBrain;
   readonly eac: ExecutableActionsEngine;
   readonly operations: OperationalIntelligenceCoordinator;
+  readonly udide: UniversalDeviceDiscoveryEngine;
+  readonly intelligence: CollaborativeIntelligenceEngine;
   readonly workspaceRoot: string;
 
   private readonly tcpTransport = new TcpSocketTransport();
@@ -225,6 +229,17 @@ export class SoSCPlatform {
             reason: `DACP ARR seq=${evt.arr.sequenceNumber} interrupt (scope=0x${evt.scopeBitmask.toString(16)})`,
           });
         }
+        if (this.udide) {
+          await this.udide.operationalMemory.recordAuthorityReference({
+            subjectId: evt.revokedPublicKeyId,
+            targetDeviceOrSystemId: evt.arr.issuerDeviceId,
+            permissionScopes: [`scope:0x${evt.scopeBitmask.toString(16)}`],
+            status: 'revoked',
+            revokedAt: new Date().toISOString(),
+            reason: `DACP ARR seq=${evt.arr.sequenceNumber} interrupt`,
+            sourceSubsystem: 'dacp',
+          });
+        }
         await this.security.recordAudit({
           category: 'permission_revocation',
           actorId: evt.arr.issuerDeviceId,
@@ -299,8 +314,21 @@ export class SoSCPlatform {
       windowsAgent: this.windowsAgent,
       storage: this.storage,
     });
+    this.udide = new UniversalDeviceDiscoveryEngine({
+      storage: this.storage,
+      security: this.security,
+      udcr: this.udcr,
+      ecosystemRegistry: this.ecosystemRegistry,
+      upf: this.upf,
+      operations: this.operations,
+    });
+    this.intelligence = new CollaborativeIntelligenceEngine({
+      storage: this.storage,
+      security: this.security,
+      udide: this.udide,
+    });
 
-    // Propagate mid-session SecurityEngine grant revocations immediately into URAL and ARE
+    // Propagate mid-session SecurityEngine grant revocations immediately into URAL, ARE, and Authority Memory
     // so revoked actors cannot hold active leases, remain waiting in queues, or keep routines alive.
     this.security.setGrantRevocationListener(async (grant, reason) => {
       const fullReason = `SecurityEngine grant "${grant.grantId}" revoked: ${reason}`;
@@ -308,6 +336,15 @@ export class SoSCPlatform {
       await this.operations.are.handleRevocationInterrupt({
         subjectId: grant.subjectSystemId,
         reason: fullReason,
+      });
+      await this.udide.operationalMemory.recordAuthorityReference({
+        subjectId: grant.subjectSystemId,
+        targetDeviceOrSystemId: grant.targetSystemId,
+        permissionScopes: [...grant.scopes],
+        status: 'revoked',
+        revokedAt: new Date().toISOString(),
+        reason: fullReason,
+        sourceSubsystem: 'security_engine',
       });
     });
 
@@ -345,6 +382,18 @@ export class SoSCPlatform {
     });
 
     this.orchestration.setStepOutcomeListener(async (evt) => {
+      await this.udide.operationalMemory.recordOperation({
+        requestedOperation: evt.operationId,
+        deviceOrSubsystemRef: evt.systemId,
+        requiredCapabilities: [evt.capabilityId],
+        approvedExecutionPath: evt.handledByBrain ? 'central_application_brain' : 'orchestration_engine',
+        outcome: evt.succeeded ? 'succeeded' : 'failed',
+        failureCategory: evt.errorCode,
+        errorSummary: evt.errorCode ? `Step failed (${evt.errorCode})` : undefined,
+        evidenceSummary: evt.succeeded
+          ? `Authorized step ${evt.operationId} succeeded in ${evt.durationMs}ms.`
+          : `Authorized step ${evt.operationId} failed (${evt.errorCode ?? 'error'}).`,
+      });
       if (evt.handledByBrain) return; // Already recorded with full node/resource context by CAB
       const localNodeId = this.nodeIdentity.getNodeId();
       await this.saie.recordOutcomeFeedback({
@@ -396,6 +445,8 @@ export class SoSCPlatform {
     await this.brain.hydrate();
     await this.eac.hydrate();
     await this.operations.hydrate();
+    await this.udide.hydrate();
+    await this.intelligence.hydrate();
     await this.arbitrator.discoverLocalResources(this.nodeIdentity.getNodeId());
     await this.secureElement.discoverReaders();
 

@@ -1,5 +1,6 @@
 import {
   Activity,
+  BookOpen,
   BrainCircuit,
   Code2,
   Compass,
@@ -27,6 +28,7 @@ export interface NavItem {
 
 export const NAV_ITEMS: NavItem[] = [
   { id: 'overview', label: 'System Overview', group: 'Core', icon: Activity },
+  { id: 'intelligence', label: 'Intelligence & Knowledge', group: 'Core', icon: BookOpen },
   { id: 'eac', label: 'Actions Console', group: 'Core', icon: Terminal },
   { id: 'discovery', label: 'System Discovery', group: 'Core', icon: Compass },
   { id: 'registry', label: 'System Registry', group: 'Core', icon: Database },
