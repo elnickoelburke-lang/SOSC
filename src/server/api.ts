@@ -3382,5 +3382,298 @@ export function createApiRouter(
     }
   });
 
+  // =========================================================================
+  // Universal Operational Intelligence Architecture (Catalogue + UOIC + UECL + ARE)
+  // =========================================================================
+
+  router.get('/operations/overview', async (_req, res) => {
+    try {
+      const overview = await platform.operations.getOverviewSnapshot();
+      res.json(overview);
+    } catch (err) {
+      sendError(res, 500, 'OPERATIONS_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/operations/audit', (_req, res) => {
+    try {
+      res.json(platform.operations.getConsolidationAuditReport());
+    } catch (err) {
+      sendError(res, 500, 'OPERATIONS_AUDIT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/operations/catalogue', (req, res) => {
+    try {
+      const opKey = typeof req.query.operationKey === 'string' && req.query.operationKey.trim()
+        ? req.query.operationKey.trim()
+        : undefined;
+      res.json({
+        layerAGenericOperations: platform.operations.catalogue.listGenericOperations(),
+        layerBManufacturerImplementations: platform.operations.catalogue.listManufacturerImplementations(opKey),
+      });
+    } catch (err) {
+      sendError(res, 500, 'OPERATIONS_CATALOGUE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/operations/environment', async (req, res) => {
+    try {
+      const deviceId =
+        typeof req.query.deviceId === 'string' && req.query.deviceId.trim()
+          ? req.query.deviceId.trim()
+          : undefined;
+      const systemId =
+        typeof req.query.systemId === 'string' && req.query.systemId.trim()
+          ? req.query.systemId.trim()
+          : undefined;
+      const profile = await platform.operations.uecl.inspectTargetEnvironment({ deviceId, systemId });
+      res.json(profile);
+    } catch (err) {
+      sendError(res, 500, 'OPERATIONS_ENV_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/operations/compile', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const intentText = typeof body.intentText === 'string' ? body.intentText.trim() : undefined;
+      const operationKey = typeof body.operationKey === 'string' ? body.operationKey.trim() : undefined;
+      if (!intentText && !operationKey) {
+        sendError(res, 400, 'INVALID_COMPILE_REQUEST', 'Either intentText or operationKey is required.');
+        return;
+      }
+      const ir = await platform.operations.uoic.compile({
+        intentText,
+        operationKey,
+        parameters: body.parameters && typeof body.parameters === 'object' ? body.parameters : {},
+        mode: body.mode === 'autonomous_routine' ? 'autonomous_routine' : 'single_action',
+        priority: typeof body.priority === 'number' ? body.priority : 50,
+        actorId: typeof body.actorId === 'string' && body.actorId.trim() ? body.actorId.trim() : getOperatorId(req),
+        targetDeviceId: typeof body.targetDeviceId === 'string' && body.targetDeviceId.trim() ? body.targetDeviceId.trim() : undefined,
+        targetSystemId: typeof body.targetSystemId === 'string' && body.targetSystemId.trim() ? body.targetSystemId.trim() : undefined,
+        targetNodeId: typeof body.targetNodeId === 'string' && body.targetNodeId.trim() ? body.targetNodeId.trim() : undefined,
+        preferredPlatform: typeof body.preferredPlatform === 'string' ? body.preferredPlatform : undefined,
+        preferredManufacturerId: typeof body.preferredManufacturerId === 'string' ? body.preferredManufacturerId : undefined,
+        requireHardwareVerified: Boolean(body.requireHardwareVerified),
+        allowFallbackPathways: body.allowFallbackPathways !== false,
+      });
+      res.status(200).json(ir);
+    } catch (err) {
+      sendError(res, 400, 'UOIC_COMPILE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/operations/validate-ir', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const report = platform.operations.uoic.validateIR(body.ir ?? body);
+      res.status(report.valid ? 200 : 422).json(report);
+    } catch (err) {
+      sendError(res, 400, 'UOIC_VALIDATE_IR_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/operations/execute-single', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const intentText = typeof body.intentText === 'string' ? body.intentText.trim() : undefined;
+      const operationKey = typeof body.operationKey === 'string' ? body.operationKey.trim() : undefined;
+      if (!intentText && !operationKey) {
+        sendError(res, 400, 'INVALID_SINGLE_ACTION', 'Either intentText or operationKey is required.');
+        return;
+      }
+      const actorId = typeof body.actorId === 'string' && body.actorId.trim() ? body.actorId.trim() : getOperatorId(req);
+      const outcome = await platform.operations.are.executeSingleAction(
+        {
+          intentText,
+          operationKey,
+          parameters: body.parameters && typeof body.parameters === 'object' ? body.parameters : {},
+          priority: typeof body.priority === 'number' ? body.priority : 50,
+          actorId,
+          targetDeviceId: typeof body.targetDeviceId === 'string' && body.targetDeviceId.trim() ? body.targetDeviceId.trim() : undefined,
+          targetSystemId: typeof body.targetSystemId === 'string' && body.targetSystemId.trim() ? body.targetSystemId.trim() : undefined,
+          preferredPlatform: typeof body.preferredPlatform === 'string' ? body.preferredPlatform : undefined,
+          preferredManufacturerId: typeof body.preferredManufacturerId === 'string' ? body.preferredManufacturerId : undefined,
+          requireHardwareVerified: Boolean(body.requireHardwareVerified),
+          allowFallbackPathways: body.allowFallbackPathways !== false,
+        },
+        {
+          explicitApprovalGranted: Boolean(body.explicitApprovalGranted),
+          approvedBy: body.explicitApprovalGranted ? getOperatorId(req) : undefined,
+          allowCompatibilityFallback: Boolean(body.allowCompatibilityFallback),
+        }
+      );
+      const status =
+        outcome.execution.status === 'completed'
+          ? 200
+          : outcome.execution.status === 'awaiting_approval'
+            ? 202
+            : outcome.execution.status === 'blocked_resource_contention'
+              ? 409
+              : 400;
+      res.status(status).json(outcome);
+    } catch (err) {
+      sendError(res, 400, 'OPERATIONS_SINGLE_EXECUTE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/operations/routines', (_req, res) => {
+    try {
+      res.json({
+        routines: platform.operations.are.listRoutines(),
+        backgroundService: platform.operations.are.inspectBackgroundServiceCapabilities(),
+      });
+    } catch (err) {
+      sendError(res, 500, 'OPERATIONS_ROUTINES_LIST_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/operations/routines/history', (req, res) => {
+    try {
+      const routineId =
+        typeof req.query.routineId === 'string' && req.query.routineId.trim()
+          ? req.query.routineId.trim()
+          : undefined;
+      const limit = Number(req.query.limit ?? 50);
+      res.json({
+        history: platform.operations.are.listHistory(
+          routineId,
+          Number.isFinite(limit) ? limit : 50
+        ),
+      });
+    } catch (err) {
+      sendError(res, 500, 'OPERATIONS_HISTORY_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/operations/routines', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.name !== 'string' || !body.name.trim() || !Array.isArray(body.steps) || body.steps.length === 0) {
+        sendError(res, 400, 'INVALID_ROUTINE', 'name and non-empty steps[] are required.');
+        return;
+      }
+      const created = await platform.operations.are.createRoutine({
+        name: body.name.trim(),
+        description: typeof body.description === 'string' ? body.description.trim() : undefined,
+        createdBy: getOperatorId(req),
+        authorizedActorId:
+          typeof body.authorizedActorId === 'string' && body.authorizedActorId.trim()
+            ? body.authorizedActorId.trim()
+            : getOperatorId(req),
+        trigger: body.trigger && typeof body.trigger === 'object' ? body.trigger : { kind: 'manual_sequence' },
+        operatingWindow: body.operatingWindow,
+        retryPolicy: body.retryPolicy,
+        stopConditions: body.stopConditions,
+        resourceAwareScheduling: body.resourceAwareScheduling,
+        boundDeviceIds: Array.isArray(body.boundDeviceIds) ? body.boundDeviceIds.map(String) : undefined,
+        boundSystemIds: Array.isArray(body.boundSystemIds) ? body.boundSystemIds.map(String) : undefined,
+        steps: body.steps,
+        autoApproveStandard: Boolean(body.autoApproveStandard),
+      });
+      res.status(201).json(created);
+    } catch (err) {
+      sendError(res, 400, 'CREATE_ROUTINE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/operations/routines/:routineId/approve', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const routineId = String(req.params.routineId);
+      const note = typeof req.body?.note === 'string' ? req.body.note.trim() : undefined;
+      const approved = await platform.operations.are.approveRoutine(routineId, getOperatorId(req), note);
+      res.json(approved);
+    } catch (err) {
+      sendError(res, 400, 'APPROVE_ROUTINE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/operations/routines/:routineId/run', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const routineId = String(req.params.routineId);
+      const triggerReason =
+        typeof req.body?.triggerReason === 'string' && req.body.triggerReason.trim()
+          ? req.body.triggerReason.trim()
+          : `operator:${getOperatorId(req)}`;
+      const entry = await platform.operations.are.triggerRoutineRun(routineId, triggerReason);
+      res.json(entry);
+    } catch (err) {
+      sendError(res, 400, 'RUN_ROUTINE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/operations/routines/:routineId/suspend', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const routineId = String(req.params.routineId);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : undefined;
+      const updated = await platform.operations.are.suspendRoutine(routineId, getOperatorId(req), reason);
+      res.json(updated);
+    } catch (err) {
+      sendError(res, 400, 'SUSPEND_ROUTINE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/operations/routines/:routineId/resume', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const routineId = String(req.params.routineId);
+      const updated = await platform.operations.are.resumeRoutine(routineId, getOperatorId(req));
+      res.json(updated);
+    } catch (err) {
+      sendError(res, 400, 'RESUME_ROUTINE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/operations/routines/:routineId/revoke', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const routineId = String(req.params.routineId);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : undefined;
+      const revoked = await platform.operations.are.revokeAndTerminateRoutine(
+        routineId,
+        getOperatorId(req),
+        reason
+      );
+      res.json(revoked);
+    } catch (err) {
+      sendError(res, 400, 'REVOKE_ROUTINE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/operations/events/emit', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const topic = typeof req.body?.topic === 'string' ? req.body.topic.trim() : '';
+      if (!topic) {
+        sendError(res, 400, 'INVALID_EVENT_TOPIC', 'topic is required.');
+        return;
+      }
+      const payload = req.body?.payload && typeof req.body.payload === 'object' ? req.body.payload : {};
+      const result = await platform.operations.are.emitEvent(topic, payload);
+      res.json(result);
+    } catch (err) {
+      sendError(res, 400, 'EMIT_EVENT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/operations/devices/:deviceId/disconnect', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const deviceId = String(req.params.deviceId);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : undefined;
+      const result = await platform.handleDeviceDisconnect(deviceId, reason, getOperatorId(req));
+      res.json(result);
+    } catch (err) {
+      sendError(res, 400, 'DEVICE_DISCONNECT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/operations/devices/:deviceId/reconnect', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const deviceId = String(req.params.deviceId);
+      const result = await platform.operations.are.handleDeviceReconnect(deviceId);
+      res.status(result.revalidated ? 200 : 409).json(result);
+    } catch (err) {
+      sendError(res, 400, 'DEVICE_RECONNECT_ERROR', (err as Error).message);
+    }
+  });
+
   return { router, sessionGuard };
 }

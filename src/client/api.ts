@@ -722,4 +722,53 @@ export const soscApi = {
   getEcosystemOverview: () => apiRequest<any>('/discovery/ecosystem'),
   resolveEcosystemIntegration: (body: { deviceId?: string; usbVendorId?: string; manufacturerQuery?: string; protocolHint?: string }) =>
     apiRequest<any>('/discovery/ecosystem/resolve', { method: 'POST', body: JSON.stringify(body) }),
+
+  // Universal Operational Intelligence Architecture (Catalogue + UOIC + UECL + ARE)
+  getOperationsOverview: () => apiRequest<any>('/operations/overview'),
+  getOperationsAudit: () => apiRequest<any>('/operations/audit'),
+  getOperationsEnvironment: (params?: { deviceId?: string; systemId?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.deviceId) qs.set('deviceId', params.deviceId);
+    if (params?.systemId) qs.set('systemId', params.systemId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<any>(`/operations/environment${suffix}`);
+  },
+  compileOperationIntent: (body: Record<string, unknown>) =>
+    apiRequest<any>('/operations/compile', { method: 'POST', body: JSON.stringify(body) }),
+  validateOperationIR: (ir: unknown) =>
+    apiRequest<any>('/operations/validate-ir', { method: 'POST', body: JSON.stringify({ ir }) }),
+  executeSingleOperation: (body: Record<string, unknown>) =>
+    apiRequest<any>('/operations/execute-single', { method: 'POST', body: JSON.stringify(body) }),
+  createAutonomousRoutine: (body: Record<string, unknown>) =>
+    apiRequest<any>('/operations/routines', { method: 'POST', body: JSON.stringify(body) }),
+  approveAutonomousRoutine: (routineId: string, note?: string) =>
+    apiRequest<any>(`/operations/routines/${encodeURIComponent(routineId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    }),
+  runAutonomousRoutine: (routineId: string, triggerReason?: string) =>
+    apiRequest<any>(`/operations/routines/${encodeURIComponent(routineId)}/run`, {
+      method: 'POST',
+      body: JSON.stringify({ triggerReason }),
+    }),
+  suspendAutonomousRoutine: (routineId: string, reason?: string) =>
+    apiRequest<any>(`/operations/routines/${encodeURIComponent(routineId)}/suspend`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  resumeAutonomousRoutine: (routineId: string) =>
+    apiRequest<any>(`/operations/routines/${encodeURIComponent(routineId)}/resume`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  revokeAutonomousRoutine: (routineId: string, reason?: string) =>
+    apiRequest<any>(`/operations/routines/${encodeURIComponent(routineId)}/revoke`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  emitOperationalEvent: (topic: string, payload?: Record<string, unknown>) =>
+    apiRequest<any>('/operations/events/emit', {
+      method: 'POST',
+      body: JSON.stringify({ topic, payload }),
+    }),
 };

@@ -35,6 +35,7 @@ import {
 } from './messaging/osi-transports.js';
 import { InProcessBusTransport } from './messaging/transport.js';
 import { OrchestrationEngine, ORCHESTRATOR_SYSTEM_ID } from './orchestration/engine.js';
+import { OperationalIntelligenceCoordinator } from './operations/index.js';
 import { CapabilityRegistry } from './registry/registry.js';
 import { AdaptiveIntelligenceEngine } from './saie/engine.js';
 import { SaieDeviceComputeProfile } from './saie/types.js';
@@ -103,6 +104,7 @@ export class SoSCPlatform {
   readonly dacp: DacpNodeEngine;
   readonly brain: CentralApplicationBrain;
   readonly eac: ExecutableActionsEngine;
+  readonly operations: OperationalIntelligenceCoordinator;
   readonly workspaceRoot: string;
 
   private readonly tcpTransport = new TcpSocketTransport();
@@ -217,6 +219,12 @@ export class SoSCPlatform {
           evt.revokedPublicKeyId,
           `DACP ARR seq=${evt.arr.sequenceNumber} interrupt (scope=0x${evt.scopeBitmask.toString(16)})`
         );
+        if (this.operations) {
+          await this.operations.are.handleRevocationInterrupt({
+            subjectId: evt.revokedPublicKeyId,
+            reason: `DACP ARR seq=${evt.arr.sequenceNumber} interrupt (scope=0x${evt.scopeBitmask.toString(16)})`,
+          });
+        }
         await this.security.recordAudit({
           category: 'permission_revocation',
           actorId: evt.arr.issuerDeviceId,
@@ -275,14 +283,32 @@ export class SoSCPlatform {
       getOrchestratorSessionToken: () => this.getOrchestratorSessionToken(),
     });
     this.brain.setPrivilegeRouter(this.eac.privilegeRouter);
+    this.operations = new OperationalIntelligenceCoordinator({
+      brain: this.brain,
+      arbitrator: this.arbitrator,
+      registry: this.registry,
+      udcr: this.udcr,
+      ecosystemRegistry: this.ecosystemRegistry,
+      upf: this.upf,
+      privilegeRouter: this.eac.privilegeRouter,
+      sdim: this.sdim,
+      security: this.security,
+      saie: this.saie,
+      nodeIdentity: this.nodeIdentity,
+      dacp: this.dacp,
+      windowsAgent: this.windowsAgent,
+      storage: this.storage,
+    });
 
-    // Propagate mid-session SecurityEngine grant revocations immediately into URAL
-    // so revoked actors cannot hold active leases or remain waiting in serialized queues.
+    // Propagate mid-session SecurityEngine grant revocations immediately into URAL and ARE
+    // so revoked actors cannot hold active leases, remain waiting in queues, or keep routines alive.
     this.security.setGrantRevocationListener(async (grant, reason) => {
-      await this.arbitrator.revokeActorAccess(
-        grant.subjectSystemId,
-        `SecurityEngine grant "${grant.grantId}" revoked: ${reason}`
-      );
+      const fullReason = `SecurityEngine grant "${grant.grantId}" revoked: ${reason}`;
+      await this.arbitrator.revokeActorAccess(grant.subjectSystemId, fullReason);
+      await this.operations.are.handleRevocationInterrupt({
+        subjectId: grant.subjectSystemId,
+        reason: fullReason,
+      });
     });
 
     // Connect live operational telemetry streams into SAIE (advisory only, never bypasses security)
@@ -369,6 +395,7 @@ export class SoSCPlatform {
     await this.dacp.hydrate();
     await this.brain.hydrate();
     await this.eac.hydrate();
+    await this.operations.hydrate();
     await this.arbitrator.discoverLocalResources(this.nodeIdentity.getNodeId());
     await this.secureElement.discoverReaders();
 
@@ -456,6 +483,7 @@ export class SoSCPlatform {
   async close(): Promise<void> {
     this.arbitrator.stopMaintenanceLoop();
     this.coordinator.stopAutonomousLoop();
+    this.operations.close();
     this.eac.close();
     await this.bus.close();
     await this.hybrid.flush();
@@ -1707,6 +1735,13 @@ export class SoSCPlatform {
             `SDIM credential revocation: ${reason}`
           )
         : [];
+    if (scope === 'all_keys') {
+      await this.operations.are.handleRevocationInterrupt({
+        subjectId: targetNodeId,
+        deviceId: targetNodeId,
+        reason: `SDIM peer credential revocation: ${reason}`,
+      });
+    }
     await this.security.recordAudit({
       category: 'permission_revocation',
       actorId,
@@ -1794,6 +1829,7 @@ export class SoSCPlatform {
     }
 
     const brokenTargetLockIds = await this.targetLocks.onDeviceDisconnected(cleanId, reason);
+    const pausedRoutineOutcome = await this.operations.are.handleDeviceDisconnect(cleanId, reason);
 
     await this.security.recordAudit({
       category: 'orchestration',
@@ -1818,6 +1854,7 @@ export class SoSCPlatform {
       reclaimedLeaseIds: Array.from(reclaimedLeaseIds),
       cancelledQueueIds: Array.from(cancelledQueueIds),
       brokenTargetLockIds,
+      pausedRoutineIds: pausedRoutineOutcome.pausedRoutineIds,
     };
   }
 
@@ -1881,3 +1918,4 @@ export * from './upf/industrial-protocols.js';
 export * from './upf/universal-catalogue.js';
 export * from './upf/fabric.js';
 export * from './dacp/protocol.js';
+export * from './operations/index.js';

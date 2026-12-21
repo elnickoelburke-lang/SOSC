@@ -12,9 +12,11 @@ import {
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { soscApi } from '../api';
+import { OperationalIntelligencePanel } from '../components/OperationalIntelligencePanel';
 
 type EacTabId =
   | 'command_centre'
+  | 'operational_intelligence'
   | 'action_library'
   | 'device_operations'
   | 'automation'
@@ -34,6 +36,7 @@ interface EacViewProps {
 
 const TABS: Array<{ id: EacTabId; label: string }> = [
   { id: 'command_centre', label: 'Command Centre' },
+  { id: 'operational_intelligence', label: 'Operational Intelligence' },
   { id: 'action_library', label: 'Action Library' },
   { id: 'device_operations', label: 'Device Operations' },
   { id: 'automation', label: 'Automation' },
@@ -1566,6 +1569,8 @@ export function EacView({ data, onRefresh }: EacViewProps) {
           )}
         </div>
       ) : null}
+
+      {activeTab === 'operational_intelligence' ? <OperationalIntelligencePanel /> : null}
     </div>
   );
 }

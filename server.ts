@@ -6,7 +6,8 @@ import { createServer as createViteServer } from 'vite';
 import { FileSystemStorageAdapter, SoSCPlatform } from './src/core/index.js';
 import { createApiRouter } from './src/server/api.js';
 
-const PORT = Number(process.env.PORT ?? 3000);
+const rawPort = Number(process.env.SOSC_PORT ?? (process.env.NODE_ENV === 'production' ? process.env.PORT : undefined) ?? 3000);
+const PORT = Number.isFinite(rawPort) && rawPort > 0 && rawPort !== 8080 ? rawPort : 3000;
 const DATA_DIR = path.resolve(process.cwd(), '.sosc-data');
 
 export async function createAppServer() {
@@ -35,7 +36,7 @@ export async function createAppServer() {
   if (isProd) {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
