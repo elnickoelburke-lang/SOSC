@@ -58,8 +58,8 @@ class UdcaAndroidValidationTest {
         val dir = Files.createTempDirectory("sosc-and-id-").toFile()
         try {
             val keyFile = File(dir, "id.json")
-            val id1 = NodeIdentityManager(keyFile, "Test Node 1") { "arm64" }
-            val id2 = NodeIdentityManager(keyFile, "Test Node 1") { "arm64" }
+            val id1 = NodeIdentityManager(keyFile, "Test Node 1", cpuArchProvider = { "arm64" })
+            val id2 = NodeIdentityManager(keyFile, "Test Node 1", cpuArchProvider = { "arm64" })
             assertEquals(id1.nodeId, id2.nodeId)
             assertEquals(id1.publicKeyPem, id2.publicKeyPem)
 
@@ -86,9 +86,9 @@ class UdcaAndroidValidationTest {
         val peersFile = File(dir, "peers.json")
         val tokenFile = File(dir, "token")
         try {
-            val localId = NodeIdentityManager(File(dir, "local_id.json"), "Local Android") { "arm64" }
-            val peerId = NodeIdentityManager(File(dir, "peer_id.json"), "Peer Node") { "arm64" }
-            val rogueId = NodeIdentityManager(File(dir, "rogue_id.json"), "Rogue LAN Node") { "arm64" }
+            val localId = NodeIdentityManager(File(dir, "local_id.json"), "Local Android", cpuArchProvider = { "arm64" })
+            val peerId = NodeIdentityManager(File(dir, "peer_id.json"), "Peer Node", cpuArchProvider = { "arm64" })
+            val rogueId = NodeIdentityManager(File(dir, "rogue_id.json"), "Rogue LAN Node", cpuArchProvider = { "arm64" })
 
             val trustStore = AndroidPeerTrustStore(peersFile, tokenFile)
             val arb = AndroidResourceArbitrator(localId.nodeId, File(dir, "arb.json"))
@@ -198,8 +198,8 @@ class UdcaAndroidValidationTest {
         val dir = Files.createTempDirectory("sosc-and-srv-").toFile()
         val now = AtomicLong(1_700_000_000_000L)
         try {
-            val localId = NodeIdentityManager(File(dir, "local_id.json"), "Local Android") { "arm64" }
-            val peerId = NodeIdentityManager(File(dir, "peer_id.json"), "Peer Node") { "arm64" }
+            val localId = NodeIdentityManager(File(dir, "local_id.json"), "Local Android", cpuArchProvider = { "arm64" })
+            val peerId = NodeIdentityManager(File(dir, "peer_id.json"), "Peer Node", cpuArchProvider = { "arm64" })
             val trustStore = AndroidPeerTrustStore(File(dir, "peers.json"), File(dir, "token"))
             val arb = AndroidResourceArbitrator(localId.nodeId, File(dir, "arb.json")) { now.get() }
             val hw = fakeHardwareReport()
@@ -536,8 +536,8 @@ class UdcaAndroidValidationTest {
     fun sdimMutualChallengeDomainSeparationChainedRotationAndRevocationWorkFailClosed() {
         val dir = Files.createTempDirectory("sosc-and-sdim-").toFile()
         try {
-            val localId = NodeIdentityManager(File(dir, "local_id.json"), "Local Android") { "arm64" }
-            val peerId = NodeIdentityManager(File(dir, "peer_id.json"), "Peer Node") { "arm64" }
+            val localId = NodeIdentityManager(File(dir, "local_id.json"), "Local Android", cpuArchProvider = { "arm64" })
+            val peerId = NodeIdentityManager(File(dir, "peer_id.json"), "Peer Node", cpuArchProvider = { "arm64" })
             val trustStore = AndroidPeerTrustStore(File(dir, "peers.json"), File(dir, "token"))
             val arb = AndroidResourceArbitrator(localId.nodeId, File(dir, "arb.json"))
             val hw = fakeHardwareReport()
