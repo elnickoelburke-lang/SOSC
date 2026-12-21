@@ -3457,6 +3457,8 @@ export function createApiRouter(
         preferredManufacturerId: typeof body.preferredManufacturerId === 'string' ? body.preferredManufacturerId : undefined,
         requireHardwareVerified: Boolean(body.requireHardwareVerified),
         allowFallbackPathways: body.allowFallbackPathways !== false,
+        preferredBackend: typeof body.preferredBackend === 'string' ? body.preferredBackend : undefined,
+        bypassTranslationCache: Boolean(body.bypassTranslationCache),
       });
       res.status(200).json(ir);
     } catch (err) {
@@ -3497,11 +3499,15 @@ export function createApiRouter(
           preferredManufacturerId: typeof body.preferredManufacturerId === 'string' ? body.preferredManufacturerId : undefined,
           requireHardwareVerified: Boolean(body.requireHardwareVerified),
           allowFallbackPathways: body.allowFallbackPathways !== false,
+          preferredBackend: typeof body.preferredBackend === 'string' ? body.preferredBackend : undefined,
+          bypassTranslationCache: Boolean(body.bypassTranslationCache),
         },
         {
           explicitApprovalGranted: Boolean(body.explicitApprovalGranted),
           approvedBy: body.explicitApprovalGranted ? getOperatorId(req) : undefined,
           allowCompatibilityFallback: Boolean(body.allowCompatibilityFallback),
+          preferredBackend: typeof body.preferredBackend === 'string' ? body.preferredBackend : undefined,
+          bypassTranslationCache: Boolean(body.bypassTranslationCache),
         }
       );
       const status =
@@ -3672,6 +3678,111 @@ export function createApiRouter(
       res.status(result.revalidated ? 200 : 409).json(result);
     } catch (err) {
       sendError(res, 400, 'DEVICE_RECONNECT_ERROR', (err as Error).message);
+    }
+  });
+
+  // FEX-Emu & Box64 Runtime Compatibility, Dynablock Cache, Native Bridges, Profiles & Live Benchmarks
+  router.get('/operations/backends', async (_req, res) => {
+    try {
+      const env = await platform.operations.uecl.inspectTargetEnvironment();
+      res.json({
+        backends: platform.operations.backends.listBackends(),
+        hostCpuFeatures: env.hostCpuFeatures,
+      });
+    } catch (err) {
+      sendError(res, 500, 'OPERATIONS_BACKENDS_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/operations/cache', (_req, res) => {
+    try {
+      res.json({
+        stats: platform.operations.cache.getStats(),
+        blocks: platform.operations.cache.listBlocks().map((b) => ({
+          blockKey: b.blockKey,
+          operationKey: b.operationKey,
+          implementationId: b.implementationId,
+          backendId: b.backendId,
+          targetArch: b.targetArch,
+          profileId: b.profileId,
+          hitCount: b.hitCount,
+          estimatedBytes: b.estimatedBytes,
+          compiledAt: b.compiledAt,
+          lastUsedAt: b.lastUsedAt,
+        })),
+      });
+    } catch (err) {
+      sendError(res, 500, 'OPERATIONS_CACHE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/operations/cache/invalidate', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const reason =
+        typeof req.body?.reason === 'string' && req.body.reason.trim()
+          ? req.body.reason.trim()
+          : `Operator manual invalidation (${getOperatorId(req)})`;
+      const invalidatedCount = platform.operations.cache.invalidateAll(reason);
+      res.json({ invalidatedCount, stats: platform.operations.cache.getStats() });
+    } catch (err) {
+      sendError(res, 400, 'OPERATIONS_CACHE_INVALIDATE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/operations/bridges', (_req, res) => {
+    try {
+      res.json({ bridges: platform.operations.nativeBridges.listBridges() });
+    } catch (err) {
+      sendError(res, 500, 'OPERATIONS_BRIDGES_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/operations/profiles', (_req, res) => {
+    try {
+      res.json({ profiles: platform.operations.profiles.listProfiles() });
+    } catch (err) {
+      sendError(res, 500, 'OPERATIONS_PROFILES_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/operations/profiles', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.name !== 'string' || !body.name.trim() || typeof body.scope !== 'string' || typeof body.matchPattern !== 'string') {
+        sendError(res, 400, 'INVALID_PROFILE', 'name, scope, and matchPattern are required.');
+        return;
+      }
+      const saved = await platform.operations.profiles.upsertProfile({
+        profileId: typeof body.profileId === 'string' ? body.profileId : undefined,
+        name: body.name.trim(),
+        scope: body.scope,
+        matchPattern: body.matchPattern.trim(),
+        settings: body.settings && typeof body.settings === 'object' ? body.settings : {},
+        updatedBy: getOperatorId(req),
+        notes: typeof body.notes === 'string' ? body.notes.trim() : undefined,
+      });
+      res.status(201).json(saved);
+    } catch (err) {
+      sendError(res, 400, 'OPERATIONS_PROFILE_SAVE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/operations/profiles/:profileId/delete', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const deleted = await platform.operations.profiles.deleteProfile(String(req.params.profileId));
+      res.json({ deleted });
+    } catch (err) {
+      sendError(res, 400, 'OPERATIONS_PROFILE_DELETE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/operations/benchmarks/run', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const iterations = typeof req.body?.iterations === 'number' ? req.body.iterations : 10;
+      const report = await platform.operations.runBenchmarks(getOperatorId(req), iterations);
+      res.json(report);
+    } catch (err) {
+      sendError(res, 400, 'OPERATIONS_BENCHMARK_ERROR', (err as Error).message);
     }
   });
 

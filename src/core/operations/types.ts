@@ -37,8 +37,9 @@ export type ProgressiveIntegrationTier =
   | 4 // Drivers & hardware abstraction layers
   | 5; // Firmware & user-owned hardware interfaces where authorised
 
+export const UOIC_SSA_VERSION = '1.0.0';
 export type SupportedPlatformOs = 'linux' | 'android' | 'windows' | 'macos' | 'embedded' | 'cross_platform';
-export type SupportedCpuArch = 'x64' | 'arm64' | 'arm32' | 'riscv64' | 'any';
+export type SupportedCpuArch = 'x64' | 'arm64' | 'arm32' | 'riscv64' | 'loongarch64' | 'any';
 
 export type ImplementationCompatibilityStatus =
   | 'verified_compatible'
@@ -65,6 +66,13 @@ export interface OperationParameterField {
   allowedValues?: Array<string | number>;
   min?: number;
   max?: number;
+  minLength?: number;
+  maxLength?: number;
+  minItems?: number;
+  maxItems?: number;
+  properties?: OperationParameterField[];
+  items?: Omit<OperationParameterField, 'name' | 'required'>;
+  allowAdditionalProperties?: boolean;
 }
 
 /**
@@ -89,6 +97,7 @@ export interface GenericCapabilityOperationDef {
   aliases: string[];
   inputSchema: OperationParameterField[];
   outputSchema: OperationParameterField[];
+  allowAdditionalProperties?: boolean;
   prerequisites: string[];
   constraints: {
     maxExecutionTimeoutMs: number;
@@ -129,6 +138,7 @@ export interface ManufacturerImplementationDef {
   requiredAuthority: RequiredPrivilegeMechanism;
   inputSchema: OperationParameterField[];
   outputSchema: OperationParameterField[];
+  allowAdditionalProperties?: boolean;
   executionMethod: ImplementationExecutionMethod;
   targetMapping: {
     usicCapabilityId?: string;
@@ -184,6 +194,10 @@ export interface UoicCompileRequest {
   preferredManufacturerId?: string;
   requireHardwareVerified?: boolean;
   allowFallbackPathways?: boolean;
+  /** Optional explicit translation backend preference (auto selects native-first / optimal domain backend) */
+  preferredBackend?: TranslationBackendId | 'auto';
+  /** Force fresh cold compilation instead of reusing a valid cached Dynablock */
+  bypassTranslationCache?: boolean;
 }
 
 /**
@@ -239,6 +253,8 @@ export interface UoicCompiledIR {
   irVersion: typeof UOIC_IR_VERSION;
   compiledAt: string;
   intentHashSha256: string;
+  /** Cryptographic SHA-256 seal covering security-critical and execution fields of this compiled IR */
+  irIntegritySha256: string;
   normalizedIntent: NormalizedOperationalIntent;
   genericOperation: GenericCapabilityOperationDef;
   selectedTarget: {
@@ -296,6 +312,13 @@ export interface UoicCompiledIR {
   };
   executable: boolean;
   blockingReasons: string[];
+  /** FEX-inspired typed, explicitly-sized SSA IR graph + optimization & validation metrics */
+  ssaProgram?: UoicSsaProgram;
+  ssaValidation?: SsaValidationReport;
+  /** Pluggable multi-domain translation backend selection & mixed-pathway plan */
+  translationBackend?: SelectedTranslationBackendPlan;
+  /** Applied Box64-style runtime compatibility profile snapshot */
+  appliedCompatibilityProfile?: ResolvedCompatibilityProfile;
 }
 
 /**
@@ -324,6 +347,8 @@ export interface TargetEnvironmentProfile {
     evidence: string;
   }>;
   provenanceLevel: HardwareProvenanceLevel;
+  /** Live host CPU / ISA extension inspection (FEX HostFeatures + Box64 multi-arch adaptation) */
+  hostCpuFeatures?: HostCpuFeatureReport;
 }
 
 export interface UeclExecutionOptions {
@@ -335,6 +360,14 @@ export interface UeclExecutionOptions {
   correlationId?: string;
   routineId?: string;
   simulatedHardwareMode?: boolean;
+  /** Optional explicit translation backend override (subject to profile & safety rules) */
+  preferredBackend?: TranslationBackendId | 'auto';
+  /** Bypass dynablock cache read for cold execution or verification */
+  bypassTranslationCache?: boolean;
+  /** Cooperative cancellation signal (e.g. triggered on revocation, device disconnect, or operator abort) */
+  signal?: AbortSignal;
+  /** Optional stricter execution timeout ceiling in milliseconds (capped by IR instruction.timeoutMs) */
+  timeoutMsOverride?: number;
 }
 
 export interface UeclVerificationOutcome {
@@ -351,7 +384,7 @@ export interface UeclExecutionResult {
   irId: string;
   operationKey: string;
   succeeded: boolean;
-  status: 'completed' | 'failed' | 'denied' | 'awaiting_approval' | 'blocked_resource_contention' | 'revoked';
+  status: 'completed' | 'failed' | 'denied' | 'awaiting_approval' | 'blocked_resource_contention' | 'revoked' | 'cancelled';
   startedAt: string;
   completedAt: string;
   durationMs: number;
@@ -368,6 +401,13 @@ export interface UeclExecutionResult {
   verification: UeclVerificationOutcome;
   error?: { code: string; message: string };
   summary: string;
+  /** FEX + Box64 execution telemetry */
+  translationBackendId?: TranslationBackendId;
+  executionPathwayMode?: 'native_forwarded' | 'translated' | 'mixed_native_and_translated' | 'interpreted_fallback';
+  nativeBridgesInvoked?: string[];
+  translationCacheHit?: boolean;
+  dynablockKey?: string;
+  appliedProfileId?: string;
 }
 
 /**
@@ -437,7 +477,15 @@ export interface RoutineExecutionHistoryEntry {
   startedAt: string;
   completedAt: string;
   durationMs: number;
-  status: 'succeeded' | 'failed' | 'skipped_window' | 'skipped_condition' | 'deferred_contention' | 'revoked_aborted' | 'blocked_revalidation';
+  status:
+    | 'succeeded'
+    | 'failed'
+    | 'skipped_window'
+    | 'skipped_condition'
+    | 'skipped_concurrent_duplicate'
+    | 'deferred_contention'
+    | 'revoked_aborted'
+    | 'blocked_revalidation';
   stepResults: Array<{
     stepId: string;
     operationKey: string;
@@ -507,3 +555,343 @@ export interface BackgroundServiceCapabilityReport {
   persistedAcrossProcessRestart: true;
   note: string;
 }
+
+/* ============================================================================
+ * FEX-Emu & Box64 Architectural Integration Types (Clean-Room TypeScript)
+ * ============================================================================ */
+
+/**
+ * Nine strictly isolated technical translation domains.
+ * Prevents conflating CPU ISA translation with OS syscalls, ABIs, drivers, or hardware protocols.
+ */
+export type TranslationDomain =
+  | 'cpu_isa'
+  | 'os_syscall'
+  | 'application_api'
+  | 'native_abi_thunk'
+  | 'device_command'
+  | 'comm_protocol'
+  | 'hardware_interface'
+  | 'industrial_protocol'
+  | 'privileged_interface';
+
+/**
+ * Explicitly sized scalar, vector, memory, handle, and payload value types (FEX IR.json discipline).
+ */
+export type SsaValueType =
+  | 'scalar_i8'
+  | 'scalar_i16'
+  | 'scalar_i32'
+  | 'scalar_i64'
+  | 'scalar_f64'
+  | 'vector_v128'
+  | 'vector_v256'
+  | 'mem_ptr'
+  | 'handle_ref'
+  | 'bool'
+  | 'bytes'
+  | 'utf8_str'
+  | 'json_struct'
+  | 'void';
+
+export type SsaValueClass = 'scalar' | 'vector' | 'memory' | 'control' | 'payload' | 'void';
+
+export type SsaOpcode =
+  | 'ConstScalar'
+  | 'ConstString'
+  | 'ConstStruct'
+  | 'ScalarAdd'
+  | 'ScalarMul'
+  | 'ScalarCmpEq'
+  | 'ScalarClamp'
+  | 'VectorSplat'
+  | 'VectorHashDigest'
+  | 'LoadParam'
+  | 'LoadMem'
+  | 'StoreMem'
+  | 'MemFence'
+  | 'ValidateInput'
+  | 'AssertAuthority'
+  | 'AcquireUralFence'
+  | 'SyscallInvoke'
+  | 'HostThunkCall'
+  | 'BusOperationCall'
+  | 'ProtocolFrameEmit'
+  | 'PrivilegeBoundaryCall'
+  | 'VerifyDigest'
+  | 'Phi'
+  | 'BranchCond'
+  | 'Jump'
+  | 'Return'
+  | 'TrapUnsupported';
+
+export interface SsaOperand {
+  kind: 'ssa_ref' | 'immediate' | 'block_ref' | 'symbol';
+  value: string | number | boolean | Record<string, unknown>;
+  type: SsaValueType;
+  bitWidth: number;
+}
+
+export interface SsaInstruction {
+  instId: string;
+  /** SSA virtual result register (e.g. %v1). Omitted for void/terminator ops. */
+  dest?: string;
+  opcode: SsaOpcode;
+  domain: TranslationDomain;
+  valueClass: SsaValueClass;
+  resultType: SsaValueType;
+  resultBitWidth: number;
+  operands: SsaOperand[];
+  /** Explicit side-effect classification (pure ops may be folded/eliminated; side-effect ops are preserved) */
+  hasSideEffects: boolean;
+  /** Assigned virtual execution slot from Register/Slot Allocation pass */
+  allocatedSlot?: string;
+  /** Optional native bridge or subsystem target symbol */
+  targetSymbol?: string;
+  annotation?: string;
+}
+
+export interface SsaBasicBlock {
+  blockId: string;
+  label: string;
+  predecessors: string[];
+  successors: string[];
+  instructions: SsaInstruction[];
+}
+
+export interface SsaOptimizationPassReport {
+  passName:
+    | 'ConstantPropagationPass'
+    | 'RedundantOpEliminationPass'
+    | 'DeadCodeEliminationPass'
+    | 'VirtualSlotAllocationPass';
+  applied: boolean;
+  instructionsBefore: number;
+  instructionsAfter: number;
+  constantsFolded: number;
+  deadOpsEliminated: number;
+  redundantOpsEliminated: number;
+  slotsAllocated: number;
+  durationMicros: number;
+}
+
+export interface UoicSsaProgram {
+  ssaVersion: typeof UOIC_SSA_VERSION;
+  programId: string;
+  operationKey: string;
+  primaryDomain: TranslationDomain;
+  crossedDomains: TranslationDomain[];
+  targetArch: SupportedCpuArch;
+  entryBlockId: string;
+  blocks: SsaBasicBlock[];
+  optimizationPasses: SsaOptimizationPassReport[];
+  totalInstructionsBeforeOpt: number;
+  totalInstructionsAfterOpt: number;
+  allocatedVirtualSlots: number;
+  programHashSha256: string;
+}
+
+export interface SsaValidationReport {
+  valid: boolean;
+  checkedBlocks: number;
+  checkedInstructions: number;
+  ssaUniqueDefsVerified: boolean;
+  dominanceVerified: boolean;
+  typeWidthIntegrityVerified: boolean;
+  domainBoundaryVerified: boolean;
+  errors: string[];
+  warnings: string[];
+}
+
+/**
+ * Pluggable Multi-Domain Translation Backends (UOIC + UECL).
+ */
+export type TranslationBackendId =
+  | 'native-direct-forward'
+  | 'static-ssa-compiler'
+  | 'dynamic-block-recompiler'
+  | 'protocol-frame-translator'
+  | 'safe-interpreter-fallback';
+
+export interface TranslationBackendDescriptor {
+  backendId: TranslationBackendId;
+  name: string;
+  inspiration: 'FEX-Emu' | 'Box64' | 'SoSC-Original' | 'Combined';
+  compilationStrategy: 'native_forward' | 'static_ahead_of_time' | 'dynamic_cached_block' | 'domain_protocol_codec' | 'interpreted_fallback';
+  supportedDomains: TranslationDomain[];
+  supportedArchs: SupportedCpuArch[];
+  supportsMixedPathways: boolean;
+  supportsCaching: boolean;
+  priorityRank: number;
+  description: string;
+}
+
+export interface SelectedTranslationBackendPlan {
+  selectedBackendId: TranslationBackendId;
+  selectionReason: string;
+  executionPathwayMode: 'native_forwarded' | 'translated' | 'mixed_native_and_translated' | 'interpreted_fallback';
+  mixedPathwayStages: Array<{
+    stageId: string;
+    domain: TranslationDomain;
+    pathway: 'native_forwarded' | 'translated' | 'interpreted';
+    bridgeOrSubsystem: string;
+  }>;
+  fallbackBackendId?: TranslationBackendId;
+  candidateBackendsEvaluated: Array<{
+    backendId: TranslationBackendId;
+    eligible: boolean;
+    reason: string;
+  }>;
+}
+
+/**
+ * Live Host CPU & Multi-Architecture Feature Report (FEX HostFeatures + Box64 multi-arch).
+ */
+export interface HostCpuFeatureReport {
+  inspectedAt: string;
+  hostArch: SupportedCpuArch;
+  rawNodeArch: string;
+  hostPlatform: NodeJS.Platform;
+  logicalCoreCount: number;
+  cpuModel: string;
+  detectedIsaExtensions: string[];
+  vectorWidthBits: number;
+  hasHardwareCryptoAccel: boolean;
+  probedFromProcCpuinfo: boolean;
+  supportedTargetDescriptors: Array<{
+    arch: SupportedCpuArch;
+    isLiveHostArch: boolean;
+    nativeExecutionVerifiedOnThisHost: boolean;
+    requiredExtensionsForAccel: string[];
+    adaptationNote: string;
+  }>;
+}
+
+/**
+ * Box64-inspired Dynablock / Compiled Translation Cache types.
+ */
+export interface CachedTranslationBlock {
+  blockKey: string;
+  operationKey: string;
+  implementationId: string;
+  backendId: TranslationBackendId;
+  targetArch: SupportedCpuArch;
+  profileId: string;
+  profileVersion: number;
+  authScopeHash: string;
+  compiledAt: string;
+  lastUsedAt: string;
+  hitCount: number;
+  estimatedBytes: number;
+  ir: UoicCompiledIR;
+}
+
+export interface TranslationCacheStats {
+  enabled: boolean;
+  entryCount: number;
+  maxEntries: number;
+  estimatedMemoryBytes: number;
+  maxMemoryBytes: number;
+  hits: number;
+  misses: number;
+  hitRate: number;
+  evictions: number;
+  invalidations: number;
+  lastInvalidationReason?: string;
+  lastInvalidationAt?: string;
+}
+
+/**
+ * FEX ThunkLibs + Box64 wrappedlibs/bridge.c inspired Native Bridge Registry.
+ */
+export interface NativeBridgeDescriptor {
+  bridgeId: string;
+  name: string;
+  domain: TranslationDomain;
+  guestInterface: string;
+  hostTarget: string;
+  abiBoundary: string;
+  callingConvention: string;
+  availableOnLiveHost: boolean;
+  provenanceLevel: HardwareProvenanceLevel;
+  invocationCount: number;
+  lastInvokedAt?: string;
+  notes: string;
+}
+
+/**
+ * Box64 box64rc-inspired Hierarchical Runtime Compatibility Profiles.
+ */
+export type CompatibilityProfileScope = 'global' | 'architecture' | 'target_device_or_system' | 'operation';
+
+export interface CompatibilityProfileRule {
+  profileId: string;
+  name: string;
+  scope: CompatibilityProfileScope;
+  /** '*' for global, arch name for architecture, deviceId/systemId for target, operationKey for operation */
+  matchPattern: string;
+  version: number;
+  updatedAt: string;
+  updatedBy: string;
+  settings: {
+    preferNativeForwarding?: boolean;
+    enableDynablockCache?: boolean;
+    enableSsaOptimizations?: boolean;
+    safeFlagsMode?: 'strict' | 'balanced' | 'aggressive';
+    preferredBackend?: TranslationBackendId | 'auto';
+    allowInterpreterFallback?: boolean;
+    maxExposedCpuCores?: number;
+    memoryBudgetMb?: number;
+    signalRecoveryPolicy?: 'fail_closed' | 'structured_fallback';
+  };
+  notes?: string;
+}
+
+export interface ResolvedCompatibilityProfile {
+  resolvedProfileId: string;
+  versionHash: string;
+  matchedRuleIds: string[];
+  preferNativeForwarding: boolean;
+  enableDynablockCache: boolean;
+  enableSsaOptimizations: boolean;
+  safeFlagsMode: 'strict' | 'balanced' | 'aggressive';
+  preferredBackend: TranslationBackendId | 'auto';
+  allowInterpreterFallback: boolean;
+  maxExposedCpuCores: number;
+  memoryBudgetMb: number;
+  signalRecoveryPolicy: 'fail_closed' | 'structured_fallback';
+}
+
+/**
+ * Measurable Benchmark Report (zero fabricated performance numbers).
+ */
+export interface OperationalBenchmarkSuiteResult {
+  executedAt: string;
+  hostArch: SupportedCpuArch;
+  hostPlatform: NodeJS.Platform;
+  nodeVersion: string;
+  iterations: number;
+  compilationAndCaching: {
+    coldCompileAvgMs: number;
+    warmCacheLookupAvgMs: number;
+    cacheSpeedupFactor: number;
+    cacheHitRate: number;
+  };
+  ssaOptimization: {
+    unoptimizedInstructionCount: number;
+    optimizedInstructionCount: number;
+    instructionReductionPercent: number;
+    optimizationPassAvgMs: number;
+    validationAvgMs: number;
+  };
+  backendComparison: Array<{
+    backendId: TranslationBackendId;
+    avgLatencyMs: number;
+    succeeded: boolean;
+    outputDigestSha256: string;
+  }>;
+  behavioralEquivalenceVerified: boolean;
+  memoryDeltaBytes: number;
+  honestScopeNote: string;
+}
+

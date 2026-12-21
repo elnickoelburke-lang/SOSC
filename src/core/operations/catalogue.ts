@@ -896,6 +896,14 @@ export class UniversalOperationCatalogue {
           )
         );
       }
+      if (capRec.verificationStatus === 'UNAVAILABLE') {
+        return {
+          state: 'UNAVAILABLE',
+          provenanceLevel: 'discovered',
+          executable: false,
+          reason: `System "${sysId}" capability "${capId}" is currently UNAVAILABLE.`,
+        };
+      }
       if (capRec.verificationStatus === 'VERIFIED' && scopesAuthorized) {
         return {
           state: 'AUTHORISED',
@@ -993,9 +1001,15 @@ export class UniversalOperationCatalogue {
       }
       return {
         state: 'AUTHORISED',
-        provenanceLevel: udcrDevice?.highestVerifiedStage === 'operational' ? 'hardware_verified' : 'physically_available',
+        provenanceLevel: udcrDevice
+          ? udcrDevice.highestVerifiedStage === 'operational'
+            ? 'hardware_verified'
+            : 'physically_available'
+          : 'simulated',
         executable: true,
-        reason: `UPF protocol adapter "${implementation.targetMapping.upfProtocolId}" ready for deterministic frame compilation & validation.`,
+        reason: udcrDevice
+          ? `UPF protocol adapter "${implementation.targetMapping.upfProtocolId}" verified for connected device "${udcrDevice.deviceId}".`
+          : `UPF protocol adapter "${implementation.targetMapping.upfProtocolId}" ready for deterministic host-side frame compilation & validation (no physical target bound).`,
       };
     }
 

@@ -23,12 +23,16 @@ function stateTone(state: string): string {
       return 'text-amber-700';
     case 'revoked_terminated':
     case 'revoked':
+    case 'cancelled':
     case 'halted_failure_threshold':
     case 'failed':
     case 'denied':
     case 'UNAVAILABLE':
     case 'unsupported':
       return 'text-red-700';
+    case 'skipped_concurrent_duplicate':
+    case 'deferred_contention':
+      return 'text-slate-600';
     default:
       return 'text-slate-600';
   }
@@ -39,7 +43,7 @@ export function OperationalIntelligencePanel() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
-  const [section, setSection] = useState<'compiler' | 'routines' | 'catalogue' | 'environment'>('compiler');
+  const [section, setSection] = useState<'compiler' | 'routines' | 'catalogue' | 'environment' | 'runtime_compat'>('compiler');
 
   // UOIC Compiler & Mode A state
   const [intentText, setIntentText] = useState('inspect host telemetry');
@@ -47,6 +51,7 @@ export function OperationalIntelligencePanel() {
   const [preferredManufacturer, setPreferredManufacturer] = useState('');
   const [compiledIr, setCompiledIr] = useState<any | null>(null);
   const [singleResult, setSingleResult] = useState<any | null>(null);
+  const [benchmarkResult, setBenchmarkResult] = useState<any | null>(null);
 
   // Mode B Routine Builder state
   const [routineName, setRoutineName] = useState('');
@@ -117,6 +122,41 @@ export function OperationalIntelligencePanel() {
       setNotice({
         kind: res.execution?.succeeded ? 'ok' : 'err',
         text: res.execution?.summary ?? 'Mode A execution finished.',
+      });
+      await loadOverview();
+    } catch (err) {
+      setNotice({ kind: 'err', text: (err as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRunBenchmarks = async () => {
+    setBusy('benchmarks');
+    setNotice(null);
+    try {
+      const report = await soscApi.runOperationsBenchmarks(10);
+      setBenchmarkResult(report);
+      setNotice({
+        kind: report.behavioralEquivalenceVerified ? 'ok' : 'err',
+        text: `Live benchmarks completed (${report.iterations} iterations, cache speedup ${report.compilationAndCaching?.cacheSpeedupFactor}x, SSA reduction ${report.ssaOptimization?.instructionReductionPercent}%).`,
+      });
+      await loadOverview();
+    } catch (err) {
+      setNotice({ kind: 'err', text: (err as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleInvalidateCache = async () => {
+    setBusy('invalidate_cache');
+    setNotice(null);
+    try {
+      const res = await soscApi.invalidateOperationsCache('Operator requested Dynablock cache flush');
+      setNotice({
+        kind: 'ok',
+        text: `Invalidated ${res.invalidatedCount ?? 0} cached Dynablock(s).`,
       });
       await loadOverview();
     } catch (err) {
@@ -279,6 +319,29 @@ export function OperationalIntelligencePanel() {
             </div>
           </div>
         </div>
+
+        {/* Six-state capability lifecycle legend */}
+        <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-600">
+          <span className="font-medium text-slate-700">Capability Lifecycle States:</span>
+          <span>
+            <strong className="text-amber-700 font-mono">DECLARED</strong> (catalogue only, non-executable)
+          </span>
+          <span>
+            <strong className="text-amber-700 font-mono">DISCOVERED</strong> (seen, unverified)
+          </span>
+          <span>
+            <strong className="text-emerald-700 font-mono">AVAILABLE</strong> (reachable)
+          </span>
+          <span>
+            <strong className="text-emerald-700 font-mono">VERIFIED</strong> (live-checked)
+          </span>
+          <span>
+            <strong className="text-emerald-700 font-mono">AUTHORISED</strong> (verified + permitted)
+          </span>
+          <span>
+            <strong className="text-red-700 font-mono">UNAVAILABLE</strong> (blocked/offline)
+          </span>
+        </div>
       </div>
 
       {notice ? (
@@ -301,6 +364,7 @@ export function OperationalIntelligencePanel() {
             { id: 'routines', label: `Mode B Routines (${routines.length})` },
             { id: 'catalogue', label: `Two-Layer Catalogue (${layerA.length} / ${layerB.length})` },
             { id: 'environment', label: 'UECL Compatibility & Tiers 1–5' },
+            { id: 'runtime_compat', label: 'FEX/Box64 Runtime & Benchmarks' },
           ] as const
         ).map((tab) => (
           <button
@@ -431,7 +495,73 @@ export function OperationalIntelligencePanel() {
                     <span className="text-slate-500">Provenance:</span>{' '}
                     <span className="font-mono text-slate-800">{compiledIr.selectedTarget?.provenanceLevel}</span>
                   </div>
+                  {compiledIr.translationBackend ? (
+                    <div>
+                      <span className="text-slate-500">Backend:</span>{' '}
+                      <span className="font-mono text-slate-800">
+                        {compiledIr.translationBackend.selectedBackendId} ({compiledIr.translationBackend.executionPathwayMode})
+                      </span>
+                    </div>
+                  ) : null}
+                  {compiledIr.ssaProgram ? (
+                    <div>
+                      <span className="text-slate-500">UOIC-SSA v{compiledIr.ssaProgram.ssaVersion}:</span>{' '}
+                      <span className="font-mono text-slate-800">
+                        {compiledIr.ssaProgram.totalInstructionsBeforeOpt} -&gt; {compiledIr.ssaProgram.totalInstructionsAfterOpt} ops ·{' '}
+                        {compiledIr.ssaProgram.primaryDomain} ·{' '}
+                        {compiledIr.ssaValidation?.valid ? 'SSA VALID' : 'SSA INVALID'}
+                      </span>
+                    </div>
+                  ) : null}
+                  <div>
+                    <span className="text-slate-500">Authority / Approval:</span>{' '}
+                    <span className="font-mono text-slate-800">
+                      {compiledIr.executionPathway?.requiredAuthority} ·{' '}
+                      {compiledIr.executionPathway?.requiresExplicitApproval ? 'Approval Required' : 'Standard'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Auth Gate (SDIM/DACP):</span>{' '}
+                    <span className={compiledIr.authorizationCheck?.authorized ? 'text-emerald-700 font-medium' : 'text-red-700 font-medium'}>
+                      {compiledIr.authorizationCheck?.authorized ? 'AUTHORIZED' : 'DENIED'} (SDIM:{' '}
+                      {compiledIr.authorizationCheck?.sdimLifecycleState ?? 'n/a'})
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">URAL Preview:</span>{' '}
+                    <span className="font-mono text-slate-800">
+                      {compiledIr.resourceArbitrationPreview?.advisoryPolicy ?? 'serialized'} ·{' '}
+                      {compiledIr.resourceArbitrationPreview?.activeLeaseCount ?? 0} active lease(s)
+                      {compiledIr.resourceArbitrationPreview?.currentlyFenced ? ' · FENCED' : ''}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">IR Seal (SHA-256):</span>{' '}
+                    <span className="font-mono text-slate-700" title={compiledIr.irIntegritySha256}>
+                      {compiledIr.irIntegritySha256 ? `${String(compiledIr.irIntegritySha256).slice(0, 16)}…` : 'unsealed'}
+                    </span>
+                  </div>
                 </div>
+
+                {compiledIr.alternativePathways?.length > 0 ? (
+                  <div className="bg-slate-50 border border-slate-200 rounded p-2 space-y-1">
+                    <div className="font-medium text-slate-700">
+                      Alternative Pathways ({compiledIr.alternativePathways.length})
+                    </div>
+                    <div className="space-y-0.5 text-[11px]">
+                      {compiledIr.alternativePathways.slice(0, 4).map((alt: any) => (
+                        <div key={alt.implementationId} className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-slate-800 truncate">
+                            {alt.implementationId} (Tier {alt.integrationTier})
+                          </span>
+                          <span className={`font-mono ${stateTone(alt.capabilityState)}`}>
+                            {alt.capabilityState}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
 
                 {compiledIr.blockingReasons?.length > 0 ? (
                   <div className="text-red-700 bg-red-50 border border-red-200 rounded p-2">
@@ -444,15 +574,29 @@ export function OperationalIntelligencePanel() {
                   </div>
                 ) : null}
 
+                <details className="border border-slate-200 rounded">
+                  <summary className="px-2.5 py-1.5 text-[11px] font-medium text-slate-700 cursor-pointer bg-slate-50">
+                    Inspect Full Compiled UOIC-IR v{compiledIr.irVersion} JSON
+                  </summary>
+                  <pre className="p-2 text-[11px] font-mono overflow-x-auto max-h-48 bg-white">
+                    {JSON.stringify(compiledIr, null, 2)}
+                  </pre>
+                </details>
+
                 {singleResult ? (
                   <div className="border-t border-slate-200 pt-2 space-y-1.5">
                     <div className="flex items-center justify-between">
                       <span className="font-semibold text-slate-900">Mode A Verification Result</span>
                       <span className={`font-mono font-medium ${stateTone(singleResult.status)}`}>
-                        {singleResult.status} · {singleResult.durationMs}ms
+                        {singleResult.status} · {singleResult.durationMs}ms · {singleResult.verification?.provenanceLevel}
                       </span>
                     </div>
                     <div className="text-slate-700">{singleResult.verification?.summary}</div>
+                    {singleResult.verification?.provenanceLevel === 'simulated' ? (
+                      <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                        Host-compiled / simulated evidence only — no live physical target hardware exchange verified.
+                      </div>
+                    ) : null}
                     <div className="font-mono text-[11px] text-slate-500 truncate">
                       SHA-256: {singleResult.verification?.outputDigestSha256}
                     </div>
@@ -681,21 +825,50 @@ export function OperationalIntelligencePanel() {
 
           {history.length > 0 ? (
             <div className="bg-white border border-slate-200 rounded-md overflow-hidden">
-              <div className="px-4 py-2.5 border-b border-slate-200 text-xs font-semibold text-slate-900">
-                Recent Routine Runs
+              <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-900">
+                  Routine Execution History, Failures &amp; Verification ({history.length})
+                </span>
+                <span className="text-[11px] text-slate-500">Showing latest 15 runs</span>
               </div>
-              <div className="divide-y divide-slate-100 text-xs">
-                {history.slice(0, 10).map((h) => (
-                  <div key={h.runId} className="px-4 py-2 flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <span className="font-mono text-slate-500 mr-2">#{h.runNumber}</span>
-                      <span className="text-slate-900">{h.summary}</span>
-                    </div>
-                    <span className={`font-mono ${stateTone(h.status)}`}>
-                      {h.status} · {h.durationMs}ms
-                    </span>
-                  </div>
-                ))}
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <tr>
+                      <th className="px-3 py-2 font-medium">Run</th>
+                      <th className="px-3 py-2 font-medium">Trigger</th>
+                      <th className="px-3 py-2 font-medium">Status</th>
+                      <th className="px-3 py-2 font-medium">Steps / Verified</th>
+                      <th className="px-3 py-2 font-medium">Duration</th>
+                      <th className="px-3 py-2 font-medium">Summary / Recovery</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {history.slice(0, 15).map((h) => {
+                      const steps: any[] = h.stepResults ?? [];
+                      const verifiedCount = steps.filter((s) => s.verified).length;
+                      const firstErr = steps.find((s) => s.errorCode)?.errorCode;
+                      return (
+                        <tr key={h.runId} className="hover:bg-slate-50">
+                          <td className="px-3 py-2 font-mono text-slate-600 whitespace-nowrap">
+                            #{h.runNumber} · {String(h.routineId).slice(-6)}
+                          </td>
+                          <td className="px-3 py-2 font-mono text-slate-600">{h.triggerReason}</td>
+                          <td className={`px-3 py-2 font-mono font-medium whitespace-nowrap ${stateTone(h.status)}`}>
+                            {h.status}
+                          </td>
+                          <td className="px-3 py-2 tabular-nums text-slate-700 whitespace-nowrap">
+                            {verifiedCount}/{steps.length} verified{firstErr ? ` (${firstErr})` : ''}
+                          </td>
+                          <td className="px-3 py-2 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                            {h.durationMs}ms
+                          </td>
+                          <td className="px-3 py-2 text-slate-700">{h.summary}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
             </div>
           ) : null}
@@ -725,6 +898,7 @@ export function OperationalIntelligencePanel() {
                   <th className="px-3 py-2 font-medium">Layer B Manufacturer</th>
                   <th className="px-3 py-2 font-medium">Method</th>
                   <th className="px-3 py-2 font-medium">Tier</th>
+                  <th className="px-3 py-2 font-medium">Authority &amp; Permissions</th>
                   <th className="px-3 py-2 font-medium">Compatibility</th>
                   <th className="px-3 py-2 font-medium">Provenance</th>
                 </tr>
@@ -736,6 +910,12 @@ export function OperationalIntelligencePanel() {
                     <td className="px-3 py-2 text-slate-800">{impl.manufacturerName}</td>
                     <td className="px-3 py-2 font-mono text-slate-600">{impl.executionMethod}</td>
                     <td className="px-3 py-2 tabular-nums text-slate-700">Tier {impl.integrationTier}</td>
+                    <td className="px-3 py-2 font-mono text-[11px] text-slate-600">
+                      <div>{impl.requiredAuthority}</div>
+                      {impl.requiredPermissions?.length > 0 ? (
+                        <div className="text-slate-500">{impl.requiredPermissions.join(', ')}</div>
+                      ) : null}
+                    </td>
                     <td className={`px-3 py-2 font-medium ${stateTone(impl.compatibilityStatus)}`}>
                       {impl.compatibilityStatus}
                     </td>
@@ -789,6 +969,218 @@ export function OperationalIntelligencePanel() {
                   </div>
                 </div>
               ))}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* SECTION 5: FEX-Emu & Box64 Runtime Architecture, Cache, Bridges, Profiles & Live Benchmarks */}
+      {section === 'runtime_compat' ? (
+        <div className="space-y-4">
+          <div className="bg-white border border-slate-200 rounded-md p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Multi-Domain Translation Backends, Dynablock Cache &amp; Live Benchmarks
+                </h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Clean-room FEX-Emu SSA IR (v{overview?.versions?.uoicSsa ?? '1.0.0'}) + Box64 Dynablock caching,
+                  native forwarding bridges, hierarchical compatibility profiles, and live host CPU ISA detection.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void handleInvalidateCache()}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Invalidate Dynablock Cache
+                </button>
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void handleRunBenchmarks()}
+                  className="px-3 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:opacity-50"
+                >
+                  {busy === 'benchmarks' ? 'Running Benchmarks…' : 'Run Live Benchmarks'}
+                </button>
+              </div>
+            </div>
+
+            {/* Cache + Host CPU summary strip */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-200 text-xs tabular-nums">
+              <div>
+                <div className="text-slate-500">Dynablocks Cached</div>
+                <div className="font-semibold text-slate-900">
+                  {overview?.translationCache?.stats?.entryCount ?? 0} / {overview?.translationCache?.stats?.maxEntries ?? 256}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Cache Hit Rate</div>
+                <div className="font-semibold text-slate-900">
+                  {Math.round((overview?.translationCache?.stats?.hitRate ?? 0) * 100)}% (
+                  {overview?.translationCache?.stats?.hits ?? 0}H / {overview?.translationCache?.stats?.misses ?? 0}M)
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Host ISA / Vector Width</div>
+                <div className="font-mono font-semibold text-slate-900">
+                  {overview?.hostCpuFeatures?.hostArch ?? 'x64'} · {overview?.hostCpuFeatures?.vectorWidthBits ?? 128}-bit
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Native Bridges Live</div>
+                <div className="font-semibold text-emerald-700">
+                  {summary?.nativeBridgesAvailableCount ?? 0} / {(overview?.nativeBridges ?? []).length}
+                </div>
+              </div>
+            </div>
+
+            {benchmarkResult ? (
+              <div className="bg-slate-50 border border-slate-200 rounded-md p-3 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-900">
+                    Measured Host Benchmark Results ({benchmarkResult.iterations} iterations · {benchmarkResult.hostArch})
+                  </span>
+                  <span
+                    className={`font-mono font-medium ${
+                      benchmarkResult.behavioralEquivalenceVerified ? 'text-emerald-700' : 'text-red-700'
+                    }`}
+                  >
+                    {benchmarkResult.behavioralEquivalenceVerified
+                      ? 'BEHAVIORAL EQUIVALENCE VERIFIED (SHA-256 MATCH)'
+                      : 'EQUIVALENCE MISMATCH'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 tabular-nums">
+                  <div>
+                    <span className="text-slate-500">Cold vs Warm Cache:</span>{' '}
+                    <span className="font-mono text-slate-900">
+                      {benchmarkResult.compilationAndCaching?.coldCompileAvgMs}ms -&gt;{' '}
+                      {benchmarkResult.compilationAndCaching?.warmCacheLookupAvgMs}ms (
+                      {benchmarkResult.compilationAndCaching?.cacheSpeedupFactor}x)
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">SSA Optimization:</span>{' '}
+                    <span className="font-mono text-slate-900">
+                      {benchmarkResult.ssaOptimization?.unoptimizedInstructionCount} -&gt;{' '}
+                      {benchmarkResult.ssaOptimization?.optimizedInstructionCount} ops (
+                      -{benchmarkResult.ssaOptimization?.instructionReductionPercent}%)
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Heap Delta:</span>{' '}
+                    <span className="font-mono text-slate-900">
+                      {Math.round((benchmarkResult.memoryDeltaBytes ?? 0) / 1024)} KB
+                    </span>
+                  </div>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-[11px] font-mono">
+                    <thead className="text-slate-500 border-b border-slate-200">
+                      <tr>
+                        <th className="py-1 pr-3">Backend</th>
+                        <th className="py-1 pr-3">Avg Latency</th>
+                        <th className="py-1 pr-3">Status</th>
+                        <th className="py-1">Output SHA-256</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {(benchmarkResult.backendComparison ?? []).map((b: any) => (
+                        <tr key={b.backendId}>
+                          <td className="py-1 pr-3 text-slate-900">{b.backendId}</td>
+                          <td className="py-1 pr-3 text-slate-700">{b.avgLatencyMs} ms</td>
+                          <td className={`py-1 pr-3 ${b.succeeded ? 'text-emerald-700' : 'text-red-700'}`}>
+                            {b.succeeded ? 'OK' : 'FAIL'}
+                          </td>
+                          <td className="py-1 text-slate-600">{String(b.outputDigestSha256 ?? '').slice(0, 24)}…</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <p className="text-[11px] text-slate-600">{benchmarkResult.honestScopeNote}</p>
+              </div>
+            ) : null}
+          </div>
+
+          {/* Pluggable Translation Backends & Native Bridges */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="bg-white border border-slate-200 rounded-md overflow-hidden">
+              <div className="px-4 py-2.5 border-b border-slate-200 text-xs font-semibold text-slate-900">
+                Pluggable Translation Backends ({(overview?.translationBackends ?? []).length})
+              </div>
+              <div className="divide-y divide-slate-100 text-xs">
+                {(overview?.translationBackends ?? []).map((b: any) => (
+                  <div key={b.backendId} className="px-4 py-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-semibold text-slate-900">{b.backendId}</span>
+                      <span className="text-[11px] font-mono text-slate-500">
+                        {b.inspiration} · {b.compilationStrategy}
+                      </span>
+                    </div>
+                    <p className="text-slate-600 mt-0.5">{b.description}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-md overflow-hidden">
+              <div className="px-4 py-2.5 border-b border-slate-200 text-xs font-semibold text-slate-900">
+                Native Forwarding &amp; Guest-to-Host Bridges ({(overview?.nativeBridges ?? []).length})
+              </div>
+              <div className="divide-y divide-slate-100 text-xs">
+                {(overview?.nativeBridges ?? []).map((br: any) => (
+                  <div key={br.bridgeId} className="px-4 py-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-semibold text-slate-900">{br.bridgeId}</span>
+                      <span
+                        className={`font-mono text-[11px] font-medium ${
+                          br.availableOnLiveHost ? 'text-emerald-700' : 'text-amber-700'
+                        }`}
+                      >
+                        {br.availableOnLiveHost ? `LIVE (${br.invocationCount} calls)` : 'UNAVAILABLE ON HOST'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-600 mt-0.5">
+                      {br.domain} · {br.abiBoundary}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Hierarchical Compatibility Profiles */}
+          <div className="bg-white border border-slate-200 rounded-md overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-slate-200 text-xs font-semibold text-slate-900">
+              Runtime Compatibility Profiles (Global &lt; Architecture &lt; Target &lt; Operation)
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">Profile ID</th>
+                    <th className="px-3 py-2 font-medium">Scope</th>
+                    <th className="px-3 py-2 font-medium">Match Pattern</th>
+                    <th className="px-3 py-2 font-medium">Settings</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {(overview?.compatibilityProfiles ?? []).map((p: any) => (
+                    <tr key={p.profileId}>
+                      <td className="px-3 py-2 font-mono text-slate-900">{p.profileId}</td>
+                      <td className="px-3 py-2 font-mono text-slate-700">{p.scope}</td>
+                      <td className="px-3 py-2 font-mono text-slate-700">{p.matchPattern}</td>
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-600">
+                        {JSON.stringify(p.settings)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           </div>
         </div>

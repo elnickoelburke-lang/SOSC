@@ -15,6 +15,14 @@ import type { IndustrialProtocolId } from '../upf/industrial-protocols.js';
 import type { WindowsHostAgentManager } from '../windows/windows-host-agent.js';
 import { UniversalOperationCatalogue } from './catalogue.js';
 import {
+  CompatibilityProfileManager,
+  inspectHostCpuFeatures,
+  mapNodeArchToSupported,
+  NativeBridgeRegistry,
+  TranslationBlockCache,
+} from './runtime-compat.js';
+import { TranslationBackendRegistry } from './translation-backends.js';
+import {
   HardwareProvenanceLevel,
   ProgressiveIntegrationTier,
   SupportedCpuArch,
@@ -26,7 +34,85 @@ import {
   UeclVerificationOutcome,
   UoicCompiledIR,
 } from './types.js';
-import { UniversalOperationCompiler } from './uoic-compiler.js';
+import { ORCHESTRATOR_SYSTEM_ID } from '../orchestration/types.js';
+import { getPrivilegeRank, UniversalOperationCompiler } from './uoic-compiler.js';
+
+class UeclControlError extends Error {
+  constructor(
+    public readonly code: 'EXECUTION_TIMEOUT' | 'EXECUTION_CANCELLED',
+    message: string
+  ) {
+    super(message);
+    this.name = 'UeclControlError';
+  }
+}
+
+async function runWithTimeoutAndAbort<T>(
+  fn: () => Promise<T>,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<T> {
+  if (signal?.aborted) {
+    throw new UeclControlError(
+      'EXECUTION_CANCELLED',
+      `Execution cancelled before dispatch: ${String(signal.reason ?? 'abort signal active')}.`
+    );
+  }
+  const effectiveTimeoutMs = Math.max(1, Math.floor(timeoutMs));
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(
+        new UeclControlError(
+          'EXECUTION_TIMEOUT',
+          `UECL execution exceeded timeout ceiling of ${effectiveTimeoutMs}ms.`
+        )
+      );
+    }, effectiveTimeoutMs);
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(
+        new UeclControlError(
+          'EXECUTION_CANCELLED',
+          `UECL execution cancelled via AbortSignal: ${String(signal?.reason ?? 'aborted')}.`
+        )
+      );
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    Promise.resolve()
+      .then(fn)
+      .then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(res);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      );
+  });
+}
 
 function detectHostOs(): SupportedPlatformOs {
   if (process.platform === 'linux') return 'linux';
@@ -36,10 +122,7 @@ function detectHostOs(): SupportedPlatformOs {
 }
 
 function detectHostArch(): SupportedCpuArch {
-  if (process.arch === 'x64') return 'x64';
-  if (process.arch === 'arm64') return 'arm64';
-  if (process.arch === 'arm') return 'arm32';
-  return 'any';
+  return mapNodeArchToSupported(process.arch);
 }
 
 function computeDigest(value: unknown): string {
@@ -75,6 +158,10 @@ function getNestedField(obj: Record<string, unknown>, path: string): unknown {
  */
 export class UniversalExecutionCompatibilityLayer {
   readonly specVersion = UECL_SPEC_VERSION;
+  readonly backends: TranslationBackendRegistry;
+  readonly cache: TranslationBlockCache;
+  readonly nativeBridges: NativeBridgeRegistry;
+  readonly profiles: CompatibilityProfileManager;
 
   constructor(
     private readonly deps: {
@@ -92,8 +179,17 @@ export class UniversalExecutionCompatibilityLayer {
       nodeIdentity: UniversalNodeIdentityManager;
       dacp?: DacpNodeEngine;
       windowsAgent?: WindowsHostAgentManager;
+      backends?: TranslationBackendRegistry;
+      cache?: TranslationBlockCache;
+      nativeBridges?: NativeBridgeRegistry;
+      profiles?: CompatibilityProfileManager;
     }
-  ) {}
+  ) {
+    this.backends = deps.backends ?? new TranslationBackendRegistry();
+    this.cache = deps.cache ?? new TranslationBlockCache();
+    this.nativeBridges = deps.nativeBridges ?? new NativeBridgeRegistry();
+    this.profiles = deps.profiles ?? new CompatibilityProfileManager();
+  }
 
   /**
    * Builds a live, evidence-backed compatibility and progressive integration profile
@@ -261,6 +357,14 @@ export class UniversalExecutionCompatibilityLayer {
           : 'discovered'
       : 'physically_available';
 
+    const hostCpuFeatures = inspectHostCpuFeatures();
+    if (!udcrDevice && hostCpuFeatures.detectedIsaExtensions.length > 0) {
+      hardwareCapabilities.push(
+        `isa_vector_bits:${hostCpuFeatures.vectorWidthBits}`,
+        `hw_crypto_accel:${hostCpuFeatures.hasHardwareCryptoAccel}`
+      );
+    }
+
     return {
       inspectedAt,
       targetId: udcrDevice?.deviceId ?? registeredSys?.systemId ?? this.deps.nodeIdentity.getNodeId(),
@@ -281,6 +385,7 @@ export class UniversalExecutionCompatibilityLayer {
       unavailablePrivilegePathways: unavailablePathways,
       progressiveIntegrationTiers,
       provenanceLevel,
+      hostCpuFeatures,
     };
   }
 
@@ -391,7 +496,16 @@ export class UniversalExecutionCompatibilityLayer {
       );
     }
 
-    // 3. Enforce compiled executability and explicit operator approval boundary
+    // 3. Cooperative cancellation check before touching leases or subsystems
+    if (options.signal?.aborted) {
+      return makeFailResult(
+        'cancelled',
+        'EXECUTION_CANCELLED',
+        `Execution cancelled before dispatch: ${String(options.signal.reason ?? 'abort signal active')}.`
+      );
+    }
+
+    // 4. Enforce compiled executability and explicit operator approval boundary
     if (!ir.executable || !ir.selectedImplementation || ir.instructions.length === 0) {
       return makeFailResult(
         'denied',
@@ -411,12 +525,105 @@ export class UniversalExecutionCompatibilityLayer {
     const instruction = ir.instructions[0]!;
     const resourceKey = ir.executionPathway.resourceKey;
 
-    // 4. Execute through existing SoSC subsystems with mandatory URAL arbitration
+    // 4b. Live target device connectivity & physical target lock verification
+    const boundDeviceId = instruction.targetDeviceId ?? ir.selectedTarget.deviceId;
+    const liveUdcrDevice = boundDeviceId ? this.deps.udcr.getDevice(boundDeviceId) : undefined;
+    if (boundDeviceId && (!liveUdcrDevice || !liveUdcrDevice.stageMatrix.connected.verified)) {
+      return makeFailResult(
+        'denied',
+        'TARGET_DEVICE_DISCONNECTED',
+        `Bound target device "${boundDeviceId}" is no longer connected/verified in UDCR.`
+      );
+    }
+
+    if (ir.genericOperation.constraints.requiresPhysicalTargetLock) {
+      const hasVerifiedPhysicalTarget = Boolean(
+        liveUdcrDevice &&
+          liveUdcrDevice.stageMatrix.connected.verified &&
+          (liveUdcrDevice.highestVerifiedStage === 'connected' ||
+            liveUdcrDevice.highestVerifiedStage === 'operational')
+      );
+      if (!hasVerifiedPhysicalTarget) {
+        await this.deps.security.recordAudit({
+          category: 'orchestration',
+          actorId: options.actorId,
+          action: 'uecl_physical_target_lock_denied',
+          targetSystemId: boundDeviceId ?? ir.selectedTarget.systemId,
+          outcome: 'denied',
+          details: { irId: ir.irId, operationKey: ir.genericOperation.operationKey },
+        });
+        return makeFailResult(
+          'denied',
+          'PHYSICAL_TARGET_LOCK_REQUIRED',
+          `Operation "${ir.genericOperation.operationKey}" requires a verified physical target lock on a connected/operational UDCR device.`
+        );
+      }
+    }
+
+    // 4c. Live SecurityEngine permission re-verification for USIC operations (never rely on stale compile-time grants)
+    if (instruction.method === 'usic_bus_operation') {
+      const targetSysId = instruction.targetSystemId ?? ir.selectedImplementation.targetMapping.preferredSystemId;
+      const capId = ir.selectedImplementation.targetMapping.usicCapabilityId;
+      const opId = ir.selectedImplementation.targetMapping.usicOperationId;
+      if (targetSysId && capId) {
+        const sys = this.deps.registry.getSystem(targetSysId);
+        if (!sys || !sys.connected || sys.expired) {
+          return makeFailResult(
+            'denied',
+            'TARGET_SYSTEM_UNAVAILABLE',
+            `Target USIC system "${targetSysId}" is offline or unregistered.`
+          );
+        }
+        const opDef = sys.contract.operations.find((o) => o.operationId === opId && o.capabilityId === capId);
+        const reqScopes = Array.from(
+          new Set([...ir.selectedImplementation.requiredPermissions, ...(opDef?.requiredPermissions ?? [])])
+        );
+        if (reqScopes.length > 0) {
+          const activeGrants = this.deps.security.listGrants().filter((g) => g.status === 'active');
+          const missing = reqScopes.filter(
+            (scope) =>
+              !activeGrants.some(
+                (g) =>
+                  g.subjectSystemId === ORCHESTRATOR_SYSTEM_ID &&
+                  g.targetSystemId === targetSysId &&
+                  g.capabilityId === capId &&
+                  g.scopes.includes(scope)
+              )
+          );
+          if (missing.length > 0) {
+            await this.deps.security.recordAudit({
+              category: 'permission_revocation',
+              actorId: options.actorId,
+              action: 'uecl_live_permission_denied',
+              targetSystemId: targetSysId,
+              outcome: 'denied',
+              details: { irId: ir.irId, capId, missingScopes: missing },
+            });
+            return makeFailResult(
+              'denied',
+              'PERMISSION_DENIED',
+              `Live SecurityEngine verification denied execution: missing active grant(s) [${missing.join(', ')}] on "${targetSysId}".`
+            );
+          }
+        }
+      }
+    }
+
+    // 5. Execute through existing SoSC subsystems with mandatory URAL arbitration, real timeout & AbortSignal enforcement
+    const effectiveTimeoutMs =
+      options.timeoutMsOverride !== undefined
+        ? Math.max(1, Math.min(options.timeoutMsOverride, instruction.timeoutMs))
+        : instruction.timeoutMs;
+    const requiresExclusiveLease = Boolean(
+      ir.genericOperation.constraints.mutatesDeviceState ||
+        ir.genericOperation.constraints.requiresPhysicalTargetLock
+    );
+
     let acquiredLeaseId: string | undefined;
     let uralArbitrated = false;
     let rawOutput: Record<string, unknown> | undefined;
     let provenanceLevel: HardwareProvenanceLevel = ir.selectedTarget.provenanceLevel;
-    let executionError: { code: string; message: string; isContention?: boolean } | undefined;
+    let executionError: { code: string; message: string; isContention?: boolean; isCancelled?: boolean } | undefined;
 
     try {
       if (instruction.method === 'usic_bus_operation') {
@@ -441,22 +648,27 @@ export class UniversalExecutionCompatibilityLayer {
             };
           }
 
-          // Delegate strictly to CentralApplicationBrain (which enforces SDIM, SecurityEngine, SAIE, URAL, Bus & failover)
-          const cabRes = await this.deps.brain.executeCoordinatedOperation({
-            actorId: options.actorId,
-            sourcePath: 'eac',
-            capabilityId: capId,
-            operationId: opId,
-            input: translatedInput,
-            preferredSystemId: instruction.targetSystemId,
-            preferredNodeId: instruction.targetNodeId,
-            resourceKey,
-            priority: ir.normalizedIntent.priority,
-            allowRemote: true,
-            allowFailover: Boolean(options.allowCompatibilityFallback),
-            requireVerified: false,
-            correlationId: options.correlationId,
-          });
+          // Delegate strictly to CentralApplicationBrain under bounded timeout & AbortSignal
+          const cabRes = await runWithTimeoutAndAbort(
+            () =>
+              this.deps.brain.executeCoordinatedOperation({
+                actorId: options.actorId,
+                sourcePath: 'eac',
+                capabilityId: capId,
+                operationId: opId,
+                input: translatedInput,
+                preferredSystemId: instruction.targetSystemId,
+                preferredNodeId: instruction.targetNodeId,
+                resourceKey,
+                priority: ir.normalizedIntent.priority,
+                allowRemote: true,
+                allowFailover: Boolean(options.allowCompatibilityFallback),
+                requireVerified: false,
+                correlationId: options.correlationId,
+              }),
+            effectiveTimeoutMs,
+            options.signal
+          );
           uralArbitrated = true;
           acquiredLeaseId = cabRes.leaseId;
           if (cabRes.succeeded) {
@@ -485,9 +697,9 @@ export class UniversalExecutionCompatibilityLayer {
             ownerSystemId: instruction.targetSystemId ?? instruction.targetDeviceId ?? localNodeId,
             requesterSystemId: options.actorId,
             holderNodeId: localNodeId,
-            mode: ir.genericOperation.constraints.mutatesDeviceState ? 'exclusive' : 'shared',
+            mode: requiresExclusiveLease ? 'exclusive' : 'shared',
             priority: ir.normalizedIntent.priority,
-            ttlSeconds: Math.max(15, Math.ceil(instruction.timeoutMs / 1000) + 15),
+            ttlSeconds: Math.max(15, Math.ceil(effectiveTimeoutMs / 1000) + 15),
             purpose: `UECL execution ${executionId} (${ir.genericOperation.operationKey})`,
             queueIfBusy: false,
           });
@@ -505,8 +717,10 @@ export class UniversalExecutionCompatibilityLayer {
           uralArbitrated = true;
         }
 
-        // Dispatch to the exact native/protocol subsystem
-        if (instruction.method === 'local_host_inspector') {
+        // Dispatch to the exact native/protocol subsystem inside timeout + abort guard
+        await runWithTimeoutAndAbort(
+          async () => {
+            if (instruction.method === 'local_host_inspector') {
           if (
             instruction.actionIdentifier === 'sdim_self_attestation' ||
             ir.genericOperation.operationKey === 'op.security.verify_sdim_identity'
@@ -569,8 +783,8 @@ export class UniversalExecutionCompatibilityLayer {
             provenanceLevel = 'physically_available';
           }
         } else if (instruction.method === 'upf_protocol_frame') {
-          const protoId = (ir.selectedImplementation.targetMapping.upfProtocolId ?? 'modbus_tcp') as IndustrialProtocolId;
-          const frameOp = ir.selectedImplementation.targetMapping.upfFrameOperation ?? instruction.actionIdentifier;
+          const protoId = (ir.selectedImplementation!.targetMapping.upfProtocolId ?? 'modbus_tcp') as IndustrialProtocolId;
+          const frameOp = ir.selectedImplementation!.targetMapping.upfFrameOperation ?? instruction.actionIdentifier;
           const built = this.deps.upf.buildIndustrialCommand({
             protocolId: protoId,
             operation: frameOp,
@@ -586,7 +800,11 @@ export class UniversalExecutionCompatibilityLayer {
             hostCompiledOnly: true,
             note: 'Binary industrial protocol frame compiled and self-decoded via UPF; live PLC wire exchange requires a reachable industrial endpoint.',
           };
-          provenanceLevel = options.simulatedHardwareMode ? 'simulated' : 'physically_available';
+          provenanceLevel = liveUdcrDevice
+            ? liveUdcrDevice.highestVerifiedStage === 'operational'
+              ? 'hardware_verified'
+              : 'physically_available'
+            : 'simulated';
         } else if (instruction.method === 'privilege_pathway_command') {
           const udcrDev = instruction.targetDeviceId
             ? this.deps.udcr.getDevice(instruction.targetDeviceId)
@@ -641,35 +859,70 @@ export class UniversalExecutionCompatibilityLayer {
             message: `Execution method "${instruction.method}" requires an active verified physical hardware bridge.`,
           };
         }
+          },
+          effectiveTimeoutMs,
+          options.signal
+        );
       }
     } catch (err) {
-      executionError = {
-        code: 'UECL_DISPATCH_EXCEPTION',
-        message: (err as Error).message,
-      };
+      if (err instanceof UeclControlError) {
+        executionError = {
+          code: err.code,
+          message: err.message,
+          isCancelled: err.code === 'EXECUTION_CANCELLED',
+        };
+      } else {
+        executionError = {
+          code: 'UECL_DISPATCH_EXCEPTION',
+          message: (err as Error).message,
+        };
+      }
     } finally {
-      // Release lease acquired directly by UECL (CAB releases its own lease)
+      // Always release lease acquired directly by UECL (even on failure, timeout, or cancellation)
       if (acquiredLeaseId && instruction.method !== 'usic_bus_operation') {
         try {
           await this.deps.arbitrator.releaseLeaseWithPromotion(acquiredLeaseId, {
             actorSystemId: options.actorId,
           });
         } catch {
-          // Best-effort cleanup if already reclaimed by revocation interrupt
+          // Best-effort cleanup if already reclaimed by revocation/disconnect interrupt
         }
       }
     }
 
-    // 5. Non-escalating compatibility fallback (only if explicitly permitted and not blocked by contention/revocation)
+    // 6. Strict non-escalating compatibility fallback:
+    //    - Never allowed on contention, revocation, auth denial, timeout, cancellation, or target lock failure.
+    //    - Never elevates integrationTier or privilege rank.
+    //    - Never silently switches targetDeviceId or bypasses authorization.
+    const NON_FALLBACK_CODES = new Set([
+      'URAL_RESOURCE_CONTENTION',
+      'PERMISSION_DENIED',
+      'SDIM_REVOKED',
+      'DACP_AUTHORITY_REVOKED',
+      'EXPLICIT_APPROVAL_REQUIRED',
+      'PHYSICAL_TARGET_LOCK_REQUIRED',
+      'EXECUTION_TIMEOUT',
+      'EXECUTION_CANCELLED',
+      'TARGET_DEVICE_DISCONNECTED',
+      'INVALID_UOIC_IR',
+    ]);
     if (
       executionError &&
       !executionError.isContention &&
+      !executionError.isCancelled &&
+      !NON_FALLBACK_CODES.has(executionError.code) &&
       options.allowCompatibilityFallback &&
       ir.alternativePathways.length > 0
     ) {
-      const candidateFallback = ir.alternativePathways.find(
-        (alt) => alt.availableNow && alt.integrationTier <= ir.executionPathway.integrationTier
-      );
+      const primaryPrivRank = getPrivilegeRank(ir.executionPathway.requiredAuthority);
+      const candidateFallback = ir.alternativePathways.find((alt) => {
+        if (!alt.availableNow) return false;
+        if (alt.integrationTier > ir.executionPathway.integrationTier) return false;
+        const impl = this.deps.catalogue.getManufacturerImplementation(alt.implementationId);
+        if (!impl) return false;
+        if (getPrivilegeRank(impl.requiredAuthority) > primaryPrivRank) return false;
+        return true;
+      });
       if (candidateFallback) {
         const altImpl = this.deps.catalogue.getManufacturerImplementation(candidateFallback.implementationId);
         if (altImpl) {
@@ -684,7 +937,17 @@ export class UniversalExecutionCompatibilityLayer {
             preferredPlatform: altImpl.supportedOs[0],
             allowFallbackPathways: false,
           });
-          if (fallbackIr.executable) {
+          const samePhysicalTarget =
+            (fallbackIr.selectedTarget.deviceId ?? null) === (ir.selectedTarget.deviceId ?? null);
+          const noPrivilegeEscalation =
+            getPrivilegeRank(fallbackIr.executionPathway.requiredAuthority) <= primaryPrivRank &&
+            fallbackIr.executionPathway.integrationTier <= ir.executionPathway.integrationTier;
+          if (
+            fallbackIr.executable &&
+            fallbackIr.authorizationCheck.authorized &&
+            samePhysicalTarget &&
+            noPrivilegeEscalation
+          ) {
             const fbRes = await this.executeCompiledIR(fallbackIr, {
               ...options,
               allowCompatibilityFallback: false,
@@ -700,9 +963,11 @@ export class UniversalExecutionCompatibilityLayer {
     }
 
     if (executionError) {
-      const status: UeclExecutionResult['status'] = executionError.isContention
-        ? 'blocked_resource_contention'
-        : 'failed';
+      const status: UeclExecutionResult['status'] = executionError.isCancelled
+        ? 'cancelled'
+        : executionError.isContention
+          ? 'blocked_resource_contention'
+          : 'failed';
       await this.deps.security.recordAudit({
         category: 'orchestration',
         actorId: options.actorId,
@@ -770,6 +1035,36 @@ export class UniversalExecutionCompatibilityLayer {
       contentionOccurred: false,
     });
 
+    // Track native forwarding bridges invoked during this execution (FEX ThunkLibs + Box64 wrappedlibs telemetry)
+    const nativeBridgesInvoked: string[] = [];
+    if (instruction.method === 'usic_bus_operation') {
+      nativeBridgesInvoked.push('bridge.usic.connector_forward');
+      this.nativeBridges.recordInvocation('bridge.usic.connector_forward');
+    } else if (instruction.method === 'local_host_inspector') {
+      const bId =
+        ir.genericOperation.operationKey === 'op.security.verify_sdim_identity'
+          ? 'bridge.crypto.sha256_native'
+          : 'bridge.os.host_telemetry_native';
+      nativeBridgesInvoked.push(bId);
+      this.nativeBridges.recordInvocation(bId);
+    } else if (instruction.method === 'upf_protocol_frame') {
+      nativeBridgesInvoked.push('bridge.upf.protocol_codec');
+      this.nativeBridges.recordInvocation('bridge.upf.protocol_codec');
+    }
+    if (!nativeBridgesInvoked.includes('bridge.crypto.sha256_native')) {
+      nativeBridgesInvoked.push('bridge.crypto.sha256_native');
+      this.nativeBridges.recordInvocation('bridge.crypto.sha256_native');
+    }
+
+    const effectiveBackendId =
+      options.preferredBackend && options.preferredBackend !== 'auto'
+        ? options.preferredBackend
+        : ir.translationBackend?.selectedBackendId ?? 'static-ssa-compiler';
+    const effectivePathwayMode =
+      effectiveBackendId === 'safe-interpreter-fallback'
+        ? 'interpreted_fallback'
+        : ir.translationBackend?.executionPathwayMode ?? 'native_forwarded';
+
     return {
       executionId,
       irId: ir.irId,
@@ -796,8 +1091,12 @@ export class UniversalExecutionCompatibilityLayer {
             message: verification.summary,
           },
       summary: verification.verified
-        ? `Executed "${ir.genericOperation.operationKey}" via ${ir.selectedImplementation.manufacturerName} (${instruction.method}) and verified output.`
+        ? `Executed "${ir.genericOperation.operationKey}" via ${ir.selectedImplementation.manufacturerName} (${instruction.method}, backend: ${effectiveBackendId}) and verified output.`
         : verification.summary,
+      translationBackendId: effectiveBackendId,
+      executionPathwayMode: effectivePathwayMode,
+      nativeBridgesInvoked,
+      appliedProfileId: ir.appliedCompatibilityProfile?.resolvedProfileId,
     };
   }
 

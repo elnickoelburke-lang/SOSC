@@ -13,6 +13,13 @@ import type { UniversalNodeIdentityManager } from '../udca/identity.js';
 import type { UniversalProtocolFabric } from '../upf/fabric.js';
 import { UniversalOperationCatalogue } from './catalogue.js';
 import {
+  CompatibilityProfileManager,
+  mapNodeArchToSupported,
+  TranslationBlockCache,
+} from './runtime-compat.js';
+import { buildAndOptimizeSsaProgram, validateSsaProgram } from './ssa-ir.js';
+import { TranslationBackendRegistry } from './translation-backends.js';
+import {
   GenericCapabilityOperationDef,
   ManufacturerImplementationDef,
   NormalizedOperationalIntent,
@@ -36,68 +43,228 @@ function detectHostOs(): SupportedPlatformOs {
 }
 
 function detectHostArch(): SupportedCpuArch {
-  if (process.arch === 'x64') return 'x64';
-  if (process.arch === 'arm64') return 'arm64';
-  if (process.arch === 'arm') return 'arm32';
-  return 'any';
+  return mapNodeArchToSupported(process.arch);
 }
 
-function validateParametersAgainstSchema(
+export const PRIVILEGE_RANK: Record<string, number> = {
+  standard_user_or_app: 0,
+  android_adb_shell: 1,
+  linux_sudo: 2,
+  android_device_owner: 2,
+  android_knox_sdk: 3,
+  android_system_app: 3,
+  android_native_service: 4,
+  linux_root: 5,
+  android_root: 5,
+};
+
+export function getPrivilegeRank(priv: string | undefined): number {
+  if (!priv) return 0;
+  return PRIVILEGE_RANK[priv] ?? 5;
+}
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+function validateSingleValue(
+  val: unknown,
+  field: Omit<OperationParameterField, 'name' | 'required'>,
+  path: string,
+  errors: string[]
+): unknown {
+  if (field.type === 'number') {
+    if (typeof val === 'boolean' || typeof val === 'object' || val === null) {
+      errors.push(`Parameter "${path}" must be a finite number (received ${Array.isArray(val) ? 'array' : typeof val}).`);
+      return val;
+    }
+    if (typeof val === 'string' && !/^\s*-?\d+(\.\d+)?\s*$/.test(val)) {
+      errors.push(`Parameter "${path}" must be a finite number (received malformed string "${val}").`);
+      return val;
+    }
+    const num = typeof val === 'number' ? val : Number(val);
+    if (!Number.isFinite(num)) {
+      errors.push(`Parameter "${path}" must be a finite number.`);
+      return val;
+    }
+    if (field.min !== undefined && num < field.min) {
+      errors.push(`Parameter "${path}" (${num}) is below minimum ${field.min}.`);
+    }
+    if (field.max !== undefined && num > field.max) {
+      errors.push(`Parameter "${path}" (${num}) exceeds maximum ${field.max}.`);
+    }
+    if (field.allowedValues && field.allowedValues.length > 0 && !field.allowedValues.includes(num)) {
+      errors.push(
+        `Parameter "${path}" value "${String(num)}" is not in allowed set [${field.allowedValues.join(', ')}].`
+      );
+    }
+    return num;
+  }
+
+  if (field.type === 'boolean') {
+    if (typeof val === 'boolean') {
+      return val;
+    }
+    if (typeof val === 'string') {
+      const lowered = val.trim().toLowerCase();
+      if (lowered === 'true') return true;
+      if (lowered === 'false') return false;
+      errors.push(
+        `Parameter "${path}" must be a boolean (received malformed string "${val}"; only true/false are accepted).`
+      );
+      return val;
+    }
+    errors.push(`Parameter "${path}" must be a boolean (received ${Array.isArray(val) ? 'array' : typeof val}).`);
+    return val;
+  }
+
+  if (field.type === 'string') {
+    if (typeof val !== 'string') {
+      errors.push(`Parameter "${path}" must be a string (received ${Array.isArray(val) ? 'array' : typeof val}).`);
+      return val;
+    }
+    if (field.minLength !== undefined && val.length < field.minLength) {
+      errors.push(`Parameter "${path}" length (${val.length}) is below minimum length ${field.minLength}.`);
+    }
+    if (field.maxLength !== undefined && val.length > field.maxLength) {
+      errors.push(`Parameter "${path}" length (${val.length}) exceeds maximum length ${field.maxLength}.`);
+    }
+    if (field.allowedValues && field.allowedValues.length > 0 && !field.allowedValues.includes(val)) {
+      errors.push(
+        `Parameter "${path}" value "${val}" is not in allowed set [${field.allowedValues.join(', ')}].`
+      );
+    }
+    return val;
+  }
+
+  if (field.type === 'object') {
+    if (!isPlainObject(val)) {
+      errors.push(`Parameter "${path}" must be a JSON object (received ${Array.isArray(val) ? 'array' : typeof val}).`);
+      return val;
+    }
+    if (field.properties && field.properties.length > 0) {
+      const nested = validateParametersAgainstSchema(
+        val,
+        field.properties,
+        {
+          allowAdditionalProperties: field.allowAdditionalProperties,
+          pathPrefix: `${path}.`,
+        }
+      );
+      errors.push(...nested.errors);
+      return nested.normalized;
+    }
+    if (field.allowAdditionalProperties === false && Object.keys(val).length > 0) {
+      errors.push(`Parameter "${path}" prohibits unexpected properties: [${Object.keys(val).join(', ')}].`);
+    }
+    return { ...val };
+  }
+
+  if (field.type === 'array') {
+    if (!Array.isArray(val)) {
+      errors.push(`Parameter "${path}" must be an array (received ${typeof val}).`);
+      return val;
+    }
+    if (field.minItems !== undefined && val.length < field.minItems) {
+      errors.push(`Parameter "${path}" must contain at least ${field.minItems} item(s) (received ${val.length}).`);
+    }
+    if (field.maxItems !== undefined && val.length > field.maxItems) {
+      errors.push(`Parameter "${path}" must contain at most ${field.maxItems} item(s) (received ${val.length}).`);
+    }
+    if (field.items) {
+      return val.map((item, idx) => validateSingleValue(item, field.items!, `${path}[${idx}]`, errors));
+    }
+    return [...val];
+  }
+
+  return val;
+}
+
+export function validateParametersAgainstSchema(
   params: Record<string, unknown>,
-  schema: OperationParameterField[]
+  schema: OperationParameterField[],
+  options?: { allowAdditionalProperties?: boolean; pathPrefix?: string }
 ): { normalized: Record<string, unknown>; errors: string[] } {
   const normalized: Record<string, unknown> = { ...params };
   const errors: string[] = [];
+  const prefix = options?.pathPrefix ?? '';
+  const declaredNames = new Set(schema.map((f) => f.name));
+
+  if (options?.allowAdditionalProperties === false) {
+    for (const key of Object.keys(params)) {
+      if (!declaredNames.has(key)) {
+        errors.push(`Unexpected parameter "${prefix}${key}" is prohibited by the operation schema.`);
+      }
+    }
+  }
 
   for (const field of schema) {
+    const path = `${prefix}${field.name}`;
     let val = normalized[field.name];
-    if (val === undefined || val === null || val === '') {
+    const isEmptyStringForRequired = field.type !== 'string' && val === '';
+    if (val === undefined || val === null || isEmptyStringForRequired) {
       if (field.defaultValue !== undefined) {
-        val = field.defaultValue;
+        val =
+          typeof field.defaultValue === 'object' && field.defaultValue !== null
+            ? JSON.parse(JSON.stringify(field.defaultValue))
+            : field.defaultValue;
         normalized[field.name] = val;
       } else if (field.required) {
-        errors.push(`Missing required input parameter "${field.name}" (${field.type}).`);
+        errors.push(`Missing required input parameter "${path}" (${field.type}).`);
         continue;
       } else {
         continue;
       }
     }
 
-    if (field.type === 'number') {
-      const num = typeof val === 'number' ? val : Number(val);
-      if (!Number.isFinite(num)) {
-        errors.push(`Parameter "${field.name}" must be a finite number.`);
+    if (field.type === 'string' && val === '' && field.required && (field.minLength === undefined || field.minLength > 0)) {
+      if (field.defaultValue !== undefined) {
+        val = field.defaultValue;
+        normalized[field.name] = val;
+      } else {
+        errors.push(`Missing required input parameter "${path}" (string).`);
         continue;
-      }
-      if (field.min !== undefined && num < field.min) {
-        errors.push(`Parameter "${field.name}" (${num}) is below minimum ${field.min}.`);
-      }
-      if (field.max !== undefined && num > field.max) {
-        errors.push(`Parameter "${field.name}" (${num}) exceeds maximum ${field.max}.`);
-      }
-      normalized[field.name] = num;
-    } else if (field.type === 'boolean') {
-      if (typeof val === 'string') {
-        normalized[field.name] = val.toLowerCase() === 'true';
-      } else if (typeof val !== 'boolean') {
-        errors.push(`Parameter "${field.name}" must be a boolean.`);
-      }
-    } else if (field.type === 'string') {
-      if (typeof val !== 'string') {
-        errors.push(`Parameter "${field.name}" must be a string.`);
       }
     }
 
-    if (field.allowedValues && field.allowedValues.length > 0) {
-      if (!field.allowedValues.includes(normalized[field.name] as string | number)) {
-        errors.push(
-          `Parameter "${field.name}" value "${String(normalized[field.name])}" is not in allowed set [${field.allowedValues.join(', ')}].`
-        );
-      }
-    }
+    normalized[field.name] = validateSingleValue(val, field, path, errors);
   }
 
   return { normalized, errors };
+}
+
+/**
+ * Canonical SHA-256 integrity seal covering all security-critical and execution-relevant fields of a compiled UOIC-IR.
+ * Excludes volatile runtime previews (resourceArbitrationPreview, compatibilityValidation) so cached Dynablocks
+ * remain cryptographically valid when arbitration previews refresh, while any tampering to intent, permissions,
+ * approval requirements, privilege authority, instructions, target, or SSA program is detected immediately.
+ */
+export function computeUoicIrIntegritySha256(ir: UoicCompiledIR): string {
+  const canonicalPayload = {
+    irId: ir.irId,
+    irVersion: ir.irVersion,
+    compiledAt: ir.compiledAt,
+    intentHashSha256: ir.intentHashSha256,
+    normalizedIntent: ir.normalizedIntent,
+    genericOperation: {
+      operationKey: ir.genericOperation?.operationKey,
+      genericCapabilityId: ir.genericOperation?.genericCapabilityId,
+      requiredPrivilege: ir.genericOperation?.requiredPrivilege,
+      riskTier: ir.genericOperation?.riskTier,
+      constraints: ir.genericOperation?.constraints,
+      version: ir.genericOperation?.version,
+    },
+    selectedTarget: ir.selectedTarget,
+    selectedImplementationId: ir.selectedImplementation?.implementationId ?? null,
+    executionPathway: ir.executionPathway,
+    instructions: ir.instructions,
+    authorizationCheck: ir.authorizationCheck,
+    verificationRequirements: ir.verificationRequirements,
+    executable: ir.executable,
+    blockingReasons: ir.blockingReasons,
+    ssaProgramHashSha256: ir.ssaProgram?.programHashSha256 ?? null,
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(canonicalPayload)).digest('hex');
 }
 
 /**
@@ -125,6 +292,9 @@ export class UniversalOperationCompiler {
       brain: CentralApplicationBrain;
       privilegeRouter?: PrivilegeExecutionRouter;
       dacp?: DacpNodeEngine;
+      backends?: TranslationBackendRegistry;
+      profiles?: CompatibilityProfileManager;
+      cache?: TranslationBlockCache;
     }
   ) {}
 
@@ -151,7 +321,9 @@ export class UniversalOperationCompiler {
       }
     } else if (req.intentText?.trim()) {
       const lowered = req.intentText.trim().toLowerCase();
-      const allOps = this.deps.catalogue.listGenericOperations();
+      const allOps = [...this.deps.catalogue.listGenericOperations()].sort((a, b) =>
+        a.operationKey.localeCompare(b.operationKey)
+      );
       // Deterministic scoring across exact key, aliases, title, and token overlap
       let bestScore = 0;
       let bestOp: GenericCapabilityOperationDef | undefined;
@@ -184,10 +356,15 @@ export class UniversalOperationCompiler {
       parseErrors.push('Either operationKey or intentText must be supplied.');
     }
 
-    const rawParams = req.parameters && typeof req.parameters === 'object' ? { ...req.parameters } : {};
+    if (req.parameters !== undefined && !isPlainObject(req.parameters)) {
+      parseErrors.push('Operation parameters must be a plain JSON object.');
+    }
+    const rawParams = isPlainObject(req.parameters) ? { ...req.parameters } : {};
     let normalizedParams = rawParams;
     if (op) {
-      const validated = validateParametersAgainstSchema(rawParams, op.inputSchema);
+      const validated = validateParametersAgainstSchema(rawParams, op.inputSchema, {
+        allowAdditionalProperties: op.allowAdditionalProperties,
+      });
       normalizedParams = validated.normalized;
       parseErrors.push(...validated.errors);
     }
@@ -320,7 +497,9 @@ export class UniversalOperationCompiler {
       evaluatedCandidates.push({ impl, evalResult, score });
     }
 
-    evaluatedCandidates.sort((a, b) => b.score - a.score);
+    evaluatedCandidates.sort(
+      (a, b) => b.score - a.score || a.impl.implementationId.localeCompare(b.impl.implementationId)
+    );
     const chosen = evaluatedCandidates[0];
     const selectedImpl = chosen?.impl;
     const selectedEval = chosen?.evalResult;
@@ -425,15 +604,27 @@ export class UniversalOperationCompiler {
       }
     }
 
+    // Enforce Layer A security floor: Layer B implementations can NEVER downgrade generic privilege requirements
+    let effectiveRequiredAuthority = selectedImpl?.requiredAuthority ?? fallbackOp.requiredPrivilege;
+    if (
+      selectedImpl &&
+      getPrivilegeRank(selectedImpl.requiredAuthority) < getPrivilegeRank(fallbackOp.requiredPrivilege)
+    ) {
+      effectiveRequiredAuthority = fallbackOp.requiredPrivilege;
+      blockingReasons.push(
+        `Security policy violation: Layer B implementation "${selectedImpl.implementationId}" declares privilege "${selectedImpl.requiredAuthority}", below Layer A generic floor "${fallbackOp.requiredPrivilege}".`
+      );
+    }
+
     let selectedPrivilegePathway = undefined;
     let privilegePathwayAuthorized = true;
     if (
       selectedImpl &&
       (selectedImpl.executionMethod === 'privilege_pathway_command' ||
-        selectedImpl.requiredAuthority !== 'standard_user_or_app') &&
+        effectiveRequiredAuthority !== 'standard_user_or_app') &&
       this.deps.privilegeRouter
     ) {
-      const targetPlatform: 'linux' | 'android' = selectedImpl.requiredAuthority.startsWith('android_')
+      const targetPlatform: 'linux' | 'android' = effectiveRequiredAuthority.startsWith('android_')
         ? 'android'
         : 'linux';
       const androidCtx = udcrDevice
@@ -441,7 +632,7 @@ export class UniversalOperationCompiler {
         : undefined;
       const res = await this.deps.privilegeRouter.resolveExecutionPathway({
         actionId: selectedImpl.implementationId,
-        requiredPrivilege: selectedImpl.requiredAuthority,
+        requiredPrivilege: effectiveRequiredAuthority,
         targetPlatform,
         targetDeviceId: udcrDevice?.deviceId,
         androidContext: androidCtx,
@@ -449,7 +640,7 @@ export class UniversalOperationCompiler {
       privilegePathwayAuthorized = res.authorizedPathwayFound;
       selectedPrivilegePathway = res.selectedPathway;
       if (!res.authorizedPathwayFound) {
-        const msg = res.missingPrerequisites[0] ?? `Required authority "${selectedImpl.requiredAuthority}" unavailable.`;
+        const msg = res.missingPrerequisites[0] ?? `Required authority "${effectiveRequiredAuthority}" unavailable.`;
         if (!blockingReasons.includes(msg)) blockingReasons.push(msg);
       }
     }
@@ -593,11 +784,92 @@ export class UniversalOperationCompiler {
       });
     }
 
+    const resolvedProfile =
+      this.deps.profiles?.resolveFor({
+        targetArch: hostArch,
+        targetDeviceId: udcrDevice?.deviceId ?? normalized.targetDeviceId,
+        targetSystemId: brainTargetSystemId ?? normalized.targetSystemId,
+        operationKey: fallbackOp.operationKey,
+      }) ?? new CompatibilityProfileManager().resolveFor({
+        targetArch: hostArch,
+        operationKey: fallbackOp.operationKey,
+      });
+
+    const backendRegistry = this.deps.backends ?? new TranslationBackendRegistry();
+    const translationBackendPlan = backendRegistry.selectBackendPlan({
+      genericOp: fallbackOp,
+      selectedImpl,
+      mode: normalized.mode,
+      profile: resolvedProfile,
+      explicitOverride: req.preferredBackend,
+    });
+
+    // Compute live authorization & constraint scope hash so cached dynablocks never outlive permission, SDIM/DACP, or stricter requirement state
+    const authScopeHash = crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          sdimLifecycleState,
+          dacpRevoked,
+          authorized,
+          missingPermissions,
+          privilegePathwayAuthorized,
+          capabilityState: selectedEval?.state ?? 'DECLARED',
+          requireHardwareVerified: normalized.requireHardwareVerified,
+          blockingCount: blockingReasons.length,
+        })
+      )
+      .digest('hex')
+      .slice(0, 16);
+
+    const dynablockKey = TranslationBlockCache.computeBlockKey({
+      operationKey: fallbackOp.operationKey,
+      implementationId: selectedImpl?.implementationId ?? 'unresolved',
+      backendId: translationBackendPlan.selectedBackendId,
+      targetArch: hostArch,
+      targetDeviceId: udcrDevice?.deviceId,
+      targetSystemId: brainTargetSystemId,
+      profileId: resolvedProfile.resolvedProfileId,
+      profileVersionHash: resolvedProfile.versionHash,
+      actorId: normalized.actorId,
+      parameters: normalized.parameters,
+    });
+
+    const backendDesc = backendRegistry.getBackend(translationBackendPlan.selectedBackendId);
+    const cacheEligible =
+      Boolean(this.deps.cache) &&
+      resolvedProfile.enableDynablockCache &&
+      !req.bypassTranslationCache &&
+      Boolean(backendDesc?.supportsCaching) &&
+      authorized &&
+      !dacpRevoked &&
+      sdimAllowed &&
+      blockingReasons.length === 0;
+
+    if (cacheEligible && this.deps.cache) {
+      const cached = this.deps.cache.get(dynablockKey);
+      if (cached && cached.authScopeHash === authScopeHash && cached.ir.executable) {
+        // Return cached compiled block with fresh non-mutating URAL preview
+        return {
+          ...cached.ir,
+          resourceArbitrationPreview: {
+            resourceKey,
+            currentlyFenced: fenced,
+            currentlyContended: activeLeases.length > 0 && policy?.accessPolicy !== 'shared',
+            activeLeaseCount: activeLeases.length,
+            queuedWaiters: waiters.length,
+            advisoryPolicy: policy?.accessPolicy ?? 'serialized',
+          },
+        };
+      }
+    }
+
     const ir: UoicCompiledIR = {
       irId,
       irVersion: UOIC_IR_VERSION,
       compiledAt,
       intentHashSha256,
+      irIntegritySha256: '',
       normalizedIntent: normalized,
       genericOperation: fallbackOp,
       selectedTarget: {
@@ -629,10 +901,13 @@ export class UniversalOperationCompiler {
         method: selectedImpl?.executionMethod ?? 'none',
         integrationTier: selectedImpl?.integrationTier ?? 1,
         privilegePathway: selectedPrivilegePathway,
-        requiredAuthority: selectedImpl?.requiredAuthority ?? fallbackOp.requiredPrivilege,
+        requiredAuthority: effectiveRequiredAuthority,
         transportProtocol: instructions[0]?.transportProtocol ?? 'none',
         resourceKey,
-        requiresExplicitApproval: fallbackOp.riskTier !== 'standard' || fallbackOp.constraints.mutatesDeviceState,
+        requiresExplicitApproval:
+          fallbackOp.riskTier !== 'standard' ||
+          fallbackOp.constraints.mutatesDeviceState ||
+          Boolean(fallbackOp.constraints.requiresPhysicalTargetLock),
       },
       instructions,
       dependencies: selectedImpl?.requiredDependencies ?? [],
@@ -672,9 +947,32 @@ export class UniversalOperationCompiler {
       },
       executable: false,
       blockingReasons: Array.from(new Set(blockingReasons)),
+      translationBackend: translationBackendPlan,
+      appliedCompatibilityProfile: resolvedProfile,
     };
 
-    ir.compatibilityValidation = this.validateIR(ir);
+    const preExecutable =
+      ir.authorizationCheck.authorized &&
+      ir.blockingReasons.length === 0 &&
+      ir.selectedTarget.capabilityState !== 'DECLARED' &&
+      ir.selectedTarget.capabilityState !== 'DISCOVERED' &&
+      ir.selectedTarget.capabilityState !== 'UNAVAILABLE';
+
+    // FEX-inspired typed SSA IR generation, multi-pass optimization, and independent validation
+    const { program: ssaProgram, validation: ssaValidation } = buildAndOptimizeSsaProgram({
+      intent: normalized,
+      genericOp: fallbackOp,
+      selectedImpl,
+      targetArch: hostArch,
+      resourceKey,
+      executable: preExecutable,
+      blockingReason: ir.blockingReasons[0],
+      profile: resolvedProfile,
+    });
+    ir.ssaProgram = ssaProgram;
+    ir.ssaValidation = ssaValidation;
+
+    ir.compatibilityValidation = this.validateIR(ir, { skipIntegritySealCheck: true });
     if (!ir.compatibilityValidation.valid) {
       ir.blockingReasons = Array.from(
         new Set([...ir.blockingReasons, ...ir.compatibilityValidation.errors])
@@ -683,19 +981,31 @@ export class UniversalOperationCompiler {
 
     ir.executable =
       ir.compatibilityValidation.valid &&
-      ir.authorizationCheck.authorized &&
-      ir.blockingReasons.length === 0 &&
-      ir.selectedTarget.capabilityState !== 'DECLARED' &&
-      ir.selectedTarget.capabilityState !== 'DISCOVERED' &&
-      ir.selectedTarget.capabilityState !== 'UNAVAILABLE';
+      ssaValidation.valid &&
+      preExecutable &&
+      ir.blockingReasons.length === 0;
+
+    // Seal final compiled IR with cryptographic SHA-256 digest
+    ir.irIntegritySha256 = computeUoicIrIntegritySha256(ir);
+
+    if (cacheEligible && ir.executable && this.deps.cache) {
+      this.deps.cache.put({
+        blockKey: dynablockKey,
+        ir,
+        backendId: translationBackendPlan.selectedBackendId,
+        profileId: resolvedProfile.resolvedProfileId,
+        profileVersion: 1,
+        authScopeHash,
+      });
+    }
 
     return ir;
   }
 
   /**
-   * Independently testable UOIC-IR v1.0 structural, version, schema, and compatibility validator.
+   * Independently testable UOIC-IR v1.0 structural, version, schema, security-floor, and cryptographic integrity validator.
    */
-  validateIR(ir: UoicCompiledIR): UoicIRValidationReport {
+  validateIR(ir: UoicCompiledIR, opts?: { skipIntegritySealCheck?: boolean }): UoicIRValidationReport {
     const errors: string[] = [];
     const warnings: string[] = [];
 
@@ -715,9 +1025,68 @@ export class UniversalOperationCompiler {
     if (!ir.irId || !ir.intentHashSha256) {
       errors.push('UOIC-IR missing irId or intentHashSha256.');
     }
-    if (!ir.genericOperation || !this.deps.catalogue.getGenericOperation(ir.genericOperation.operationKey)) {
-      errors.push(`UOIC-IR references unknown Layer A operation "${ir.genericOperation?.operationKey ?? 'missing'}".`);
+
+    // Recompute intent hash to catch post-compile tampering of normalizedIntent
+    if (ir.normalizedIntent && ir.intentHashSha256) {
+      const recomputedIntentHash = crypto
+        .createHash('sha256')
+        .update(JSON.stringify(ir.normalizedIntent))
+        .digest('hex');
+      if (recomputedIntentHash !== ir.intentHashSha256) {
+        errors.push('UOIC-IR intentHashSha256 mismatch — normalizedIntent appears tampered.');
+      }
     }
+
+    // Verify full-IR cryptographic integrity seal unless called internally prior to final sealing
+    if (!opts?.skipIntegritySealCheck) {
+      if (!ir.irIntegritySha256 || typeof ir.irIntegritySha256 !== 'string' || ir.irIntegritySha256.length !== 64) {
+        errors.push('UOIC-IR missing valid irIntegritySha256 cryptographic seal.');
+      } else {
+        const expectedSeal = computeUoicIrIntegritySha256(ir);
+        const actualBuf = Buffer.from(ir.irIntegritySha256, 'utf8');
+        const expectedBuf = Buffer.from(expectedSeal, 'utf8');
+        const sealMatch =
+          actualBuf.length === expectedBuf.length && crypto.timingSafeEqual(actualBuf, expectedBuf);
+        if (!sealMatch) {
+          errors.push('UOIC-IR cryptographic integrity seal mismatch — IR appears manipulated or corrupted.');
+        }
+      }
+    }
+
+    const canonicalGenericOp = ir.genericOperation
+      ? this.deps.catalogue.getGenericOperation(ir.genericOperation.operationKey)
+      : undefined;
+    if (!ir.genericOperation || !canonicalGenericOp) {
+      errors.push(`UOIC-IR references unknown Layer A operation "${ir.genericOperation?.operationKey ?? 'missing'}".`);
+    } else {
+      // Layer A canonical security floor verification (immune to tampering of ir.genericOperation)
+      const expectedExplicitApproval =
+        canonicalGenericOp.riskTier !== 'standard' ||
+        canonicalGenericOp.constraints.mutatesDeviceState ||
+        Boolean(canonicalGenericOp.constraints.requiresPhysicalTargetLock);
+      if (expectedExplicitApproval && !ir.executionPathway?.requiresExplicitApproval) {
+        errors.push(
+          `Security policy violation: operation "${canonicalGenericOp.operationKey}" requires explicit approval, but IR cleared requiresExplicitApproval.`
+        );
+      }
+      if (
+        getPrivilegeRank(ir.executionPathway?.requiredAuthority) <
+        getPrivilegeRank(canonicalGenericOp.requiredPrivilege)
+      ) {
+        errors.push(
+          `Security policy violation: IR requiredAuthority "${ir.executionPathway?.requiredAuthority}" is below Layer A floor "${canonicalGenericOp.requiredPrivilege}".`
+        );
+      }
+      if (
+        canonicalGenericOp.constraints.requiresPhysicalTargetLock &&
+        !ir.genericOperation.constraints?.requiresPhysicalTargetLock
+      ) {
+        errors.push(
+          `Security policy violation: operation "${canonicalGenericOp.operationKey}" mandates physical target lock, which was stripped from IR.`
+        );
+      }
+    }
+
     if (!ir.selectedImplementation) {
       errors.push('UOIC-IR has no resolved Layer B manufacturer-specific implementation.');
     } else {
@@ -732,6 +1101,52 @@ export class UniversalOperationCompiler {
       if (ir.selectedImplementation.operationKey !== ir.genericOperation?.operationKey) {
         errors.push('Layer B implementation operationKey does not match Layer A genericOperation.');
       }
+      if (
+        canonicalGenericOp &&
+        getPrivilegeRank(ir.selectedImplementation.requiredAuthority) <
+          getPrivilegeRank(canonicalGenericOp.requiredPrivilege)
+      ) {
+        errors.push(
+          `Security policy violation: Layer B implementation "${ir.selectedImplementation.implementationId}" cannot downgrade Layer A privilege floor "${canonicalGenericOp.requiredPrivilege}".`
+        );
+      }
+      const canonicalImpl = this.deps.catalogue.getManufacturerImplementation(
+        ir.selectedImplementation.implementationId
+      );
+      if (canonicalImpl) {
+        if (ir.executionPathway && ir.executionPathway.integrationTier < canonicalImpl.integrationTier) {
+          errors.push(
+            `Security policy violation: IR integrationTier (${ir.executionPathway.integrationTier}) tampered below canonical Tier ${canonicalImpl.integrationTier}.`
+          );
+        }
+        if (
+          canonicalImpl.compatibilityStatus === 'unsupported' ||
+          canonicalImpl.compatibilityStatus === 'reference_only'
+        ) {
+          errors.push(
+            `Canonical Layer B implementation "${canonicalImpl.implementationId}" is "${canonicalImpl.compatibilityStatus}" and cannot be promoted.`
+          );
+        }
+      }
+    }
+
+    // Detect tampered executable flag against non-executable lifecycle states or unauthorized checks
+    if (!opts?.skipIntegritySealCheck && ir.executable) {
+      if (!ir.authorizationCheck?.authorized) {
+        errors.push('UOIC-IR marked executable=true despite authorizationCheck.authorized=false.');
+      }
+      if (
+        ir.selectedTarget?.capabilityState === 'DECLARED' ||
+        ir.selectedTarget?.capabilityState === 'DISCOVERED' ||
+        ir.selectedTarget?.capabilityState === 'UNAVAILABLE'
+      ) {
+        errors.push(
+          `UOIC-IR marked executable=true for non-executable capability state "${ir.selectedTarget.capabilityState}".`
+        );
+      }
+      if (Array.isArray(ir.blockingReasons) && ir.blockingReasons.length > 0) {
+        errors.push('UOIC-IR marked executable=true while blockingReasons is non-empty.');
+      }
     }
 
     if (!Array.isArray(ir.instructions) || ir.instructions.length === 0) {
@@ -741,15 +1156,41 @@ export class UniversalOperationCompiler {
         if (!inst.instructionId || !inst.actionIdentifier || inst.timeoutMs <= 0) {
           errors.push(`Instruction "${inst.instructionId || 'unnamed'}" is malformed or has invalid timeout.`);
         }
+        if (canonicalGenericOp && inst.timeoutMs > canonicalGenericOp.constraints.maxExecutionTimeoutMs) {
+          errors.push(
+            `Instruction "${inst.instructionId}" timeoutMs (${inst.timeoutMs}) exceeds Layer A maximum (${canonicalGenericOp.constraints.maxExecutionTimeoutMs}).`
+          );
+        }
       }
     }
 
-    if (ir.selectedImplementation) {
-      const schemaCheck = validateParametersAgainstSchema(
-        ir.normalizedIntent.parameters,
-        ir.selectedImplementation.inputSchema
+    if (canonicalGenericOp && ir.normalizedIntent) {
+      const genericSchemaCheck = validateParametersAgainstSchema(
+        ir.normalizedIntent.parameters ?? {},
+        canonicalGenericOp.inputSchema,
+        { allowAdditionalProperties: canonicalGenericOp.allowAdditionalProperties }
       );
-      errors.push(...schemaCheck.errors);
+      errors.push(...genericSchemaCheck.errors);
+    }
+
+    if (ir.selectedImplementation && ir.normalizedIntent) {
+      const implSchemaCheck = validateParametersAgainstSchema(
+        ir.normalizedIntent.parameters ?? {},
+        ir.selectedImplementation.inputSchema,
+        {
+          allowAdditionalProperties:
+            ir.selectedImplementation.allowAdditionalProperties ??
+            canonicalGenericOp?.allowAdditionalProperties,
+        }
+      );
+      errors.push(...implSchemaCheck.errors);
+    }
+
+    if (ir.ssaProgram) {
+      const ssaCheck = validateSsaProgram(ir.ssaProgram);
+      if (!ssaCheck.valid) {
+        errors.push(...ssaCheck.errors.map((e) => `SSA-IR: ${e}`));
+      }
     }
 
     if (ir.resourceArbitrationPreview?.currentlyContended) {

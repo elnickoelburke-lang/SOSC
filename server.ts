@@ -1,10 +1,12 @@
 import 'dotenv/config';
 import express from 'express';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { FileSystemStorageAdapter, SoSCPlatform } from './src/core/index.js';
 import { createApiRouter } from './src/server/api.js';
+import viteConfigExport from './vite.config.js';
 
 const rawPort = Number(process.env.SOSC_PORT ?? (process.env.NODE_ENV === 'production' ? process.env.PORT : undefined) ?? 3000);
 const PORT = Number.isFinite(rawPort) && rawPort > 0 && rawPort !== 8080 ? rawPort : 3000;
@@ -40,8 +42,19 @@ export async function createAppServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
+    const resolvedViteConfig =
+      typeof viteConfigExport === 'function'
+        ? await viteConfigExport({ command: 'serve', mode: process.env.NODE_ENV || 'development' })
+        : await viteConfigExport;
+    const uidSuffix = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      ...resolvedViteConfig,
+      configFile: false,
+      cacheDir: path.join(os.tmpdir(), `sosc-vite-cache-${uidSuffix}`),
+      server: {
+        ...(resolvedViteConfig?.server ?? {}),
+        middlewareMode: true,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);

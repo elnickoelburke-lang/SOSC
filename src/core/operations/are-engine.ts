@@ -97,6 +97,23 @@ function isWithinOperatingWindow(window: RoutineOperatingWindow | undefined, now
   return hour >= window.startHourUtc || hour < window.endHourUtc;
 }
 
+function sleepInterruptible(delayMs: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, Math.max(1, delayMs));
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
 export interface CreateRoutineRequest {
   name: string;
   description?: string;
@@ -139,6 +156,8 @@ export class AutonomousRoutineEngine {
   private history: RoutineExecutionHistoryEntry[] = [];
   private timers = new Map<string, ReturnType<typeof setInterval>>();
   private activeRunAbortFlags = new Set<string>();
+  private inFlightRuns = new Set<string>();
+  private activeAbortControllers = new Map<string, AbortController>();
 
   constructor(
     private readonly deps: {
@@ -160,11 +179,16 @@ export class AutonomousRoutineEngine {
   async hydrate(): Promise<void> {
     const savedRoutines = await this.storage.list<AutonomousRoutineRecord>(ARE_ROUTINES_NS);
     this.routines.clear();
+    this.inFlightRuns.clear();
+    this.activeAbortControllers.clear();
+    this.activeRunAbortFlags.clear();
     for (const r of savedRoutines) {
       // Recover any routine interrupted mid-run across a crash/restart back to active for safe re-evaluation
       if (r.state === 'running') {
         r.state = 'active';
+        r.updatedAt = new Date().toISOString();
         r.statusNote = 'Recovered from process restart; re-armed for next authorized execution.';
+        await this.persistRoutine(r);
       }
       this.routines.set(r.routineId, r);
       if (r.state === 'active' && r.trigger.kind === 'scheduled_interval' && r.trigger.intervalSeconds) {
@@ -183,6 +207,12 @@ export class AutonomousRoutineEngine {
       clearInterval(timer);
     }
     this.timers.clear();
+    for (const [routineId, controller] of this.activeAbortControllers.entries()) {
+      this.activeRunAbortFlags.add(routineId);
+      controller.abort('ARE engine shutting down');
+    }
+    this.activeAbortControllers.clear();
+    this.inFlightRuns.clear();
   }
 
   /**
@@ -399,6 +429,8 @@ export class AutonomousRoutineEngine {
       throw new Error(`Routine "${routineId}" is permanently revoked.`);
     }
     this.disarmTimer(routineId);
+    this.activeRunAbortFlags.add(routineId);
+    this.activeAbortControllers.get(routineId)?.abort(reason);
     routine.state = 'suspended';
     routine.updatedAt = new Date().toISOString();
     routine.statusNote = reason;
@@ -447,6 +479,7 @@ export class AutonomousRoutineEngine {
     if (!routine) throw new Error(`Routine "${routineId}" not found.`);
 
     this.activeRunAbortFlags.add(routineId);
+    this.activeAbortControllers.get(routineId)?.abort(reason);
     this.disarmTimer(routineId);
     routine.state = 'revoked_terminated';
     routine.revocationReason = reason;
@@ -487,6 +520,7 @@ export class AutonomousRoutineEngine {
       const matchesSystem = routine.boundSystemIds.includes(params.subjectId);
       if (matchesActor || matchesDevice || matchesSystem) {
         this.activeRunAbortFlags.add(routine.routineId);
+        this.activeAbortControllers.get(routine.routineId)?.abort(params.reason);
         this.disarmTimer(routine.routineId);
         routine.state = 'revoked_terminated';
         routine.revocationReason = params.reason;
@@ -498,6 +532,16 @@ export class AutonomousRoutineEngine {
     }
 
     const reclaimed = await this.deps.arbitrator.revokeActorAccess(params.subjectId, params.reason);
+    let extraReclaimed = 0;
+    if (params.deviceId && params.deviceId !== params.subjectId) {
+      const devReclaimed = await this.deps.arbitrator.revokeActorAccess(params.deviceId, params.reason);
+      extraReclaimed = devReclaimed.reclaimedLeases.length;
+    }
+
+    // Fail-closed Dynablock cache invalidation on any revocation interrupt (Box64 + SDIM/DACP safety)
+    this.deps.uecl.cache.invalidateAll(
+      `Revocation interrupt for "${params.subjectId}"${params.deviceId ? ` (device=${params.deviceId})` : ''}: ${params.reason}`
+    );
 
     if (terminatedRoutineIds.length > 0) {
       await this.deps.security.recordAudit({
@@ -509,7 +553,7 @@ export class AutonomousRoutineEngine {
           subjectId: params.subjectId,
           deviceId: params.deviceId,
           terminatedRoutineIds,
-          reclaimedLeaseCount: reclaimed.reclaimedLeases.length,
+          reclaimedLeaseCount: reclaimed.reclaimedLeases.length + extraReclaimed,
           reason: params.reason,
         },
       });
@@ -517,21 +561,29 @@ export class AutonomousRoutineEngine {
 
     return {
       terminatedRoutineIds,
-      reclaimedLeaseCount: reclaimed.reclaimedLeases.length,
+      reclaimedLeaseCount: reclaimed.reclaimedLeases.length + extraReclaimed,
     };
   }
 
   /**
-   * Device disconnect handler: immediately pauses bound routines and disarms timers.
+   * Device disconnect handler: immediately aborts in-flight work, pauses bound routines,
+   * disarms timers, invalidates cached Dynablocks, and reclaims all orphaned URAL leases
+   * owned by or referencing the disconnected device.
    */
   async handleDeviceDisconnect(
     deviceId: string,
     reason = 'Device disconnected from transport.'
-  ): Promise<{ pausedRoutineIds: string[] }> {
+  ): Promise<{ pausedRoutineIds: string[]; reclaimedLeaseCount: number }> {
     // Also propagate disconnection into UDCR if present
     if (this.deps.udcr.getDevice(deviceId)) {
       await this.deps.udcr.markDeviceDisconnected(deviceId, reason);
     }
+
+    // Invalidate any cached Dynablocks bound to the disconnected device
+    this.deps.uecl.cache.invalidateMatching(
+      (entry) => entry.ir.selectedTarget.deviceId === deviceId,
+      `Device "${deviceId}" disconnected: ${reason}`
+    );
 
     const pausedRoutineIds: string[] = [];
     for (const routine of this.routines.values()) {
@@ -540,6 +592,7 @@ export class AutonomousRoutineEngine {
         routine.boundDeviceIds.includes(deviceId)
       ) {
         this.activeRunAbortFlags.add(routine.routineId);
+        this.activeAbortControllers.get(routine.routineId)?.abort(`Device "${deviceId}" disconnected: ${reason}`);
         this.disarmTimer(routine.routineId);
         routine.state = 'paused_device_disconnected';
         routine.lastRevalidationPassed = false;
@@ -550,16 +603,44 @@ export class AutonomousRoutineEngine {
       }
     }
 
+    // Reclaim any URAL leases held by or targeting the disconnected device so no orphaned ownership remains
+    let reclaimedLeaseCount = 0;
+    const actorReclaimed = await this.deps.arbitrator.revokeActorAccess(deviceId, reason);
+    reclaimedLeaseCount += actorReclaimed.reclaimedLeases.length;
+
+    const remainingLeases = this.deps.arbitrator.listLeases(false);
+    for (const lease of remainingLeases) {
+      if (
+        lease.ownerSystemId === deviceId ||
+        lease.holderSystemId === deviceId ||
+        lease.resourceKey === deviceId ||
+        lease.resourceKey.includes(`:${deviceId}:`) ||
+        lease.resourceKey.endsWith(`:${deviceId}`)
+      ) {
+        try {
+          const rel = await this.deps.arbitrator.releaseLeaseWithPromotion(lease.leaseId, {
+            actorSystemId: 'sosc-are-disconnect-reclaim',
+            operatorOverride: true,
+          });
+          if (rel.released) {
+            reclaimedLeaseCount += 1;
+          }
+        } catch {
+          // Lease already released concurrently
+        }
+      }
+    }
+
     await this.deps.security.recordAudit({
       category: 'hybrid_event',
       actorId: 'sosc-are-lifecycle',
       action: 'are_device_disconnected_routines_paused',
       targetSystemId: deviceId,
       outcome: 'recorded',
-      details: { deviceId, pausedRoutineIds, reason },
+      details: { deviceId, pausedRoutineIds, reclaimedLeaseCount, reason },
     });
 
-    return { pausedRoutineIds };
+    return { pausedRoutineIds, reclaimedLeaseCount };
   }
 
   /**
@@ -654,6 +735,7 @@ export class AutonomousRoutineEngine {
 
       routine.lastRevalidationAt = nowIso;
       if (routineErrors.length === 0) {
+        this.activeRunAbortFlags.delete(routine.routineId);
         routine.state = 'active';
         routine.lastRevalidationPassed = true;
         routine.updatedAt = nowIso;
@@ -731,366 +813,439 @@ export class AutonomousRoutineEngine {
     const startedMs = Date.now();
     const startedAt = startedDate.toISOString();
     const runId = `run_${crypto.randomBytes(6).toString('hex')}`;
-    const runNumber = routine.totalRuns + 1;
 
-    const finalizeHistory = async (
-      status: RoutineExecutionHistoryEntry['status'],
-      stepResults: RoutineExecutionHistoryEntry['stepResults'],
-      summary: string
-    ): Promise<RoutineExecutionHistoryEntry> => {
-      const entry: RoutineExecutionHistoryEntry = {
+    // 0. Synchronous concurrency guard (BEFORE any await) to eliminate overlapping runs & duplicate lease races
+    if (this.inFlightRuns.has(routineId)) {
+      const completedAt = new Date().toISOString();
+      const dupEntry: RoutineExecutionHistoryEntry = {
         runId,
         routineId,
-        runNumber,
+        runNumber: routine.totalRuns,
         triggerReason,
         startedAt,
-        completedAt: new Date().toISOString(),
+        completedAt,
         durationMs: Math.max(1, Date.now() - startedMs),
-        status,
-        stepResults,
-        summary,
+        status: 'skipped_concurrent_duplicate',
+        stepResults: [],
+        summary: `Deduplicated concurrent trigger (${triggerReason}): routine "${routine.name}" already has an active run in flight.`,
       };
-      this.history.unshift(entry);
+      this.history.unshift(dupEntry);
       if (this.history.length > 300) this.history = this.history.slice(0, 300);
-      await this.storage.set(ARE_HISTORY_NS, runId, entry);
-      routine.lastRunAt = entry.completedAt;
-      routine.lastRunId = runId;
-      routine.lastRunStatus = status;
-      routine.updatedAt = entry.completedAt;
-      await this.persistRoutine(routine);
-      return entry;
-    };
-
-    // 1. State gate
-    if (routine.state !== 'active') {
-      return finalizeHistory(
-        routine.state === 'revoked_terminated' ? 'revoked_aborted' : 'blocked_revalidation',
-        [],
-        `Routine "${routine.name}" is in state "${routine.state}" and cannot run.`
-      );
+      await this.storage.set(ARE_HISTORY_NS, runId, dupEntry);
+      return dupEntry;
     }
 
-    // 2. Stop-condition pre-check (time limit or maxExecutions)
-    if (
-      routine.stopConditions.stopAtIso &&
-      startedDate.getTime() >= Date.parse(routine.stopConditions.stopAtIso)
-    ) {
-      this.disarmTimer(routineId);
-      routine.state = 'completed_stop_condition';
-      routine.statusNote = `Stop condition reached: stopAtIso (${routine.stopConditions.stopAtIso}).`;
-      return finalizeHistory('skipped_window', [], routine.statusNote);
-    }
-    if (
-      routine.stopConditions.maxExecutions &&
-      routine.totalRuns >= routine.stopConditions.maxExecutions
-    ) {
-      this.disarmTimer(routineId);
-      routine.state = 'completed_stop_condition';
-      routine.statusNote = `Stop condition reached: maxExecutions (${routine.stopConditions.maxExecutions}).`;
-      return finalizeHistory('skipped_window', [], routine.statusNote);
-    }
+    this.inFlightRuns.add(routineId);
+    const runController = new AbortController();
+    this.activeAbortControllers.set(routineId, runController);
 
-    // 3. Operating window check
-    if (!isWithinOperatingWindow(routine.operatingWindow, startedDate)) {
-      return finalizeHistory(
-        'skipped_window',
-        [],
-        `Skipped run: current UTC time (${startedDate.toISOString()}) is outside configured operating window.`
-      );
-    }
+    try {
+      const runNumber = routine.totalRuns + 1;
 
-    // 4. Conditional trigger evaluation
-    if (routine.trigger.kind === 'conditional_trigger' && routine.trigger.condition) {
-      const condResult = this.evaluateCondition(routine.trigger.condition);
-      if (!condResult.matched) {
-        return finalizeHistory('skipped_condition', [], `Condition not met: ${condResult.detail}`);
-      }
-    }
+      const finalizeHistory = async (
+        status: RoutineExecutionHistoryEntry['status'],
+        stepResults: RoutineExecutionHistoryEntry['stepResults'],
+        summary: string
+      ): Promise<RoutineExecutionHistoryEntry> => {
+        const entry: RoutineExecutionHistoryEntry = {
+          runId,
+          routineId,
+          runNumber,
+          triggerReason,
+          startedAt,
+          completedAt: new Date().toISOString(),
+          durationMs: Math.max(1, Date.now() - startedMs),
+          status,
+          stepResults,
+          summary,
+        };
+        this.history.unshift(entry);
+        if (this.history.length > 300) this.history = this.history.slice(0, 300);
+        await this.storage.set(ARE_HISTORY_NS, runId, entry);
+        routine.lastRunAt = entry.completedAt;
+        routine.lastRunId = runId;
+        routine.lastRunStatus = status;
+        routine.updatedAt = entry.completedAt;
+        await this.persistRoutine(routine);
+        return entry;
+      };
 
-    // 5. Live authority & revocation pre-flight (SDIM + DACP + approval scope hash)
-    const allScopesMask =
-      DACP_SCOPE.SENSING |
-      DACP_SCOPE.ACTUATION |
-      DACP_SCOPE.COMMUNICATION |
-      DACP_SCOPE.ADMINISTRATIVE;
-    const dacpSnap = this.deps.dacp?.getOverviewSnapshot();
-    const isRevoked =
-      this.deps.sdim.getLifecycleState() === 'REVOKED' ||
-      this.deps.sdim.getLifecycleState() === 'SUSPENDED' ||
-      Boolean(dacpSnap?.authorityUncertain) ||
-      Boolean(this.deps.dacp?.isScopeRevoked(routine.authorizedActorId, allScopesMask)) ||
-      routine.boundDeviceIds.some((d) => Boolean(this.deps.dacp?.isScopeRevoked(d, allScopesMask)));
-
-    if (isRevoked) {
-      await this.revokeAndTerminateRoutine(
-        routineId,
-        'sosc-are-preflight',
-        'Revoked identity or uncertain authority detected at routine pre-flight.'
-      );
-      return finalizeHistory(
-        'revoked_aborted',
-        [],
-        'Routine aborted and terminated immediately: actor or bound device authority revoked.'
-      );
-    }
-
-    // Check bound UDCR devices are still connected & verified
-    for (const devId of routine.boundDeviceIds) {
-      const dev = this.deps.udcr.getDevice(devId);
-      if (dev && !dev.stageMatrix.connected.verified) {
-        await this.handleDeviceDisconnect(devId, `UDCR stage is ${dev.highestVerifiedStage}`);
+      // 1. State gate
+      if (routine.state !== 'active') {
         return finalizeHistory(
-          'blocked_revalidation',
+          routine.state === 'revoked_terminated' ? 'revoked_aborted' : 'blocked_revalidation',
           [],
-          `Routine paused: bound device "${devId}" is in stage "${dev.highestVerifiedStage}".`
+          `Routine "${routine.name}" is in state "${routine.state}" and cannot run.`
         );
       }
-    }
 
-    // Check approval scope hash (never elevate or silently expand permissions across repetitions)
-    const currentScopeHash = computeRoutineScopeHash({
-      authorizedActorId: routine.authorizedActorId,
-      boundDeviceIds: routine.boundDeviceIds,
-      boundSystemIds: routine.boundSystemIds,
-      steps: routine.steps,
-    });
-    if (routine.approval && routine.approval.scopeHash !== currentScopeHash) {
-      routine.state = 'suspended';
-      routine.statusNote = 'Suspended: routine scope hash changed after approval; re-approval required.';
-      return finalizeHistory('blocked_revalidation', [], routine.statusNote);
-    }
-
-    // 6. Execute steps in topological dependency order
-    this.activeRunAbortFlags.delete(routineId);
-    routine.state = 'running';
-    const orderedSteps = topologicalOrderSteps(routine.steps);
-    const stepResults: RoutineExecutionHistoryEntry['stepResults'] = [];
-    let allSucceeded = true;
-    let deferredByContention = false;
-    let revokedMidRun = false;
-    let stopOnOutputMatched = false;
-
-    for (const step of orderedSteps) {
-      if (this.activeRunAbortFlags.has(routineId)) {
-        revokedMidRun = true;
-        break;
+      // 2. Stop-condition pre-check (time limit or maxExecutions)
+      if (
+        routine.stopConditions.stopAtIso &&
+        startedDate.getTime() >= Date.parse(routine.stopConditions.stopAtIso)
+      ) {
+        this.disarmTimer(routineId);
+        routine.state = 'completed_stop_condition';
+        routine.statusNote = `Stop condition reached: stopAtIso (${routine.stopConditions.stopAtIso}).`;
+        return finalizeHistory('skipped_window', [], routine.statusNote);
+      }
+      if (
+        routine.stopConditions.maxExecutions &&
+        routine.totalRuns >= routine.stopConditions.maxExecutions
+      ) {
+        this.disarmTimer(routineId);
+        routine.state = 'completed_stop_condition';
+        routine.statusNote = `Stop condition reached: maxExecutions (${routine.stopConditions.maxExecutions}).`;
+        return finalizeHistory('skipped_window', [], routine.statusNote);
       }
 
-      // Check dependencies succeeded
-      const depFailed = (step.dependsOnStepIds ?? []).some(
-        (depId) => !stepResults.find((r) => r.stepId === depId)?.succeeded
-      );
-      if (depFailed) {
-        allSucceeded = false;
-        stepResults.push({
-          stepId: step.stepId,
-          operationKey: step.compileRequest.operationKey ?? step.compileRequest.intentText ?? 'unknown',
-          succeeded: false,
-          attempts: 0,
-          verified: false,
-          errorCode: 'DEPENDENCY_FAILED',
-          errorMessage: 'Skipped because an upstream dependency step failed.',
-        });
-        continue;
+      // 3. Operating window check
+      if (!isWithinOperatingWindow(routine.operatingWindow, startedDate)) {
+        return finalizeHistory(
+          'skipped_window',
+          [],
+          `Skipped run: current UTC time (${startedDate.toISOString()}) is outside configured operating window.`
+        );
       }
 
-      // Compile fresh UOIC-IR for this iteration (strictly preserving authority boundaries)
-      const ir = await this.deps.uoic.compile({
-        ...step.compileRequest,
-        actorId: routine.authorizedActorId,
-        mode: 'autonomous_routine',
-        priority: step.compileRequest.priority ?? routine.resourceAwareScheduling.priority,
+      // 4. Conditional trigger evaluation
+      if (routine.trigger.kind === 'conditional_trigger' && routine.trigger.condition) {
+        const condResult = this.evaluateCondition(routine.trigger.condition);
+        if (!condResult.matched) {
+          return finalizeHistory('skipped_condition', [], `Condition not met: ${condResult.detail}`);
+        }
+      }
+
+      // 5. Live authority & revocation pre-flight (SDIM + DACP + approval scope hash)
+      const allScopesMask =
+        DACP_SCOPE.SENSING |
+        DACP_SCOPE.ACTUATION |
+        DACP_SCOPE.COMMUNICATION |
+        DACP_SCOPE.ADMINISTRATIVE;
+      const dacpSnap = this.deps.dacp?.getOverviewSnapshot();
+      const isRevoked =
+        this.deps.sdim.getLifecycleState() === 'REVOKED' ||
+        this.deps.sdim.getLifecycleState() === 'SUSPENDED' ||
+        Boolean(dacpSnap?.authorityUncertain) ||
+        Boolean(this.deps.dacp?.isScopeRevoked(routine.authorizedActorId, allScopesMask)) ||
+        routine.boundDeviceIds.some((d) => Boolean(this.deps.dacp?.isScopeRevoked(d, allScopesMask)));
+
+      if (isRevoked) {
+        await this.revokeAndTerminateRoutine(
+          routineId,
+          'sosc-are-preflight',
+          'Revoked identity or uncertain authority detected at routine pre-flight.'
+        );
+        return finalizeHistory(
+          'revoked_aborted',
+          [],
+          'Routine aborted and terminated immediately: actor or bound device authority revoked.'
+        );
+      }
+
+      // Check bound UDCR devices are still connected & verified
+      for (const devId of routine.boundDeviceIds) {
+        const dev = this.deps.udcr.getDevice(devId);
+        if (dev && !dev.stageMatrix.connected.verified) {
+          await this.handleDeviceDisconnect(devId, `UDCR stage is ${dev.highestVerifiedStage}`);
+          return finalizeHistory(
+            'blocked_revalidation',
+            [],
+            `Routine paused: bound device "${devId}" is in stage "${dev.highestVerifiedStage}".`
+          );
+        }
+      }
+
+      // Check approval scope hash (never elevate or silently expand permissions across repetitions)
+      const currentScopeHash = computeRoutineScopeHash({
+        authorizedActorId: routine.authorizedActorId,
+        boundDeviceIds: routine.boundDeviceIds,
+        boundSystemIds: routine.boundSystemIds,
+        steps: routine.steps,
       });
+      if (routine.approval && routine.approval.scopeHash !== currentScopeHash) {
+        routine.state = 'suspended';
+        routine.statusNote = 'Suspended: routine scope hash changed after approval; re-approval required.';
+        return finalizeHistory('blocked_revalidation', [], routine.statusNote);
+      }
 
-      // URAL resource-aware scheduling deferral check
-      if (routine.resourceAwareScheduling.deferOnContention && ir.resourceArbitrationPreview.currentlyContended) {
-        const activeLeases = this.deps.arbitrator
-          .listLeases(false)
-          .filter((l) => l.resourceKey === ir.executionPathway.resourceKey);
-        const heldByOtherExclusive = activeLeases.some(
-          (l) => l.holderSystemId !== routine.authorizedActorId && l.mode === 'exclusive'
+      // 6. Execute steps in topological dependency order
+      this.activeRunAbortFlags.delete(routineId);
+      routine.state = 'running';
+      await this.persistRoutine(routine);
+      const orderedSteps = topologicalOrderSteps(routine.steps);
+      const stepResults: RoutineExecutionHistoryEntry['stepResults'] = [];
+      let allSucceeded = true;
+      let deferredByContention = false;
+      let interruptedMidRun = false;
+      let revokedMidRun = false;
+      let stopOnOutputMatched = false;
+
+      for (const step of orderedSteps) {
+        if (this.activeRunAbortFlags.has(routineId) || runController.signal.aborted) {
+          interruptedMidRun = true;
+          break;
+        }
+
+        // Check dependencies succeeded
+        const depFailed = (step.dependsOnStepIds ?? []).some(
+          (depId) => !stepResults.find((r) => r.stepId === depId)?.succeeded
         );
-        if (heldByOtherExclusive) {
-          deferredByContention = true;
+        if (depFailed) {
+          allSucceeded = false;
+          stepResults.push({
+            stepId: step.stepId,
+            operationKey: step.compileRequest.operationKey ?? step.compileRequest.intentText ?? 'unknown',
+            succeeded: false,
+            attempts: 0,
+            verified: false,
+            errorCode: 'DEPENDENCY_FAILED',
+            errorMessage: 'Skipped because an upstream dependency step failed.',
+          });
+          continue;
+        }
+
+        // Compile fresh UOIC-IR for this iteration (strictly preserving authority boundaries)
+        const ir = await this.deps.uoic.compile({
+          ...step.compileRequest,
+          actorId: routine.authorizedActorId,
+          mode: 'autonomous_routine',
+          priority: step.compileRequest.priority ?? routine.resourceAwareScheduling.priority,
+        });
+
+        if (this.activeRunAbortFlags.has(routineId) || runController.signal.aborted) {
+          interruptedMidRun = true;
+          break;
+        }
+
+        // URAL resource-aware scheduling deferral check
+        if (routine.resourceAwareScheduling.deferOnContention && ir.resourceArbitrationPreview.currentlyContended) {
+          const activeLeases = this.deps.arbitrator
+            .listLeases(false)
+            .filter((l) => l.resourceKey === ir.executionPathway.resourceKey);
+          const heldByOtherExclusive = activeLeases.some(
+            (l) => l.holderSystemId !== routine.authorizedActorId && l.mode === 'exclusive'
+          );
+          if (heldByOtherExclusive) {
+            deferredByContention = true;
+            stepResults.push({
+              stepId: step.stepId,
+              operationKey: ir.genericOperation.operationKey,
+              succeeded: false,
+              attempts: 0,
+              irId: ir.irId,
+              verified: false,
+              errorCode: 'DEFERRED_URAL_CONTENTION',
+              errorMessage: `Deferred run: URAL resource "${ir.executionPathway.resourceKey}" is exclusively held by another actor.`,
+            });
+            break;
+          }
+        }
+
+        // Execute with retry & interruptible bounded exponential backoff
+        const maxAttempts = routine.retryPolicy.maxRetries + 1;
+        let attempts = 0;
+        let lastExec: UeclExecutionResult | undefined;
+
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          if (this.activeRunAbortFlags.has(routineId) || runController.signal.aborted) {
+            interruptedMidRun = true;
+            break;
+          }
+          attempts = attempt;
+          lastExec = await this.deps.uecl.executeCompiledIR(ir, {
+            actorId: routine.authorizedActorId,
+            explicitApprovalGranted: Boolean(routine.approval?.approved),
+            approvedBy: routine.approval?.approvedBy,
+            allowCompatibilityFallback: step.compileRequest.allowFallbackPathways,
+            routineId,
+            signal: runController.signal,
+          });
+
+          if (lastExec.status === 'revoked') {
+            revokedMidRun = true;
+            interruptedMidRun = true;
+            break;
+          }
+          if (lastExec.status === 'cancelled' || runController.signal.aborted) {
+            interruptedMidRun = true;
+            break;
+          }
+          if (lastExec.status === 'blocked_resource_contention') {
+            deferredByContention = true;
+            break;
+          }
+          if (lastExec.succeeded) {
+            break;
+          }
+          if (attempt < maxAttempts) {
+            const delayMs = Math.min(
+              500,
+              Math.round(routine.retryPolicy.backoffMs * Math.pow(routine.retryPolicy.backoffMultiplier, attempt - 1))
+            );
+            const completedSleep = await sleepInterruptible(delayMs, runController.signal);
+            if (!completedSleep) {
+              interruptedMidRun = true;
+              break;
+            }
+          }
+        }
+
+        if (interruptedMidRun) {
+          const stateNow = routine.state as RoutineLifecycleState;
+          const isDisconnect = stateNow === 'paused_device_disconnected';
+          const isSuspended = stateNow === 'suspended';
           stepResults.push({
             stepId: step.stepId,
             operationKey: ir.genericOperation.operationKey,
             succeeded: false,
-            attempts: 0,
+            attempts,
+            executionId: lastExec?.executionId,
             irId: ir.irId,
             verified: false,
-            errorCode: 'DEFERRED_URAL_CONTENTION',
-            errorMessage: `Deferred run: URAL resource "${ir.executionPathway.resourceKey}" is exclusively held by another actor.`,
+            errorCode: isDisconnect
+              ? 'DEVICE_DISCONNECTED_MID_RUN'
+              : isSuspended
+                ? 'SUSPENDED_MID_RUN'
+                : 'REVOKED_MID_RUN',
+            errorMessage:
+              lastExec?.error?.message ??
+              (isDisconnect
+                ? 'Bound device disconnected during routine execution.'
+                : isSuspended
+                  ? 'Routine suspended during execution.'
+                  : 'Revocation interrupt received during routine execution.'),
           });
           break;
         }
-      }
 
-      // Execute with retry & bounded exponential backoff
-      const maxAttempts = routine.retryPolicy.maxRetries + 1;
-      let attempts = 0;
-      let lastExec: UeclExecutionResult | undefined;
-
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        if (this.activeRunAbortFlags.has(routineId)) {
-          revokedMidRun = true;
+        if (deferredByContention) {
+          stepResults.push({
+            stepId: step.stepId,
+            operationKey: ir.genericOperation.operationKey,
+            succeeded: false,
+            attempts,
+            executionId: lastExec?.executionId,
+            irId: ir.irId,
+            verified: false,
+            errorCode: 'URAL_RESOURCE_CONTENTION',
+            errorMessage: lastExec?.error?.message ?? 'URAL resource contention deferred execution.',
+          });
           break;
         }
-        attempts = attempt;
-        lastExec = await this.deps.uecl.executeCompiledIR(ir, {
-          actorId: routine.authorizedActorId,
-          explicitApprovalGranted: Boolean(routine.approval?.approved),
-          approvedBy: routine.approval?.approvedBy,
-          allowCompatibilityFallback: step.compileRequest.allowFallbackPathways,
-          routineId,
-        });
 
-        if (lastExec.status === 'revoked') {
-          revokedMidRun = true;
-          break;
-        }
-        if (lastExec.status === 'blocked_resource_contention') {
-          deferredByContention = true;
-          break;
-        }
-        if (lastExec.succeeded) {
-          break;
-        }
-        if (attempt < maxAttempts) {
-          const delayMs = Math.min(
-            500,
-            Math.round(routine.retryPolicy.backoffMs * Math.pow(routine.retryPolicy.backoffMultiplier, attempt - 1))
-          );
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
-        }
-      }
-
-      if (revokedMidRun) {
+        const stepOk = Boolean(lastExec?.succeeded);
         stepResults.push({
           stepId: step.stepId,
           operationKey: ir.genericOperation.operationKey,
-          succeeded: false,
+          succeeded: stepOk,
           attempts,
           executionId: lastExec?.executionId,
           irId: ir.irId,
-          verified: false,
-          errorCode: 'REVOKED_MID_RUN',
-          errorMessage: lastExec?.error?.message ?? 'Revocation interrupt received during routine execution.',
+          verified: Boolean(lastExec?.verification.verified),
+          errorCode: lastExec?.error?.code,
+          errorMessage: lastExec?.error?.message,
+          output: lastExec?.output,
         });
-        break;
+
+        if (
+          stepOk &&
+          routine.stopConditions.stopOnOutputEquals &&
+          lastExec?.output &&
+          lastExec.output[routine.stopConditions.stopOnOutputEquals.field] ===
+            routine.stopConditions.stopOnOutputEquals.value
+        ) {
+          stopOnOutputMatched = true;
+        }
+
+        if (!stepOk) {
+          allSucceeded = false;
+          if (!step.continueOnError) break;
+        }
+      }
+
+      // 7. Reconcile post-run routine lifecycle state (may have mutated concurrently via revocation, disconnect, or suspend)
+      const currentState = routine.state as RoutineLifecycleState;
+      if (currentState === 'paused_device_disconnected') {
+        return finalizeHistory(
+          'blocked_revalidation',
+          stepResults,
+          'Routine paused mid-run due to bound device disconnection; full revalidation required on reconnect.'
+        );
+      }
+
+      if (currentState === 'suspended') {
+        return finalizeHistory(
+          'blocked_revalidation',
+          stepResults,
+          'Routine interrupted mid-run because operator suspended it.'
+        );
+      }
+
+      if (revokedMidRun || interruptedMidRun || currentState === 'revoked_terminated') {
+        if (currentState !== 'revoked_terminated') {
+          await this.revokeAndTerminateRoutine(
+            routineId,
+            'sosc-are-runtime',
+            'Revoked during routine execution.'
+          );
+        }
+        return finalizeHistory(
+          'revoked_aborted',
+          stepResults,
+          'Routine aborted mid-run due to revocation interrupt.'
+        );
       }
 
       if (deferredByContention) {
-        stepResults.push({
-          stepId: step.stepId,
-          operationKey: ir.genericOperation.operationKey,
-          succeeded: false,
-          attempts,
-          executionId: lastExec?.executionId,
-          irId: ir.irId,
-          verified: false,
-          errorCode: 'URAL_RESOURCE_CONTENTION',
-          errorMessage: lastExec?.error?.message ?? 'URAL resource contention deferred execution.',
-        });
-        break;
-      }
-
-      const stepOk = Boolean(lastExec?.succeeded);
-      stepResults.push({
-        stepId: step.stepId,
-        operationKey: ir.genericOperation.operationKey,
-        succeeded: stepOk,
-        attempts,
-        executionId: lastExec?.executionId,
-        irId: ir.irId,
-        verified: Boolean(lastExec?.verification.verified),
-        errorCode: lastExec?.error?.code,
-        errorMessage: lastExec?.error?.message,
-        output: lastExec?.output,
-      });
-
-      if (
-        stepOk &&
-        routine.stopConditions.stopOnOutputEquals &&
-        lastExec?.output &&
-        lastExec.output[routine.stopConditions.stopOnOutputEquals.field] ===
-          routine.stopConditions.stopOnOutputEquals.value
-      ) {
-        stopOnOutputMatched = true;
-      }
-
-      if (!stepOk) {
-        allSucceeded = false;
-        if (!step.continueOnError) break;
-      }
-    }
-
-    // 7. Reconcile post-run routine lifecycle state (may have mutated concurrently via revocation interrupt)
-    const currentState = routine.state as RoutineLifecycleState;
-    if (revokedMidRun || currentState === 'revoked_terminated') {
-      if (currentState !== 'revoked_terminated') {
-        await this.revokeAndTerminateRoutine(
-          routineId,
-          'sosc-are-runtime',
-          'Revoked during routine execution.'
+        routine.state = 'active';
+        routine.statusNote = 'Last run deferred due to URAL resource contention; remains active.';
+        return finalizeHistory(
+          'deferred_contention',
+          stepResults,
+          'Execution deferred due to active URAL exclusive lease contention.'
         );
       }
-      return finalizeHistory(
-        'revoked_aborted',
-        stepResults,
-        'Routine aborted mid-run due to revocation interrupt.'
-      );
-    }
 
-    if (deferredByContention) {
-      routine.state = 'active';
-      routine.statusNote = 'Last run deferred due to URAL resource contention; remains active.';
-      return finalizeHistory(
-        'deferred_contention',
-        stepResults,
-        'Execution deferred due to active URAL exclusive lease contention.'
-      );
-    }
+      routine.totalRuns += 1;
+      if (allSucceeded) {
+        routine.successfulRuns += 1;
+        routine.consecutiveFailures = 0;
+        if (
+          stopOnOutputMatched ||
+          (routine.stopConditions.maxExecutions && routine.totalRuns >= routine.stopConditions.maxExecutions)
+        ) {
+          this.disarmTimer(routineId);
+          routine.state = 'completed_stop_condition';
+          routine.statusNote = stopOnOutputMatched
+            ? `Completed: stopOnOutputEquals matched (${routine.stopConditions.stopOnOutputEquals?.field}).`
+            : `Completed: reached maxExecutions (${routine.stopConditions.maxExecutions}).`;
+        } else {
+          routine.state = 'active';
+          routine.statusNote = `Run #${routine.totalRuns} succeeded (${stepResults.length} step(s) verified).`;
+        }
+        return finalizeHistory(
+          'succeeded',
+          stepResults,
+          `Run #${routine.totalRuns} completed cleanly across ${stepResults.length} verified step(s).`
+        );
+      }
 
-    routine.totalRuns += 1;
-    if (allSucceeded) {
-      routine.successfulRuns += 1;
-      routine.consecutiveFailures = 0;
-      if (
-        stopOnOutputMatched ||
-        (routine.stopConditions.maxExecutions && routine.totalRuns >= routine.stopConditions.maxExecutions)
-      ) {
+      routine.failedRuns += 1;
+      routine.consecutiveFailures += 1;
+      if (routine.consecutiveFailures >= routine.stopConditions.maxConsecutiveFailures) {
         this.disarmTimer(routineId);
-        routine.state = 'completed_stop_condition';
-        routine.statusNote = stopOnOutputMatched
-          ? `Completed: stopOnOutputEquals matched (${routine.stopConditions.stopOnOutputEquals?.field}).`
-          : `Completed: reached maxExecutions (${routine.stopConditions.maxExecutions}).`;
+        routine.state = 'halted_failure_threshold';
+        routine.statusNote = `Halted automatically after ${routine.consecutiveFailures} consecutive failure(s) (threshold=${routine.stopConditions.maxConsecutiveFailures}).`;
       } else {
         routine.state = 'active';
-        routine.statusNote = `Run #${routine.totalRuns} succeeded (${stepResults.length} step(s) verified).`;
+        routine.statusNote = `Run #${routine.totalRuns} failed (${routine.consecutiveFailures}/${routine.stopConditions.maxConsecutiveFailures} consecutive failures).`;
       }
-      return finalizeHistory(
-        'succeeded',
-        stepResults,
-        `Run #${routine.totalRuns} completed cleanly across ${stepResults.length} verified step(s).`
-      );
+      return finalizeHistory('failed', stepResults, routine.statusNote);
+    } finally {
+      this.inFlightRuns.delete(routineId);
+      this.activeAbortControllers.delete(routineId);
     }
-
-    routine.failedRuns += 1;
-    routine.consecutiveFailures += 1;
-    if (routine.consecutiveFailures >= routine.stopConditions.maxConsecutiveFailures) {
-      this.disarmTimer(routineId);
-      routine.state = 'halted_failure_threshold';
-      routine.statusNote = `Halted automatically after ${routine.consecutiveFailures} consecutive failure(s) (threshold=${routine.stopConditions.maxConsecutiveFailures}).`;
-    } else {
-      routine.state = 'active';
-      routine.statusNote = `Run #${routine.totalRuns} failed (${routine.consecutiveFailures}/${routine.stopConditions.maxConsecutiveFailures} consecutive failures).`;
-    }
-    return finalizeHistory(
-      'failed',
-      stepResults,
-      routine.statusNote
-    );
   }
 
   inspectBackgroundServiceCapabilities(): BackgroundServiceCapabilityReport {

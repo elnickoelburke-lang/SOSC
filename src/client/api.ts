@@ -771,4 +771,28 @@ export const soscApi = {
       method: 'POST',
       body: JSON.stringify({ topic, payload }),
     }),
+  getOperationsBackends: () => apiRequest<any>('/operations/backends'),
+  getOperationsCache: () => apiRequest<any>('/operations/cache'),
+  invalidateOperationsCache: (reason?: string) =>
+    apiRequest<any>('/operations/cache/invalidate', {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  getOperationsBridges: () => apiRequest<any>('/operations/bridges'),
+  getOperationsProfiles: () => apiRequest<any>('/operations/profiles'),
+  saveOperationsProfile: (body: Record<string, unknown>) =>
+    apiRequest<any>('/operations/profiles', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deleteOperationsProfile: (profileId: string) =>
+    apiRequest<any>(`/operations/profiles/${encodeURIComponent(profileId)}/delete`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  runOperationsBenchmarks: (iterations = 10) =>
+    apiRequest<any>('/operations/benchmarks/run', {
+      method: 'POST',
+      body: JSON.stringify({ iterations }),
+    }),
 };
