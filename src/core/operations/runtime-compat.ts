@@ -674,3 +674,123 @@ export class CompatibilityProfileManager {
     return merged;
   }
 }
+
+export type AdapterVerificationStatus =
+  | 'declared_capability'
+  | 'implemented_adapter'
+  | 'simulated_functionality'
+  | 'software_tested'
+  | 'hardware_verified'
+  | 'unavailable';
+
+export interface RuntimeCompatibilityEngineProbe {
+  engineId: 'native_host' | 'fex_emu' | 'box64' | 'qemu_user';
+  displayName: string;
+  targetArchitectures: SupportedCpuArch[];
+  supportedHostPlatforms: NodeJS.Platform[];
+  installedOnThisHost: boolean;
+  detectedBinaryPath: string | null;
+  verificationStatus: AdapterVerificationStatus;
+  limitationNote: string;
+}
+
+function findExecutableOnPath(binaryNames: string[]): string | null {
+  const pathDirs = (process.env.PATH ?? '').split(process.platform === 'win32' ? ';' : ':').filter(Boolean);
+  for (const dir of pathDirs) {
+    for (const bin of binaryNames) {
+      const candidate = `${dir}/${bin}`;
+      try {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return candidate;
+      } catch {
+        // not present or not executable
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Stage 2 & Stage 11: Honest runtime binary and architecture probe for native execution
+ * plus FEX, Box64, and QEMU user-mode compatibility engines.
+ * Never claims an engine is available when its binary or host platform requirement is unmet.
+ */
+export function probeRuntimeCompatibilityEngines(): {
+  inspectedAt: string;
+  hostPlatform: NodeJS.Platform;
+  hostArch: SupportedCpuArch;
+  engines: RuntimeCompatibilityEngineProbe[];
+} {
+  const hostArch = mapNodeArchToSupported(process.arch);
+  const fexBin = process.platform === 'linux' && hostArch === 'arm64'
+    ? findExecutableOnPath(['FEXInterpreter', 'FEXLoader'])
+    : null;
+  const box64Bin = process.platform === 'linux' && hostArch !== 'x64'
+    ? findExecutableOnPath(['box64'])
+    : null;
+  const qemuBin = process.platform === 'linux'
+    ? findExecutableOnPath(['qemu-aarch64', 'qemu-aarch64-static', 'qemu-x86_64', 'qemu-x86_64-static', 'qemu-riscv64'])
+    : null;
+
+  return {
+    inspectedAt: new Date().toISOString(),
+    hostPlatform: process.platform,
+    hostArch,
+    engines: [
+      {
+        engineId: 'native_host',
+        displayName: `Native Host Runtime (${process.platform}/${hostArch})`,
+        targetArchitectures: [hostArch],
+        supportedHostPlatforms: ['linux', 'darwin', 'win32'],
+        installedOnThisHost: true,
+        detectedBinaryPath: process.execPath,
+        verificationStatus: 'software_tested',
+        limitationNote:
+          'Preferred zero-translation native pathway on this host; hardware peripherals still require attached hardware and OS permissions.',
+      },
+      {
+        engineId: 'fex_emu',
+        displayName: 'FEX-Emu x86/x86_64-on-ARM64 Compatibility Engine',
+        targetArchitectures: ['x64'],
+        supportedHostPlatforms: ['linux'],
+        installedOnThisHost: Boolean(fexBin),
+        detectedBinaryPath: fexBin,
+        verificationStatus: fexBin ? 'implemented_adapter' : 'unavailable',
+        limitationNote:
+          hostArch !== 'arm64'
+            ? `FEX-Emu requires a Linux ARM64 host (current host is ${process.platform}/${hostArch}); unavailable on this host.`
+            : fexBin
+              ? `Detected FEX binary at ${fexBin}; requires rootfs and authorised invocation before hardware verification.`
+              : 'FEXInterpreter binary is not installed on this ARM64 Linux host.',
+      },
+      {
+        engineId: 'box64',
+        displayName: 'Box64 Multi-Arch Linux Userspace Compatibility Engine',
+        targetArchitectures: ['x64'],
+        supportedHostPlatforms: ['linux'],
+        installedOnThisHost: Boolean(box64Bin),
+        detectedBinaryPath: box64Bin,
+        verificationStatus: box64Bin ? 'implemented_adapter' : 'unavailable',
+        limitationNote:
+          hostArch === 'x64'
+            ? `Current host is already native x64; Box64 cross-ISA translation is unnecessary and unavailable on ${process.platform}/${hostArch}.`
+            : box64Bin
+              ? `Detected box64 binary at ${box64Bin}; translation never grants hardware capabilities or elevated permissions.`
+              : `box64 binary is not installed on this ${process.platform}/${hostArch} host.`,
+      },
+      {
+        engineId: 'qemu_user',
+        displayName: 'QEMU User-Mode Cross-Architecture Translation',
+        targetArchitectures: ['x64', 'arm64', 'arm32', 'riscv64'],
+        supportedHostPlatforms: ['linux'],
+        installedOnThisHost: Boolean(qemuBin),
+        detectedBinaryPath: qemuBin,
+        verificationStatus: qemuBin ? 'implemented_adapter' : 'unavailable',
+        limitationNote: qemuBin
+          ? `Detected QEMU user binary at ${qemuBin}; supports user-space translation only (cannot emulate missing physical hardware or kernel drivers).`
+          : `No qemu-* user-mode binary found on PATH for ${process.platform}/${hostArch}; cross-ISA QEMU execution is unavailable on this host.`,
+      },
+    ],
+  };
+}
+

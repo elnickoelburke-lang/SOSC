@@ -3,9 +3,12 @@ name: Build SoSC UDCA Android Release (Signed APK + AAB)
 on:
   workflow_dispatch:
   push:
-    paths:
-      - 'android-agent/**'
-      - '.github/workflows/build-android-apk.yml'
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: write
 
 jobs:
   build-android-release:
@@ -15,7 +18,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -118,3 +121,31 @@ jobs:
           name: sosc-udca-android-release-artifacts
           path: android-agent/release-artifacts/*
           retention-days: 30
+
+      - name: Publish Signed APK & AAB to GitHub Releases (android-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
+        run: |
+          RELEASE_TAG="android-latest"
+          RELEASE_TITLE="SoSC UDCA Android Agent (Latest CI Build)"
+          RELEASE_NOTES="Automated Android build from commit \`${GITHUB_SHA}\` (Run #${GITHUB_RUN_ID}).
+
+          - **Signing Mode:** \`${SIGNING_MODE}\`
+          - **Installable APK:** \`sosc-udca-agent-release.apk\` (or \`sosc-udca-agent-debug.apk\`)
+          - **App Bundle:** \`sosc-udca-agent-release.aab\`
+          - **Integrity:** Verify against \`SHA256SUMS.txt\` and \`build-provenance.json\`"
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --title "$RELEASE_TITLE" \
+              --notes "$RELEASE_NOTES" \
+              --target "$GITHUB_SHA"
+            gh release upload "$RELEASE_TAG" android-agent/release-artifacts/* --clobber
+          else
+            gh release create "$RELEASE_TAG" android-agent/release-artifacts/* \
+              --title "$RELEASE_TITLE" \
+              --notes "$RELEASE_NOTES" \
+              --target "$GITHUB_SHA" \
+              --prerelease
+          fi

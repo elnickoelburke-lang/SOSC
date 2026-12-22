@@ -16,10 +16,12 @@ import type { WindowsHostAgentManager } from '../windows/windows-host-agent.js';
 import type { UniversalDeviceDiscoveryEngine } from '../udide/orchestrator.js';
 import { UniversalOperationCatalogue } from './catalogue.js';
 import {
+  AdapterVerificationStatus,
   CompatibilityProfileManager,
   inspectHostCpuFeatures,
   mapNodeArchToSupported,
   NativeBridgeRegistry,
+  probeRuntimeCompatibilityEngines,
   TranslationBlockCache,
 } from './runtime-compat.js';
 import { TranslationBackendRegistry } from './translation-backends.js';
@@ -36,7 +38,7 @@ import {
   UoicCompiledIR,
 } from './types.js';
 import { ORCHESTRATOR_SYSTEM_ID } from '../orchestration/types.js';
-import { getPrivilegeRank, UniversalOperationCompiler } from './uoic-compiler.js';
+import { getPrivilegeRank, UniversalOperationCompiler, UoicMultiStepPlan } from './uoic-compiler.js';
 
 class UeclControlError extends Error {
   constructor(
@@ -705,6 +707,8 @@ export class UniversalExecutionCompatibilityLayer {
           let translatedInput: Record<string, unknown> = { ...instruction.parameters };
           if (opId === 'op.sdk.normalize') {
             translatedInput = { text: String(instruction.parameters.text ?? '') };
+          } else if (opId === 'op.host.telemetry.read') {
+            translatedInput = {};
           } else if (opId === 'op.inbox.file.receive' && !instruction.parameters.contentBase64) {
             const rawContent = Buffer.from(String(instruction.parameters.content ?? ''), 'utf8');
             translatedInput = {
@@ -1244,4 +1248,288 @@ export class UniversalExecutionCompatibilityLayer {
           : `Verification failed: missing required output field(s): ${missingFields.join(', ')}.`,
     };
   }
+
+  /**
+   * Stage 2: Explains clearly why a given executor/adapter was selected for a compiled UOIC-IR,
+   * or why no supported executor exists on this platform.
+   */
+  selectExecutorWithExplanation(ir: UoicCompiledIR): {
+    supported: boolean;
+    preferredMode: 'native' | 'translated' | 'compatibility_fallback' | 'none';
+    selectedExecutorId: string | null;
+    selectedMethod: string | null;
+    explanation: string;
+    limitations: string[];
+  } {
+    const runtimeProbe = probeRuntimeCompatibilityEngines();
+    const limitations: string[] = [];
+
+    if (!ir.executable || !ir.selectedImplementation || ir.instructions.length === 0) {
+      return {
+        supported: false,
+        preferredMode: 'none',
+        selectedExecutorId: null,
+        selectedMethod: null,
+        explanation: `No supported executor is available for "${ir.genericOperation.operationKey}": ${ir.blockingReasons.join(' | ') || 'target or permission requirements unmet'}.`,
+        limitations: [...ir.blockingReasons],
+      };
+    }
+
+    const inst = ir.instructions[0]!;
+    const backendId = ir.translationBackend?.selectedBackendId ?? 'native-direct-forward';
+    const pathwayMode = ir.translationBackend?.executionPathwayMode ?? 'native_forwarded';
+    const isNative = pathwayMode === 'native_forwarded' || backendId === 'native-direct-forward';
+    const preferredMode: 'native' | 'translated' | 'compatibility_fallback' = isNative
+      ? 'native'
+      : backendId === 'safe-interpreter-fallback'
+        ? 'compatibility_fallback'
+        : 'translated';
+
+    for (const eng of runtimeProbe.engines) {
+      if (!eng.installedOnThisHost && eng.engineId !== 'native_host') {
+        limitations.push(`${eng.displayName}: ${eng.limitationNote}`);
+      }
+    }
+
+    return {
+      supported: true,
+      preferredMode,
+      selectedExecutorId: `${ir.selectedImplementation.implementationId}::${backendId}`,
+      selectedMethod: inst.method,
+      explanation: isNative
+        ? `Selected native executor "${ir.selectedImplementation.implementationId}" (${inst.method}) on ${runtimeProbe.hostPlatform}/${runtimeProbe.hostArch} — avoids unnecessary emulation overhead while honoring SDIM/URAL/SecurityEngine controls.`
+        : `Selected ${preferredMode} executor "${ir.selectedImplementation.implementationId}" via backend "${backendId}" (${inst.method}); translation cannot synthesize missing hardware capabilities or permissions.`,
+      limitations,
+    };
+  }
+
+  /**
+   * Stage 2: Executes a validated UOIC multi-step plan wave-by-wave respecting task dependencies,
+   * returning per-task executor rationale and failing accurately if any step has no supported executor.
+   */
+  async executeMultiStepPlan(
+    plan: UoicMultiStepPlan,
+    options: UeclExecutionOptions
+  ): Promise<{
+    planId: string;
+    succeeded: boolean;
+    completedTaskIds: string[];
+    failedTaskId?: string;
+    taskResults: Array<{
+      taskId: string;
+      executorChoice: ReturnType<UniversalExecutionCompatibilityLayer['selectExecutorWithExplanation']>;
+      result?: UeclExecutionResult;
+      skipped?: boolean;
+      error?: string;
+    }>;
+    summary: string;
+  }> {
+    if (!plan.valid) {
+      return {
+        planId: plan.planId,
+        succeeded: false,
+        completedTaskIds: [],
+        taskResults: plan.tasks.map((t) => ({
+          taskId: t.taskId,
+          executorChoice: this.selectExecutorWithExplanation(t.compiledIr),
+          skipped: true,
+          error: t.blockingReasons.join(' | ') || 'Plan failed pre-execution validation.',
+        })),
+        summary: `Refused to execute invalid UOIC plan "${plan.planId}": ${plan.validationErrors.join(' | ')}`,
+      };
+    }
+
+    const byId = new Map(plan.tasks.map((t) => [t.taskId, t]));
+    const taskResults: Array<{
+      taskId: string;
+      executorChoice: ReturnType<UniversalExecutionCompatibilityLayer['selectExecutorWithExplanation']>;
+      result?: UeclExecutionResult;
+      skipped?: boolean;
+      error?: string;
+    }> = [];
+    const completedTaskIds: string[] = [];
+    let failedTaskId: string | undefined;
+
+    for (const wave of plan.parallelWaves) {
+      if (failedTaskId) {
+        for (const taskId of wave) {
+          const task = byId.get(taskId)!;
+          taskResults.push({
+            taskId,
+            executorChoice: this.selectExecutorWithExplanation(task.compiledIr),
+            skipped: true,
+            error: `Skipped because upstream task "${failedTaskId}" failed.`,
+          });
+        }
+        continue;
+      }
+
+      const waveOutcomes = await Promise.all(
+        wave.map(async (taskId) => {
+          const task = byId.get(taskId)!;
+          const choice = this.selectExecutorWithExplanation(task.compiledIr);
+          if (!choice.supported) {
+            return {
+              taskId,
+              executorChoice: choice,
+              error: choice.explanation,
+            };
+          }
+          const res = await this.executeCompiledIR(task.compiledIr, options);
+          return {
+            taskId,
+            executorChoice: choice,
+            result: res,
+            error: res.succeeded ? undefined : res.error?.message ?? res.summary,
+          };
+        })
+      );
+
+      for (const out of waveOutcomes) {
+        taskResults.push(out);
+        if (out.result?.succeeded) {
+          completedTaskIds.push(out.taskId);
+        } else if (!failedTaskId) {
+          failedTaskId = out.taskId;
+        }
+      }
+    }
+
+    const succeeded = !failedTaskId && completedTaskIds.length === plan.tasks.length;
+    return {
+      planId: plan.planId,
+      succeeded,
+      completedTaskIds,
+      failedTaskId,
+      taskResults,
+      summary: succeeded
+        ? `Executed all ${completedTaskIds.length} task(s) across ${plan.parallelWaves.length} wave(s) of plan "${plan.planId}".`
+        : `Plan "${plan.planId}" stopped at task "${failedTaskId}" (${completedTaskIds.length}/${plan.tasks.length} tasks completed).`,
+    };
+  }
+
+  /**
+   * Stage 11: Honest 6-state Support & Verification Matrix across SoSC's 5-tier integration hierarchy
+   * (Application/Service, Privileged Native, OS Integration, Driver/Hardware, Authorised Firmware/OEM)
+   * plus FEX/Box64/QEMU runtime compatibility engines.
+   * Never marks simulated, untested, or host-absent hardware interfaces as hardware_verified.
+   */
+  async buildAdapterSupportMatrix(): Promise<{
+    inspectedAt: string;
+    hostPlatform: NodeJS.Platform;
+    hostArch: SupportedCpuArch;
+    runtimeCompatibility: ReturnType<typeof probeRuntimeCompatibilityEngines>;
+    adapters: Array<{
+      adapterId: string;
+      name: string;
+      integrationTier:
+        | 'application_and_service'
+        | 'privileged_native'
+        | 'operating_system'
+        | 'driver_and_hardware'
+        | 'authorised_firmware_and_oem';
+      verificationStatus: AdapterVerificationStatus;
+      availableOnThisHost: boolean;
+      authorizationRequired: string;
+      limitationOrEvidence: string;
+    }>;
+  }> {
+    const runtimeCompatibility = probeRuntimeCompatibilityEngines();
+    const envProbes = await this.deps.privilegeRouter.inspectAvailableEnvironments();
+    const udcrDevices = this.deps.udcr.listDevices();
+    const hasPhysicalUdcrDevice = udcrDevices.some((d) =>
+      ['connected', 'permitted', 'operational'].includes(d.highestVerifiedStage)
+    );
+
+    const adapters: Array<{
+      adapterId: string;
+      name: string;
+      integrationTier:
+        | 'application_and_service'
+        | 'privileged_native'
+        | 'operating_system'
+        | 'driver_and_hardware'
+        | 'authorised_firmware_and_oem';
+      verificationStatus: AdapterVerificationStatus;
+      availableOnThisHost: boolean;
+      authorizationRequired: string;
+      limitationOrEvidence: string;
+    }> = [
+      {
+        adapterId: 'adapter.usic.bus_and_rest',
+        name: 'USIC Application & Service Connectors (Bus / REST / WebSocket / TCP / UDP)',
+        integrationTier: 'application_and_service',
+        verificationStatus: 'software_tested',
+        availableOnThisHost: true,
+        authorizationRequired: 'SecurityEngine capability grant + SDIM session',
+        limitationOrEvidence: 'Verified in automated integration tests across live loopback sockets and connectors.',
+      },
+      {
+        adapterId: 'adapter.os.host_runtime',
+        name: `Local Host OS Telemetry & Confined File I/O (${process.platform}/${runtimeCompatibility.hostArch})`,
+        integrationTier: 'operating_system',
+        verificationStatus: 'software_tested',
+        availableOnThisHost: true,
+        authorizationRequired: 'SecurityEngine scoped host:* grants + confined workspace boundary',
+        limitationOrEvidence: 'Reads real OS metrics via node:os and confined workspace paths; non-privileged host user.',
+      },
+      ...envProbes.map((p) => ({
+        adapterId: `adapter.priv.${p.pathwayId}`,
+        name: p.displayName,
+        integrationTier: (p.platform === 'linux' && p.pathwayId.includes('root')
+          ? 'privileged_native'
+          : p.pathwayId.includes('knox') || p.pathwayId.includes('device_owner')
+            ? 'authorised_firmware_and_oem'
+            : 'operating_system') as
+          | 'application_and_service'
+          | 'privileged_native'
+          | 'operating_system'
+          | 'driver_and_hardware'
+          | 'authorised_firmware_and_oem',
+        verificationStatus: (p.available && p.verifiedLive ? 'software_tested' : 'unavailable') as AdapterVerificationStatus,
+        availableOnThisHost: p.available && p.verifiedLive,
+        authorizationRequired: 'Explicit operator approval + SDIM attestation + PrivilegeExecutionRouter grant',
+        limitationOrEvidence: p.notes,
+      })),
+      ...runtimeCompatibility.engines.map((eng) => ({
+        adapterId: `adapter.compat.${eng.engineId}`,
+        name: eng.displayName,
+        integrationTier: 'privileged_native' as const,
+        verificationStatus: eng.verificationStatus,
+        availableOnThisHost: eng.installedOnThisHost,
+        authorizationRequired: 'UOIC compatibility profile + URAL lease + SecurityEngine grant',
+        limitationOrEvidence: eng.limitationNote,
+      })),
+      {
+        adapterId: 'adapter.hardware.usb_ble_can_serial',
+        name: 'Direct Hardware Peripherals (USB / Serial / BLE / CAN / Industrial Bus)',
+        integrationTier: 'driver_and_hardware',
+        verificationStatus: hasPhysicalUdcrDevice ? 'hardware_verified' : 'unavailable',
+        availableOnThisHost: hasPhysicalUdcrDevice,
+        authorizationRequired: 'PhysicalTargetLock + URAL exclusive lease + OS device node permissions',
+        limitationOrEvidence: hasPhysicalUdcrDevice
+          ? `${udcrDevices.length} UDCR device(s) observed at connected/operational stage.`
+          : 'No physically attached hardware verified on this host container; software protocol codecs remain software_tested only.',
+      },
+      {
+        adapterId: 'adapter.oem.developer_and_firmware',
+        name: 'OEM Developer APIs, Enterprise MDM / Samsung Knox & User-Owned Firmware Interfaces',
+        integrationTier: 'authorised_firmware_and_oem',
+        verificationStatus: 'declared_capability',
+        availableOnThisHost: false,
+        authorizationRequired: 'Manufacturer SDK credentials, enrolled device owner / Knox license, and hardware validation',
+        limitationOrEvidence:
+          'Modular manufacturer capability descriptors catalogued in ManufacturerCapabilityRegistry; physical OEM validation requires enrolled target hardware.',
+      },
+    ];
+
+    return {
+      inspectedAt: new Date().toISOString(),
+      hostPlatform: process.platform,
+      hostArch: runtimeCompatibility.hostArch,
+      runtimeCompatibility,
+      adapters,
+    };
+  }
 }
+

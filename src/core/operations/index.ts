@@ -41,6 +41,9 @@ export {
   PRIVILEGE_RANK,
   UniversalOperationCompiler,
   validateParametersAgainstSchema,
+  type UoicMultiStepPlan,
+  type UoicMultiStepPlanRequest,
+  type UoicPlannedTask,
 } from './uoic-compiler.js';
 export { UniversalExecutionCompatibilityLayer } from './uecl-layer.js';
 export { AutonomousRoutineEngine, type CreateRoutineRequest } from './are-engine.js';
@@ -55,7 +58,10 @@ export {
   inspectHostCpuFeatures,
   mapNodeArchToSupported,
   NativeBridgeRegistry,
+  probeRuntimeCompatibilityEngines,
   TranslationBlockCache,
+  type AdapterVerificationStatus,
+  type RuntimeCompatibilityEngineProbe,
 } from './runtime-compat.js';
 export { runOperationalBenchmarks } from './benchmarks.js';
 

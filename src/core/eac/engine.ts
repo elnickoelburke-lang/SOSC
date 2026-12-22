@@ -15,6 +15,13 @@ import { DistributedCoordinator } from '../udca/coordination.js';
 import { PeerFederationManager } from '../udca/federation.js';
 import { UniversalNodeIdentityManager } from '../udca/identity.js';
 import type { UniversalProtocolFabric } from '../upf/index.js';
+import type {
+  AdaptivePathSelector,
+  OperationContinuityManager,
+  TopologyRelationshipGraph,
+  TrackedOperationRecord,
+} from '../coordination/index.js';
+import type { UniversalExecutionCompatibilityLayer } from '../operations/uecl-layer.js';
 import {
   EAC_SPEC_VERSION,
   EacActionCategory,
@@ -112,10 +119,25 @@ export class ExecutableActionsEngine {
   private elevations = new Map<string, EacPrivilegeElevationGrant>();
   private automations = new Map<string, EacAutomationRule>();
   private timers = new Map<string, ReturnType<typeof setInterval>>();
+  private coordinationHooks?: {
+    topology: TopologyRelationshipGraph;
+    pathSelector: AdaptivePathSelector;
+    continuity: OperationContinuityManager;
+    uecl: UniversalExecutionCompatibilityLayer;
+  };
 
   constructor(hooks: EacPlatformHooks) {
     this.hooks = hooks;
     this.storage = hooks.storage ?? new MemoryStorageAdapter();
+  }
+
+  setCoordinationHooks(hooks: {
+    topology: TopologyRelationshipGraph;
+    pathSelector: AdaptivePathSelector;
+    continuity: OperationContinuityManager;
+    uecl: UniversalExecutionCompatibilityLayer;
+  }): void {
+    this.coordinationHooks = hooks;
   }
 
   async hydrate(): Promise<void> {
@@ -2874,6 +2896,54 @@ export class ExecutableActionsEngine {
     });
 
     return result;
+  }
+
+  async getCoordinationOverview() {
+    if (!this.coordinationHooks) {
+      return {
+        connected: false,
+        trackedOperations: [] as TrackedOperationRecord[],
+        activeLeases: this.hooks.arbitrator.listLeases(false),
+        topology: null,
+        learnedPaths: [],
+        adapterMatrix: null,
+      };
+    }
+    const adapterMatrix = await this.coordinationHooks.uecl.buildAdapterSupportMatrix();
+    return {
+      connected: true,
+      trackedOperations: this.coordinationHooks.continuity.listOperations(50),
+      activeLeases: this.hooks.arbitrator.listLeases(false),
+      topology: this.coordinationHooks.topology.getSnapshot(),
+      learnedPaths: this.coordinationHooks.pathSelector.listLearnedPerformance(),
+      adapterMatrix,
+    };
+  }
+
+  async resumeTrackedOperation(
+    operationId: string,
+    actorId: string,
+    explicitApprovalGranted = false
+  ): Promise<TrackedOperationRecord> {
+    if (!this.coordinationHooks) {
+      throw new Error('Operation continuity manager is not attached to EAC.');
+    }
+    return this.coordinationHooks.continuity.resumeOperation(operationId, {
+      actorId,
+      explicitApprovalGranted,
+      approvedBy: explicitApprovalGranted ? actorId : undefined,
+    });
+  }
+
+  async cancelTrackedOperation(
+    operationId: string,
+    actorId: string,
+    reason?: string
+  ): Promise<TrackedOperationRecord> {
+    if (!this.coordinationHooks) {
+      throw new Error('Operation continuity manager is not attached to EAC.');
+    }
+    return this.coordinationHooks.continuity.cancelOperation(operationId, actorId, reason);
   }
 
   private async persistExecution(record: EacExecutionRecord): Promise<void> {

@@ -314,7 +314,7 @@ export const BUILTIN_LAYER_B_IMPLEMENTATIONS: ManufacturerImplementationDef[] = 
     integrationTier: 1,
     requiredInterfaces: ['local_bus'],
     requiredDependencies: ['sys.host.linux-runtime'],
-    requiredPermissions: ['host.metrics.read'],
+    requiredPermissions: ['host:telemetry:read'],
     requiredAuthority: 'standard_user_or_app',
     inputSchema: BUILTIN_LAYER_A_OPERATIONS[0]!.inputSchema,
     outputSchema: BUILTIN_LAYER_A_OPERATIONS[0]!.outputSchema,
@@ -322,7 +322,7 @@ export const BUILTIN_LAYER_B_IMPLEMENTATIONS: ManufacturerImplementationDef[] = 
     targetMapping: {
       preferredSystemId: 'sys.host.linux-runtime',
       usicCapabilityId: 'cap.host.telemetry',
-      usicOperationId: 'host.read_metrics',
+      usicOperationId: 'op.host.telemetry.read',
     },
     knownLimitations: ['Requires sys.host.linux-runtime connector onboarded and connected.'],
     verificationMethod: 'CommunicationBus delivery receipt + USIC operation output digest',

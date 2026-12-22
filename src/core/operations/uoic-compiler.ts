@@ -1281,4 +1281,324 @@ export class UniversalOperationCompiler {
       warnings,
     };
   }
+
+  /**
+   * Stage 1 (UOIC Multi-Step Plan Compiler):
+   * Translates a multi-task objective into a validated, machine-readable execution DAG
+   * with explicit task dependencies, parallelizable execution waves, required capabilities,
+   * permissions, resource constraints, alternatives, and completion criteria.
+   * Strictly produces plans — NEVER independently authorizes or executes tasks.
+   */
+  async compileMultiStepPlan(request: UoicMultiStepPlanRequest): Promise<UoicMultiStepPlan> {
+    const planId = `uoic_plan_${crypto.randomBytes(6).toString('hex')}`;
+    const compiledAt = new Date().toISOString();
+    const validationErrors: string[] = [];
+    const warnings: string[] = [];
+
+    if (!request.intendedOutcome?.trim()) {
+      validationErrors.push('Multi-step plan requires a non-empty intendedOutcome.');
+    }
+    if (!Array.isArray(request.tasks) || request.tasks.length === 0) {
+      validationErrors.push('Multi-step plan requires at least one task.');
+    }
+
+    const taskIds = new Set<string>();
+    for (const t of request.tasks ?? []) {
+      if (!t.taskId?.trim()) {
+        validationErrors.push('Every task in a multi-step plan must have a non-empty taskId.');
+      } else if (taskIds.has(t.taskId)) {
+        validationErrors.push(`Duplicate taskId "${t.taskId}" in multi-step plan.`);
+      } else {
+        taskIds.add(t.taskId);
+      }
+    }
+
+    // Validate dependency references and compute topological parallel waves (Kahn's algorithm)
+    const inDegree = new Map<string, number>();
+    const dependents = new Map<string, string[]>();
+    for (const t of request.tasks ?? []) {
+      inDegree.set(t.taskId, 0);
+      dependents.set(t.taskId, []);
+    }
+    for (const t of request.tasks ?? []) {
+      for (const depId of t.dependsOn ?? []) {
+        if (!taskIds.has(depId)) {
+          validationErrors.push(`Task "${t.taskId}" depends on unknown task "${depId}".`);
+        } else if (depId === t.taskId) {
+          validationErrors.push(`Task "${t.taskId}" cannot depend on itself.`);
+        } else {
+          inDegree.set(t.taskId, (inDegree.get(t.taskId) ?? 0) + 1);
+          dependents.get(depId)!.push(t.taskId);
+        }
+      }
+    }
+
+    const parallelWaves: string[][] = [];
+    const remaining = new Map(inDegree);
+    while (remaining.size > 0) {
+      const ready = Array.from(remaining.entries())
+        .filter(([, deg]) => deg === 0)
+        .map(([id]) => id);
+      if (ready.length === 0) {
+        validationErrors.push(
+          `Cyclic dependency detected among tasks: [${Array.from(remaining.keys()).join(', ')}].`
+        );
+        break;
+      }
+      parallelWaves.push(ready);
+      for (const id of ready) {
+        remaining.delete(id);
+        for (const nextId of dependents.get(id) ?? []) {
+          if (remaining.has(nextId)) {
+            remaining.set(nextId, remaining.get(nextId)! - 1);
+          }
+        }
+      }
+    }
+
+    // Compile & validate each individual task through the authoritative single-operation UOIC compiler
+    const plannedTasks: UoicPlannedTask[] = [];
+    for (const task of request.tasks ?? []) {
+      const compiledIr = await this.compile({
+        ...task.compileRequest,
+        actorId: task.compileRequest.actorId || request.actorId,
+      });
+      const irValidation = this.validateIR(compiledIr);
+
+      const taskBlockers = [...compiledIr.blockingReasons, ...irValidation.errors];
+      if (!compiledIr.executable) {
+        validationErrors.push(
+          `Task "${task.taskId}" (${compiledIr.genericOperation.operationKey}) is not executable: ${taskBlockers.join(' | ') || 'unsupported operation or missing authorization'}`
+        );
+      }
+      warnings.push(...irValidation.warnings.map((w) => `[${task.taskId}] ${w}`));
+
+      const requiredPerms = Array.from(
+        new Set([
+          ...(compiledIr.selectedImplementation?.requiredPermissions ?? []),
+          ...compiledIr.authorizationCheck.missingPermissions,
+        ])
+      );
+
+      plannedTasks.push({
+        taskId: task.taskId,
+        title: task.title || compiledIr.genericOperation.title,
+        dependsOn: [...(task.dependsOn ?? [])],
+        repeatable: task.repeatable ?? compiledIr.genericOperation.constraints.idempotent,
+        completionCriteria:
+          task.completionCriteria && task.completionCriteria.length > 0
+            ? [...task.completionCriteria]
+            : compiledIr.verificationRequirements.requiredOutputFields.map(
+                (f) => `Output must contain verified field "${f}".`
+              ),
+        requiredCapability: compiledIr.genericOperation.genericCapabilityId,
+        requiredPermissions: requiredPerms,
+        resourceConstraint: compiledIr.resourceArbitrationPreview
+          ? {
+              resourceKey: compiledIr.resourceArbitrationPreview.resourceKey,
+              mode:
+                compiledIr.genericOperation.constraints.mutatesDeviceState ||
+                compiledIr.genericOperation.constraints.requiresPhysicalTargetLock
+                  ? 'exclusive'
+                  : 'shared',
+              currentlyContended: compiledIr.resourceArbitrationPreview.currentlyContended,
+            }
+          : undefined,
+        alternatives: compiledIr.alternativePathways,
+        compiledIr,
+        irValidation,
+        executable: compiledIr.executable && irValidation.valid,
+        blockingReasons: taskBlockers,
+      });
+    }
+
+    const planCompletionCriteria =
+      request.completionCriteria && request.completionCriteria.length > 0
+        ? [...request.completionCriteria]
+        : [
+            `All ${plannedTasks.length} planned task(s) must complete in valid dependency order and pass output verification.`,
+          ];
+
+    return {
+      planId,
+      planVersion: UOIC_IR_VERSION,
+      compiledAt,
+      actorId: request.actorId,
+      intendedOutcome: request.intendedOutcome.trim(),
+      executed: false,
+      grantsAuthority: false,
+      valid: validationErrors.length === 0 && plannedTasks.length > 0,
+      validationErrors,
+      warnings,
+      tasks: plannedTasks,
+      parallelWaves,
+      completionCriteria: planCompletionCriteria,
+      replanHistory: [],
+    };
+  }
+
+  /**
+   * Replans a compiled multi-step UOIC plan when one or more target systems/devices become unavailable,
+   * attempting eligible alternative targets without bypassing permissions or capabilities.
+   */
+  async replanMultiStepPlan(
+    previousPlan: UoicMultiStepPlan,
+    params: {
+      unavailableSystemIds?: string[];
+      unavailableDeviceIds?: string[];
+      reason: string;
+    }
+  ): Promise<UoicMultiStepPlan> {
+    const blockedSystems = new Set(params.unavailableSystemIds ?? []);
+    const blockedDevices = new Set(params.unavailableDeviceIds ?? []);
+    const replannedTasks: UoicMultiStepPlanRequest['tasks'] = [];
+    const changedTaskIds: string[] = [];
+
+    for (const task of previousPlan.tasks) {
+      const targetSys = task.compiledIr.selectedTarget.systemId;
+      const targetDev = task.compiledIr.selectedTarget.deviceId;
+      const affected =
+        (targetSys !== undefined && blockedSystems.has(targetSys)) ||
+        (targetDev !== undefined && blockedDevices.has(targetDev));
+
+      if (!affected) {
+        replannedTasks.push({
+          taskId: task.taskId,
+          title: task.title,
+          dependsOn: task.dependsOn,
+          repeatable: task.repeatable,
+          completionCriteria: task.completionCriteria,
+          compileRequest: {
+            operationKey: task.compiledIr.genericOperation.operationKey,
+            actorId: previousPlan.actorId,
+            targetSystemId: targetSys,
+            targetDeviceId: targetDev,
+            parameters: task.compiledIr.normalizedIntent.parameters,
+          },
+        });
+        continue;
+      }
+
+      changedTaskIds.push(task.taskId);
+      // Look for an eligible non-blocked registered system offering the same USIC capability
+      const usicCapId = task.compiledIr.selectedImplementation?.targetMapping.usicCapabilityId;
+      const alternateSystem = usicCapId
+        ? this.deps.registry
+            .searchSystems({ capabilityId: usicCapId, includeExpired: false })
+            .find((s) => s.connected && !blockedSystems.has(s.systemId))
+        : undefined;
+
+      const alternateImpl = task.alternatives.find(
+        (a) =>
+          a.availableNow &&
+          a.implementationId !== task.compiledIr.selectedImplementation?.implementationId
+      );
+
+      replannedTasks.push({
+        taskId: task.taskId,
+        title: task.title,
+        dependsOn: task.dependsOn,
+        repeatable: task.repeatable,
+        completionCriteria: task.completionCriteria,
+        compileRequest: {
+          operationKey: task.compiledIr.genericOperation.operationKey,
+          actorId: previousPlan.actorId,
+          targetSystemId: alternateSystem?.systemId,
+          preferredManufacturerId: alternateImpl ? undefined : undefined,
+          parameters: task.compiledIr.normalizedIntent.parameters,
+        },
+      });
+    }
+
+    const nextPlan = await this.compileMultiStepPlan({
+      actorId: previousPlan.actorId,
+      intendedOutcome: previousPlan.intendedOutcome,
+      completionCriteria: previousPlan.completionCriteria,
+      tasks: replannedTasks,
+    });
+
+    // If an affected task still fell back onto an explicitly unavailable system/device, fail closed
+    for (const task of nextPlan.tasks) {
+      const sys = task.compiledIr.selectedTarget.systemId;
+      const dev = task.compiledIr.selectedTarget.deviceId;
+      if ((sys && blockedSystems.has(sys)) || (dev && blockedDevices.has(dev))) {
+        task.executable = false;
+        const msg = `Task "${task.taskId}" has no available alternate target after "${sys ?? dev}" became unavailable.`;
+        task.blockingReasons.push(msg);
+        nextPlan.validationErrors.push(msg);
+        nextPlan.valid = false;
+      }
+    }
+
+    nextPlan.replanHistory = [
+      ...previousPlan.replanHistory,
+      {
+        replannedAt: new Date().toISOString(),
+        previousPlanId: previousPlan.planId,
+        reason: params.reason,
+        affectedTaskIds: changedTaskIds,
+        succeeded: nextPlan.valid,
+      },
+    ];
+
+    return nextPlan;
+  }
 }
+
+export interface UoicMultiStepPlanRequest {
+  actorId: string;
+  intendedOutcome: string;
+  completionCriteria?: string[];
+  tasks: Array<{
+    taskId: string;
+    title?: string;
+    dependsOn?: string[];
+    repeatable?: boolean;
+    completionCriteria?: string[];
+    compileRequest: UoicCompileRequest;
+  }>;
+}
+
+export interface UoicPlannedTask {
+  taskId: string;
+  title: string;
+  dependsOn: string[];
+  repeatable: boolean;
+  completionCriteria: string[];
+  requiredCapability: string;
+  requiredPermissions: string[];
+  resourceConstraint?: {
+    resourceKey: string;
+    mode: 'shared' | 'exclusive';
+    currentlyContended: boolean;
+  };
+  alternatives: UoicAlternativePathway[];
+  compiledIr: UoicCompiledIR;
+  irValidation: UoicIRValidationReport;
+  executable: boolean;
+  blockingReasons: string[];
+}
+
+export interface UoicMultiStepPlan {
+  planId: string;
+  planVersion: string;
+  compiledAt: string;
+  actorId: string;
+  intendedOutcome: string;
+  executed: false;
+  grantsAuthority: false;
+  valid: boolean;
+  validationErrors: string[];
+  warnings: string[];
+  tasks: UoicPlannedTask[];
+  parallelWaves: string[][];
+  completionCriteria: string[];
+  replanHistory: Array<{
+    replannedAt: string;
+    previousPlanId: string;
+    reason: string;
+    affectedTaskIds: string[];
+    succeeded: boolean;
+  }>;
+}
+

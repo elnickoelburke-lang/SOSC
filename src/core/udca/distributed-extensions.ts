@@ -119,8 +119,32 @@ export interface CoordinationTuple {
   space: string;
   fields: Record<string, unknown>;
   publishedBy: string;
+  ownerId: string;
+  correlationId?: string;
+  idempotencyKey?: string;
+  allowedReaders?: string[];
+  allowedConsumers?: string[];
+  requiredScope?: string;
+  status: 'active' | 'claimed';
+  claimedBy?: string;
+  claimedAt?: string;
   publishedAt: string;
   expiresAt?: string;
+}
+
+export interface TuplePublishOptions {
+  ownerId?: string;
+  correlationId?: string;
+  idempotencyKey?: string;
+  allowedReaders?: string[];
+  allowedConsumers?: string[];
+  requiredScope?: string;
+}
+
+export interface TupleAccessOptions {
+  actorId?: string;
+  correlationId?: string;
+  includeClaimed?: boolean;
 }
 
 export class LindaTupleSpace {
@@ -133,18 +157,68 @@ export class LindaTupleSpace {
 
   async hydrate(): Promise<void> {
     const saved = await this.storage.list<CoordinationTuple>(TUPLE_SPACE_NS);
-    for (const t of saved) this.tuples.set(t.tupleId, t);
-  }
-
-  private pruneExpired(): void {
-    const now = Date.now();
-    for (const [id, t] of this.tuples.entries()) {
-      if (t.expiresAt && now > Date.parse(t.expiresAt)) this.tuples.delete(id);
+    for (const t of saved) {
+      if (!t?.tupleId) continue;
+      this.tuples.set(t.tupleId, {
+        ...t,
+        ownerId: t.ownerId ?? t.publishedBy,
+        status: t.status ?? 'active',
+      });
     }
+    await this.pruneExpiredNow();
   }
 
-  private matchesTemplate(tuple: CoordinationTuple, space: string, template: Record<string, unknown>): boolean {
+  private pruneExpired(): string[] {
+    const now = Date.now();
+    const expiredIds: string[] = [];
+    for (const [id, t] of this.tuples.entries()) {
+      if (t.expiresAt && now > Date.parse(t.expiresAt)) {
+        this.tuples.delete(id);
+        expiredIds.push(id);
+      }
+    }
+    return expiredIds;
+  }
+
+  async pruneExpiredNow(): Promise<number> {
+    const expiredIds = this.pruneExpired();
+    for (const id of expiredIds) {
+      await this.storage.delete(TUPLE_SPACE_NS, id);
+    }
+    return expiredIds.length;
+  }
+
+  private canRead(tuple: CoordinationTuple, actorId?: string): boolean {
+    if (!tuple.allowedReaders || tuple.allowedReaders.length === 0) return true;
+    if (!actorId) return false;
+    return (
+      actorId === tuple.ownerId ||
+      actorId === tuple.publishedBy ||
+      tuple.allowedReaders.includes(actorId) ||
+      tuple.allowedReaders.includes('*')
+    );
+  }
+
+  private canConsume(tuple: CoordinationTuple, actorId?: string): boolean {
+    if (!tuple.allowedConsumers || tuple.allowedConsumers.length === 0) return true;
+    if (!actorId) return false;
+    return (
+      actorId === tuple.ownerId ||
+      actorId === tuple.publishedBy ||
+      tuple.allowedConsumers.includes(actorId) ||
+      tuple.allowedConsumers.includes('*')
+    );
+  }
+
+  private matchesTemplate(
+    tuple: CoordinationTuple,
+    space: string,
+    template: Record<string, unknown>,
+    opts?: TupleAccessOptions
+  ): boolean {
     if (tuple.space !== space) return false;
+    if (opts?.correlationId && tuple.correlationId !== opts.correlationId) return false;
+    if (!opts?.includeClaimed && tuple.status === 'claimed') return false;
     for (const [k, expected] of Object.entries(template)) {
       if (expected === '*' || expected === undefined) continue;
       if (tuple.fields[k] !== expected) return false;
@@ -152,36 +226,122 @@ export class LindaTupleSpace {
     return true;
   }
 
-  async out(space: string, fields: Record<string, unknown>, publishedBy: string, ttlSeconds?: number): Promise<CoordinationTuple> {
-    this.pruneExpired();
+  async out(
+    space: string,
+    fields: Record<string, unknown>,
+    publishedBy: string,
+    ttlSeconds?: number,
+    options?: TuplePublishOptions
+  ): Promise<CoordinationTuple> {
+    const res = await this.outWithMetadata(space, fields, publishedBy, ttlSeconds, options);
+    return res.tuple;
+  }
+
+  async outWithMetadata(
+    space: string,
+    fields: Record<string, unknown>,
+    publishedBy: string,
+    ttlSeconds?: number,
+    options?: TuplePublishOptions
+  ): Promise<{ tuple: CoordinationTuple; deduplicated: boolean }> {
+    await this.pruneExpiredNow();
+    const normalizedSpace = space.trim() || 'default';
+
+    // Stage 7 duplicate handling via idempotencyKey within the same space
+    if (options?.idempotencyKey) {
+      for (const existing of this.tuples.values()) {
+        if (existing.space === normalizedSpace && existing.idempotencyKey === options.idempotencyKey) {
+          return { tuple: existing, deduplicated: true };
+        }
+      }
+    }
+
     const tuple: CoordinationTuple = {
       tupleId: `tup_${crypto.randomBytes(6).toString('hex')}`,
-      space: space.trim() || 'default',
+      space: normalizedSpace,
       fields: { ...fields },
       publishedBy,
+      ownerId: options?.ownerId ?? publishedBy,
+      correlationId: options?.correlationId,
+      idempotencyKey: options?.idempotencyKey,
+      allowedReaders: options?.allowedReaders ? [...options.allowedReaders] : undefined,
+      allowedConsumers: options?.allowedConsumers ? [...options.allowedConsumers] : undefined,
+      requiredScope: options?.requiredScope,
+      status: 'active',
       publishedAt: new Date().toISOString(),
       expiresAt: ttlSeconds ? new Date(Date.now() + ttlSeconds * 1000).toISOString() : undefined,
     };
     this.tuples.set(tuple.tupleId, tuple);
     await this.storage.set(TUPLE_SPACE_NS, tuple.tupleId, tuple);
-    return tuple;
+    return { tuple, deduplicated: false };
   }
 
-  rd(space: string, template: Record<string, unknown> = {}): CoordinationTuple[] {
+  rd(
+    space: string,
+    template: Record<string, unknown> = {},
+    options?: TupleAccessOptions
+  ): CoordinationTuple[] {
     this.pruneExpired();
-    return Array.from(this.tuples.values()).filter((t) => this.matchesTemplate(t, space, template));
+    return Array.from(this.tuples.values()).filter(
+      (t) => this.matchesTemplate(t, space, template, options) && this.canRead(t, options?.actorId)
+    );
   }
 
-  async take(space: string, template: Record<string, unknown> = {}): Promise<CoordinationTuple | null> {
-    this.pruneExpired();
+  async claim(
+    space: string,
+    template: Record<string, unknown>,
+    actorId: string,
+    options?: Omit<TupleAccessOptions, 'actorId'>
+  ): Promise<{ claimed: boolean; tuple: CoordinationTuple | null; deniedCount: number }> {
+    await this.pruneExpiredNow();
+    let deniedCount = 0;
     for (const t of this.tuples.values()) {
-      if (this.matchesTemplate(t, space, template)) {
-        this.tuples.delete(t.tupleId);
-        await this.storage.delete(TUPLE_SPACE_NS, t.tupleId);
-        return t;
+      if (!this.matchesTemplate(t, space, template, { ...options, includeClaimed: false })) continue;
+      if (!this.canConsume(t, actorId)) {
+        deniedCount++;
+        continue;
       }
+      t.status = 'claimed';
+      t.claimedBy = actorId;
+      t.claimedAt = new Date().toISOString();
+      await this.storage.set(TUPLE_SPACE_NS, t.tupleId, t);
+      return { claimed: true, tuple: { ...t }, deniedCount };
+    }
+    return { claimed: false, tuple: null, deniedCount };
+  }
+
+  async releaseClaim(tupleId: string, actorId: string): Promise<boolean> {
+    const t = this.tuples.get(tupleId);
+    if (!t || t.status !== 'claimed') return false;
+    if (t.claimedBy !== actorId && t.ownerId !== actorId) {
+      throw new Error(`Actor "${actorId}" is not authorized to release claim on tuple "${tupleId}".`);
+    }
+    t.status = 'active';
+    t.claimedBy = undefined;
+    t.claimedAt = undefined;
+    await this.storage.set(TUPLE_SPACE_NS, t.tupleId, t);
+    return true;
+  }
+
+  async take(
+    space: string,
+    template: Record<string, unknown> = {},
+    options?: TupleAccessOptions
+  ): Promise<CoordinationTuple | null> {
+    await this.pruneExpiredNow();
+    for (const t of this.tuples.values()) {
+      if (!this.matchesTemplate(t, space, template, options)) continue;
+      if (!this.canConsume(t, options?.actorId)) continue;
+      this.tuples.delete(t.tupleId);
+      await this.storage.delete(TUPLE_SPACE_NS, t.tupleId);
+      return t;
     }
     return null;
+  }
+
+  listSpaces(): string[] {
+    this.pruneExpired();
+    return Array.from(new Set(Array.from(this.tuples.values()).map((t) => t.space)));
   }
 
   size(): number {
@@ -213,6 +373,13 @@ export class DtnStoreAndForwardQueue {
 
   constructor(storage?: StorageAdapter) {
     this.storage = storage ?? new MemoryStorageAdapter();
+  }
+
+  async hydrate(): Promise<void> {
+    const saved = await this.storage.list<StoredDtnBundle>(DTN_BUNDLES_NS);
+    for (const b of saved) {
+      if (b?.bundleId) this.bundles.set(b.bundleId, b);
+    }
   }
 
   async enqueue(params: {
@@ -497,6 +664,14 @@ export class DistributedExtensionsHub {
     this.dtnQueue = new DtnStoreAndForwardQueue(storage);
     this.supervisor = new OtpSupervisionTree('one_for_one');
     this.telemetry = new OpenTelemetryCollector();
+  }
+
+  async hydrate(): Promise<void> {
+    await Promise.all([
+      this.crdt.hydrate(),
+      this.tupleSpace.hydrate(),
+      this.dtnQueue.hydrate(),
+    ]);
   }
 
   exportMcpToolDescriptors(

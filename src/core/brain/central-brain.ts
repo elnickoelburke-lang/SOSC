@@ -353,6 +353,20 @@ export class CentralApplicationBrain {
   private readonly storage: StorageAdapter;
   private privilegeRouter?: PrivilegeExecutionRouter;
   private udide?: UniversalDeviceDiscoveryEngine;
+  private executionOutcomeListener?: (evt: {
+    decisionId: string;
+    sourcePath: CabCoordinatedExecutionRequest['sourcePath'];
+    actorId: string;
+    targetSystemId: string;
+    executedOnNodeId: string;
+    capabilityId: string;
+    operationId: string;
+    succeeded: boolean;
+    durationMs: number;
+    errorCode?: string;
+    errorMessage?: string;
+    summary: string;
+  }) => Promise<void> | void;
 
   constructor(
     private readonly deps: {
@@ -386,6 +400,25 @@ export class CentralApplicationBrain {
 
   setUdide(udide: UniversalDeviceDiscoveryEngine): void {
     this.udide = udide;
+  }
+
+  setExecutionOutcomeListener(
+    listener: (evt: {
+      decisionId: string;
+      sourcePath: CabCoordinatedExecutionRequest['sourcePath'];
+      actorId: string;
+      targetSystemId: string;
+      executedOnNodeId: string;
+      capabilityId: string;
+      operationId: string;
+      succeeded: boolean;
+      durationMs: number;
+      errorCode?: string;
+      errorMessage?: string;
+      summary: string;
+    }) => Promise<void> | void
+  ): void {
+    this.executionOutcomeListener = listener;
   }
 
   async hydrate(): Promise<void> {
@@ -1227,6 +1260,25 @@ export class CentralApplicationBrain {
         : undefined,
     });
 
+    if (this.executionOutcomeListener) {
+      await this.executionOutcomeListener({
+        decisionId,
+        sourcePath: req.sourcePath,
+        actorId: req.actorId,
+        targetSystemId: execOutcome.targetSystemId,
+        executedOnNodeId: execOutcome.executedOnNodeId,
+        capabilityId: req.capabilityId,
+        operationId: req.operationId,
+        succeeded: execOutcome.succeeded,
+        durationMs,
+        errorCode: execOutcome.error?.code,
+        errorMessage: execOutcome.error?.message,
+        summary: execOutcome.succeeded
+          ? `CAB executed ${req.operationId} on ${execOutcome.targetType} target ${execOutcome.executedOnNodeId}/${execOutcome.targetSystemId} in ${durationMs}ms${failoverUsed ? ' (via failover)' : ''}.`
+          : `CAB execution of ${req.operationId} failed: ${execOutcome.error?.message ?? 'unknown error'}`,
+      });
+    }
+
     return {
       decisionId,
       succeeded: execOutcome.succeeded,
@@ -1966,6 +2018,130 @@ export class CentralApplicationBrain {
       },
       verifiedOnThisHost,
       outstandingPhysicalHardwareValidation,
+    };
+  }
+
+  /**
+   * Stage 4: Re-arbitrates a pending or active coordinated intent when runtime conditions change
+   * (e.g. target disappearance, URAL contention, or permission revocation) without bypassing security.
+   */
+  async reArbitrateOnConditionChange(params: {
+    actorId: string;
+    capabilityId: string;
+    operationId: string;
+    currentNodeId?: string;
+    currentSystemId?: string;
+    resourceKey?: string;
+    reason: string;
+    excludeNodeIds?: string[];
+    requireVerified?: boolean;
+  }): Promise<{
+    reArbitratedAt: string;
+    decision: 'proceed_primary' | 'reroute_alternate' | 'defer_contention' | 'deny_revoked_or_unauthorized' | 'unavailable';
+    selectedTarget?: CabTargetSelectionResult;
+    fenced: boolean;
+    contended: boolean;
+    rationale: string;
+  }> {
+    const reArbitratedAt = new Date().toISOString();
+    if (this.deps.sdim.getLifecycleState() === 'REVOKED' || this.deps.sdim.getLifecycleState() === 'SUSPENDED') {
+      return {
+        reArbitratedAt,
+        decision: 'deny_revoked_or_unauthorized',
+        fenced: false,
+        contended: false,
+        rationale: `Re-arbitration blocked fail-closed: local SDIM state is "${this.deps.sdim.getLifecycleState()}".`,
+      };
+    }
+
+    const rk = params.resourceKey ?? (params.currentSystemId ? `cap:${params.currentSystemId}:${params.capabilityId}` : undefined);
+    const fenced = rk
+      ? this.deps.arbitrator
+          .listFederationOwnership()
+          .some((f) => f.resourceKey === rk && Boolean(f.fencedLocalLeaseId && !f.fenceCleared))
+      : false;
+    const contended = rk ? this.deps.arbitrator.getContendedResourceKeys().includes(rk) : false;
+
+    const selection = await this.selectOptimalTarget({
+      capabilityId: params.capabilityId,
+      operationId: params.operationId,
+      excludeNodeIds: params.excludeNodeIds,
+      requireVerified: params.requireVerified,
+      allowRemote: true,
+    });
+
+    if (!selection.found || !selection.nodeId || !selection.systemId) {
+      return {
+        reArbitratedAt,
+        decision: 'unavailable',
+        selectedTarget: selection,
+        fenced,
+        contended,
+        rationale: `Re-arbitration (${params.reason}) found no eligible target: ${selection.rationale}`,
+      };
+    }
+
+    if (selection.targetType === 'local') {
+      const sys = this.deps.registry.getSystem(selection.systemId);
+      const opDef = sys?.contract.operations.find(
+        (o) => o.operationId === params.operationId && o.capabilityId === params.capabilityId
+      );
+      if (opDef && opDef.requiredPermissions.length > 0) {
+        const auth = await this.deps.security.authorize({
+          subjectSystemId: ORCHESTRATOR_SYSTEM_ID,
+          targetSystemId: selection.systemId,
+          capabilityId: params.capabilityId,
+          operationId: params.operationId,
+          requiredScopes: opDef.requiredPermissions,
+        });
+        if (!auth.allowed) {
+          return {
+            reArbitratedAt,
+            decision: 'deny_revoked_or_unauthorized',
+            selectedTarget: selection,
+            fenced,
+            contended,
+            rationale: `Re-arbitration (${params.reason}) denied: missing required permissions [${auth.missingScopes.join(', ')}] on "${selection.systemId}".`,
+          };
+        }
+      }
+    }
+
+    const rerouted =
+      (params.currentNodeId && selection.nodeId !== params.currentNodeId) ||
+      (params.currentSystemId && selection.systemId !== params.currentSystemId);
+
+    if (fenced && !rerouted) {
+      return {
+        reArbitratedAt,
+        decision: 'defer_contention',
+        selectedTarget: selection,
+        fenced,
+        contended,
+        rationale: `Re-arbitration (${params.reason}) deferred: resource "${rk}" is quarantined under URAL hardware fence with no un-fenced alternate.`,
+      };
+    }
+
+    if (contended && !rerouted) {
+      return {
+        reArbitratedAt,
+        decision: 'defer_contention',
+        selectedTarget: selection,
+        fenced,
+        contended,
+        rationale: `Re-arbitration (${params.reason}) advises serialization/deferral: resource "${rk}" is currently contended in URAL.`,
+      };
+    }
+
+    return {
+      reArbitratedAt,
+      decision: rerouted ? 'reroute_alternate' : 'proceed_primary',
+      selectedTarget: selection,
+      fenced,
+      contended,
+      rationale: rerouted
+        ? `Re-arbitration (${params.reason}) rerouted to verified alternate ${selection.nodeId}/${selection.systemId}.`
+        : `Re-arbitration (${params.reason}) confirmed primary target ${selection.nodeId}/${selection.systemId} remains authorized and available.`,
     };
   }
 }

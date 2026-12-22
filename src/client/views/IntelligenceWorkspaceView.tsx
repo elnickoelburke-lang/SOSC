@@ -18,10 +18,13 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
+import { Compass } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { soscApi } from '../api';
+import { GeneralIntelligenceTab } from './GeneralIntelligenceTab';
 
 type WorkspaceTab =
+  | 'general_intelligence'
   | 'collective_ai'
   | 'discovery'
   | 'knowledge'
@@ -34,6 +37,7 @@ type WorkspaceTab =
 interface IntelligenceWorkspaceViewProps {
   udideData: any;
   intelligenceData: any;
+  gilData: any;
   udcrData: any;
   onRefresh: () => Promise<void>;
 }
@@ -129,10 +133,11 @@ function formatIsoShort(iso?: string): string {
 export function IntelligenceWorkspaceView({
   udideData,
   intelligenceData,
+  gilData,
   udcrData,
   onRefresh,
 }: IntelligenceWorkspaceViewProps) {
-  const [tab, setTab] = useState<WorkspaceTab>('collective_ai');
+  const [tab, setTab] = useState<WorkspaceTab>('general_intelligence');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ kind: 'info' | 'error' | 'success'; text: string } | null>(null);
 
@@ -608,6 +613,7 @@ export function IntelligenceWorkspaceView({
   }
 
   const tabs: Array<{ id: WorkspaceTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { id: 'general_intelligence', label: 'General Intelligence', icon: Compass },
     { id: 'collective_ai', label: 'Collective AI', icon: BookOpen },
     { id: 'discovery', label: 'Universal Discovery', icon: Globe },
     { id: 'knowledge', label: 'Knowledge Index (UTKI)', icon: Database },
@@ -737,6 +743,11 @@ export function IntelligenceWorkspaceView({
           })}
         </nav>
       </div>
+
+      {/* TAB 0: GENERAL INTELLIGENCE LAYER */}
+      {tab === 'general_intelligence' ? (
+        <GeneralIntelligenceTab gilData={gilData} onRefresh={onRefresh} onBanner={setBanner} />
+      ) : null}
 
       {/* TAB 1: COLLECTIVE AI CHAT & COUNCIL */}
       {tab === 'collective_ai' ? (

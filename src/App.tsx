@@ -48,6 +48,7 @@ export default function App() {
   const [eacData, setEacData] = useState<any>(null);
   const [udideData, setUdideData] = useState<any>(null);
   const [intelligenceData, setIntelligenceData] = useState<any>(null);
+  const [gilData, setGilData] = useState<any>(null);
 
   const refreshAll = useCallback(async () => {
     setRefreshing(true);
@@ -75,6 +76,7 @@ export default function App() {
         eacRes,
         udideRes,
         intelRes,
+        gilRes,
       ] = await Promise.all([
         soscApi.getAuthStatus(),
         soscApi.getOverview(),
@@ -97,6 +99,7 @@ export default function App() {
         soscApi.getEacOverview(),
         soscApi.getUdideOverview(),
         soscApi.getIntelligenceOverview(),
+        soscApi.getGilOverview(),
       ]);
 
       setAuthStatus(authRes);
@@ -120,6 +123,7 @@ export default function App() {
       setEacData(eacRes);
       setUdideData(udideRes);
       setIntelligenceData(intelRes);
+      setGilData(gilRes);
     } catch (err) {
       setLoadError((err as Error).message);
     } finally {
@@ -182,6 +186,7 @@ export default function App() {
             <IntelligenceWorkspaceView
               udideData={udideData}
               intelligenceData={intelligenceData}
+              gilData={gilData}
               udcrData={udcrData}
               onRefresh={refreshAll}
             />

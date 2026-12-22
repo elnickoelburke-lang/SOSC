@@ -1015,4 +1015,138 @@ export const soscApi = {
       method: 'POST',
       body: JSON.stringify(patch),
     }),
+
+  // General Intelligence Layer (GIL)
+  getGilOverview: () => apiRequest<any>('/intelligence/gil/overview'),
+  gilObserve: (body: {
+    captureEnvironment?: boolean;
+    adapterIds?: string[];
+    domain?: string;
+    subjectRef?: string;
+    attributeKey?: string;
+    statement?: string;
+    epistemicOrigin?: 'physically_observed' | 'directly_observed' | 'verified' | 'inferred' | 'simulated';
+    sourceKind?: string;
+    sourceRef?: string;
+    confidence?: number;
+    scope?: string;
+    validUntilIso?: string;
+    cycleId?: string;
+  }) =>
+    apiRequest<any>('/intelligence/gil/observe', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  gilFormulateHypothesis: (body: {
+    domain: string;
+    subjectRef: string;
+    unknownCondition: string;
+    explanations: Array<{ statement: string; initialConfidence?: number }>;
+    distinguishingEvidenceNeeded: string[];
+    scope?: string;
+    validUntilIso?: string;
+    cycleId?: string;
+  }) =>
+    apiRequest<any>('/intelligence/gil/hypotheses', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  gilRequestHypothesisVerification: (
+    hypothesisId: string,
+    body: {
+      method: string;
+      description: string;
+      requiredPermissions?: string[];
+      targetSystemId?: string;
+      safetyConstraints?: string[];
+    }
+  ) =>
+    apiRequest<any>(`/intelligence/gil/hypotheses/${encodeURIComponent(hypothesisId)}/request-verification`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  gilEvaluateHypothesis: (
+    hypothesisId: string,
+    body: {
+      outcome: 'supported' | 'refuted' | 'inconclusive' | 'revalidation_required';
+      evidenceSummary: string;
+      epistemicOrigin: 'physically_observed' | 'directly_observed' | 'verified' | 'inferred' | 'simulated';
+      selectedExplanationId?: string;
+      supportingObservationIds?: string[];
+      confidenceOverride?: number;
+    }
+  ) =>
+    apiRequest<any>(`/intelligence/gil/hypotheses/${encodeURIComponent(hypothesisId)}/evaluate`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  gilGenerateRecommendation: (body: {
+    domain: string;
+    subjectRef: string;
+    objective: string;
+    proposedCapabilityId?: string;
+    proposedOperationId?: string;
+    preferredSystemId?: string;
+    requiredScopes?: string[];
+    collaborativeSessionId?: string;
+    cycleId?: string;
+  }) =>
+    apiRequest<any>('/intelligence/gil/recommend', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  gilCoordinateRecommendation: (
+    recommendationId: string,
+    body: {
+      explicitOperatorApproval: boolean;
+      executeNow?: boolean;
+      operationInput?: Record<string, unknown>;
+    }
+  ) =>
+    apiRequest<any>(`/intelligence/gil/recommendations/${encodeURIComponent(recommendationId)}/coordinate`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  gilReflect: (body: {
+    domain: string;
+    subjectRef: string;
+    operationRef: string;
+    expectedOutcome: string;
+    actualOutcome: string;
+    succeeded: boolean;
+    epistemicOrigin?: 'physically_observed' | 'directly_observed' | 'verified' | 'inferred' | 'simulated';
+    lessonLearned: string;
+    recommendationId?: string;
+    hypothesisId?: string;
+    validUntilIso?: string;
+    cycleId?: string;
+  }) =>
+    apiRequest<any>('/intelligence/gil/reflect', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  gilReevaluate: () =>
+    apiRequest<any>('/intelligence/gil/reevaluate', {
+      method: 'POST',
+      body: '{}',
+    }),
+  gilStartCycle: (body: { domain: string; subjectRef: string; objective: string; readOnlyMode?: boolean }) =>
+    apiRequest<any>('/intelligence/gil/cycles', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  gilAdvanceCycle: (
+    cycleId: string,
+    body: { nextStage: string; note: string; pauseForHuman?: boolean }
+  ) =>
+    apiRequest<any>(`/intelligence/gil/cycles/${encodeURIComponent(cycleId)}/advance`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  gilTerminateCycle: (cycleId: string, reason: string) =>
+    apiRequest<any>(`/intelligence/gil/cycles/${encodeURIComponent(cycleId)}/terminate`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
 };
+

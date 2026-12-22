@@ -61,7 +61,13 @@ import { CapabilityNegotiator } from './udca/negotiator.js';
 import { SignedNodeStateSnapshot, SignedUdcaNodeManifest, UDCA_SPEC_VERSION } from './udca/types.js';
 import { UniversalProtocolFabric } from './upf/index.js';
 import { UniversalDeviceDiscoveryEngine } from './udide/index.js';
-import { CollaborativeIntelligenceEngine } from './intelligence/index.js';
+import { CollaborativeIntelligenceEngine, GeneralIntelligenceLayer } from './intelligence/index.js';
+import {
+  AdaptivePathSelector,
+  MultiHopPitStopCoordinator,
+  OperationContinuityManager,
+  TopologyRelationshipGraph,
+} from './coordination/index.js';
 import { USIC_CURRENT_VERSION } from './usic/types.js';
 import { WindowsHostAgentManager } from './windows/windows-host-agent.js';
 
@@ -109,6 +115,11 @@ export class SoSCPlatform {
   readonly operations: OperationalIntelligenceCoordinator;
   readonly udide: UniversalDeviceDiscoveryEngine;
   readonly intelligence: CollaborativeIntelligenceEngine;
+  readonly generalIntelligence: GeneralIntelligenceLayer;
+  readonly topology: TopologyRelationshipGraph;
+  readonly pathSelector: AdaptivePathSelector;
+  readonly multiHop: MultiHopPitStopCoordinator;
+  readonly continuity: OperationContinuityManager;
   readonly workspaceRoot: string;
 
   private readonly tcpTransport = new TcpSocketTransport();
@@ -214,7 +225,7 @@ export class SoSCPlatform {
       targetLocks: this.targetLocks,
       storage: this.storage,
     });
-    this.distributedExtensions = new DistributedExtensionsHub(() => this.nodeIdentity.getNodeId());
+    this.distributedExtensions = new DistributedExtensionsHub(() => this.nodeIdentity.getNodeId(), this.storage);
     this.dacp = new DacpNodeEngine({
       label: 'sosc-platform',
       storage: this.storage,
@@ -327,11 +338,77 @@ export class SoSCPlatform {
       security: this.security,
       udide: this.udide,
     });
+    this.generalIntelligence = new GeneralIntelligenceLayer({
+      storage: this.storage,
+      brain: this.brain,
+      registry: this.registry,
+      udcr: this.udcr,
+      arbitrator: this.arbitrator,
+      federation: this.federation,
+      security: this.security,
+      sdim: this.sdim,
+      saie: this.saie,
+      nodeIdentity: this.nodeIdentity,
+      udide: this.udide,
+      collaborative: this.intelligence,
+      operations: this.operations,
+      eac: this.eac,
+    });
+    this.topology = new TopologyRelationshipGraph({
+      nodeIdentity: this.nodeIdentity,
+      registry: this.registry,
+      udcr: this.udcr,
+      federation: this.federation,
+      tupleSpace: this.distributedExtensions.tupleSpace,
+    });
+    this.pathSelector = new AdaptivePathSelector({
+      topology: this.topology,
+      arbitrator: this.arbitrator,
+      security: this.security,
+      sdim: this.sdim,
+      saie: this.saie,
+      storage: this.storage,
+    });
+    this.multiHop = new MultiHopPitStopCoordinator({
+      topology: this.topology,
+      pathSelector: this.pathSelector,
+      arbitrator: this.arbitrator,
+      security: this.security,
+      tupleSpace: this.distributedExtensions.tupleSpace,
+      dtnQueue: this.distributedExtensions.dtnQueue,
+    });
+    this.continuity = new OperationContinuityManager({
+      uoic: this.operations.uoic,
+      uecl: this.operations.uecl,
+      arbitrator: this.arbitrator,
+      sdim: this.sdim,
+      security: this.security,
+      tupleSpace: this.distributedExtensions.tupleSpace,
+      storage: this.storage,
+    });
+    this.eac.setCoordinationHooks({
+      topology: this.topology,
+      pathSelector: this.pathSelector,
+      continuity: this.continuity,
+      uecl: this.operations.uecl,
+    });
 
     // Close the 7-stage continuous operational learning feedback loop:
     // CAB, UOIC, and UECL consult UDIDE/UTKI + Operational Memory (advisory only)
-    // and feed verified execution outcomes back into persistent operational memory & UTKI refinement.
+    // and feed verified execution outcomes back into persistent operational memory, UTKI refinement, and GIL reflection.
     this.brain.setUdide(this.udide);
+    this.brain.setExecutionOutcomeListener(async (evt) => {
+      await this.generalIntelligence.ingestOperationalOutcome({
+        sourceSubsystem: 'cab',
+        subjectRef: evt.targetSystemId,
+        operationRef: evt.operationId,
+        succeeded: evt.succeeded,
+        durationMs: evt.durationMs,
+        errorCode: evt.errorCode,
+        errorMessage: evt.errorMessage,
+        summary: evt.summary,
+      });
+    });
     this.operations.setUdide(this.udide);
     this.operations.uecl.setExecutionOutcomeListener(async (evt) => {
       if (evt.delegatedToCab) return; // Recorded with full CAB arbitration context inside CentralApplicationBrain
@@ -350,6 +427,15 @@ export class SoSCPlatform {
         evidenceSummary: evt.summary,
       });
       await this.udide.refineKnowledgeFromOutcome(opRec);
+      await this.generalIntelligence.ingestOperationalOutcome({
+        sourceSubsystem: 'uecl',
+        subjectRef: evt.targetDeviceId ?? evt.targetSystemId ?? evt.targetNodeId,
+        operationRef: evt.operationKey,
+        succeeded: evt.succeeded,
+        errorCode: evt.errorCode,
+        errorMessage: evt.errorMessage,
+        summary: evt.summary,
+      });
     });
 
     // Propagate mid-session SecurityEngine grant revocations immediately into URAL, ARE, and Authority Memory
@@ -357,6 +443,7 @@ export class SoSCPlatform {
     this.security.setGrantRevocationListener(async (grant, reason) => {
       const fullReason = `SecurityEngine grant "${grant.grantId}" revoked: ${reason}`;
       await this.arbitrator.revokeActorAccess(grant.subjectSystemId, fullReason);
+      this.topology.revokeRelayAuthorization(grant.subjectSystemId, fullReason);
       await this.operations.are.handleRevocationInterrupt({
         subjectId: grant.subjectSystemId,
         reason: fullReason,
@@ -434,6 +521,18 @@ export class SoSCPlatform {
         },
         note: evt.errorCode ? `Step failed (${evt.errorCode})` : `Step ${evt.operationId} verified`,
       });
+      await this.generalIntelligence.ingestOperationalOutcome({
+        sourceSubsystem: 'orchestration',
+        subjectRef: evt.systemId,
+        operationRef: evt.operationId,
+        succeeded: evt.succeeded,
+        durationMs: evt.durationMs,
+        errorCode: evt.errorCode,
+        errorMessage: evt.errorCode ? `Step failed (${evt.errorCode})` : undefined,
+        summary: evt.succeeded
+          ? `Authorized step ${evt.operationId} succeeded in ${evt.durationMs}ms.`
+          : `Authorized step ${evt.operationId} failed (${evt.errorCode ?? 'error'}).`,
+      });
     });
 
     // Register genuine active OSI transports across Layer 4 and Layer 7
@@ -472,8 +571,13 @@ export class SoSCPlatform {
     await this.operations.hydrate();
     await this.udide.hydrate();
     await this.intelligence.hydrate();
+    await this.generalIntelligence.hydrate();
+    await this.distributedExtensions.hydrate();
+    await this.pathSelector.hydrate();
+    await this.continuity.hydrate();
     await this.arbitrator.discoverLocalResources(this.nodeIdentity.getNodeId());
     await this.secureElement.discoverReaders();
+    await this.topology.discoverLocalTopology();
 
     // Provision core orchestrator cryptographic identity and active session
     const { issuedSecret } = await this.security.registerIdentity(

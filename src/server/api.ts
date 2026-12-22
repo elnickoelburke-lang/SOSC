@@ -4257,5 +4257,465 @@ export function createApiRouter(
     }
   });
 
+  // =========================================================================
+  // General Intelligence Layer (GIL) — Unified Domain-Independent Reasoning
+  // =========================================================================
+  router.get('/intelligence/gil/overview', (_req, res) => {
+    try {
+      res.json(platform.generalIntelligence.getOverview());
+    } catch (err) {
+      sendError(res, 500, 'GIL_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/intelligence/gil/observe', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const actorId = (req as unknown as { operatorSession?: { actorId?: string } }).operatorSession?.actorId ?? 'operator';
+      if (body.captureEnvironment === true) {
+        const result = await platform.generalIntelligence.captureEnvironmentObservations({
+          adapterIds: Array.isArray(body.adapterIds) ? body.adapterIds.map(String) : undefined,
+          actorId,
+        });
+        res.json(result);
+        return;
+      }
+      const record = await platform.generalIntelligence.recordObservation({
+        domain: String(body.domain ?? 'general'),
+        subjectRef: String(body.subjectRef ?? ''),
+        attributeKey: String(body.attributeKey ?? 'state'),
+        statement: String(body.statement ?? ''),
+        structuredValue:
+          body.structuredValue && typeof body.structuredValue === 'object' ? body.structuredValue : undefined,
+        epistemicOrigin: body.epistemicOrigin ?? 'directly_observed',
+        sourceKind: body.sourceKind ?? 'operator_input',
+        sourceAdapterId: String(body.sourceAdapterId ?? body.sourceRef ?? `operator:${actorId}`),
+        sourceActorId: actorId,
+        confidence: typeof body.confidence === 'number' ? body.confidence : undefined,
+        scope: typeof body.scope === 'string' ? body.scope : undefined,
+        validUntilIso: typeof body.validUntilIso === 'string' ? body.validUntilIso : undefined,
+      });
+      res.status(201).json(record);
+    } catch (err) {
+      sendError(res, 400, 'GIL_OBSERVE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/intelligence/gil/hypotheses', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const actorId = (req as unknown as { operatorSession?: { actorId?: string } }).operatorSession?.actorId ?? 'operator';
+      const hyp = await platform.generalIntelligence.formulateHypothesis({
+        domain: String(body.domain ?? 'general'),
+        subjectRef: String(body.subjectRef ?? ''),
+        unknownCondition: String(body.unknownCondition ?? ''),
+        explanations: Array.isArray(body.explanations)
+          ? body.explanations.map((e: Record<string, unknown>) => ({
+              statement: String(e?.statement ?? ''),
+              distinguishingEvidenceRequired:
+                typeof e?.distinguishingEvidenceRequired === 'string'
+                  ? e.distinguishingEvidenceRequired
+                  : undefined,
+              initialConfidence: typeof e?.initialConfidence === 'number' ? e.initialConfidence : undefined,
+            }))
+          : [],
+        distinguishingEvidenceNeeded: Array.isArray(body.distinguishingEvidenceNeeded)
+          ? body.distinguishingEvidenceNeeded.map(String)
+          : undefined,
+        validUntilIso: typeof body.validUntilIso === 'string' ? body.validUntilIso : undefined,
+        actorId,
+      });
+      res.status(201).json(hyp);
+    } catch (err) {
+      sendError(res, 400, 'GIL_HYPOTHESIS_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post(
+    '/intelligence/gil/hypotheses/:hypothesisId/request-verification',
+    sessionGuard.requireOperatorSession,
+    async (req, res) => {
+      try {
+        const body = req.body ?? {};
+        const actorId = (req as unknown as { operatorSession?: { actorId?: string } }).operatorSession?.actorId ?? 'operator';
+        const allowedMethods = [
+          'read_only_probe',
+          'operator_inspection',
+          'cab_preflight_check',
+          'isolated_conformance_test',
+          'external_documentation',
+        ] as const;
+        const rawMethod = String(body.method ?? 'read_only_probe');
+        const method = (allowedMethods as readonly string[]).includes(rawMethod)
+          ? (rawMethod as (typeof allowedMethods)[number])
+          : 'read_only_probe';
+        const updated = await platform.generalIntelligence.requestHypothesisVerification(
+          String(req.params.hypothesisId),
+          {
+            method,
+            proposedCheck: String(body.proposedCheck ?? body.description ?? 'Read-only verification check'),
+            requiredCapabilityId: typeof body.requiredCapabilityId === 'string' ? body.requiredCapabilityId : undefined,
+            requiredOperationId: typeof body.requiredOperationId === 'string' ? body.requiredOperationId : undefined,
+            actorId,
+          }
+        );
+        res.json(updated);
+      } catch (err) {
+        sendError(res, 400, 'GIL_VERIFICATION_REQUEST_ERROR', (err as Error).message);
+      }
+    }
+  );
+
+  router.post(
+    '/intelligence/gil/hypotheses/:hypothesisId/evaluate',
+    sessionGuard.requireOperatorSession,
+    async (req, res) => {
+      try {
+        const body = req.body ?? {};
+        const actorId = (req as unknown as { operatorSession?: { actorId?: string } }).operatorSession?.actorId ?? 'operator';
+        const updated = await platform.generalIntelligence.evaluateHypothesisEvidence(
+          String(req.params.hypothesisId),
+          {
+            outcome: body.outcome ?? 'inconclusive',
+            evidenceSummary: String(body.evidenceSummary ?? ''),
+            epistemicOrigin: body.epistemicOrigin ?? 'inferred',
+            selectedExplanationId: typeof body.selectedExplanationId === 'string' ? body.selectedExplanationId : undefined,
+            supportingObservationIds: Array.isArray(body.supportingObservationIds)
+              ? body.supportingObservationIds.map(String)
+              : undefined,
+            confidenceOverride: typeof body.confidenceOverride === 'number' ? body.confidenceOverride : undefined,
+            actorId,
+          }
+        );
+        res.json(updated);
+      } catch (err) {
+        sendError(res, 400, 'GIL_HYPOTHESIS_EVALUATE_ERROR', (err as Error).message);
+      }
+    }
+  );
+
+  router.post('/intelligence/gil/recommend', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const actorId = (req as unknown as { operatorSession?: { actorId?: string } }).operatorSession?.actorId ?? 'operator';
+      const rec = await platform.generalIntelligence.generateRecommendation({
+        domain: String(body.domain ?? 'general'),
+        subjectRef: String(body.subjectRef ?? ''),
+        objective: String(body.objective ?? ''),
+        proposedCapabilityId: typeof body.proposedCapabilityId === 'string' && body.proposedCapabilityId.trim()
+          ? body.proposedCapabilityId.trim()
+          : undefined,
+        proposedOperationId: typeof body.proposedOperationId === 'string' && body.proposedOperationId.trim()
+          ? body.proposedOperationId.trim()
+          : undefined,
+        preferredSystemId: typeof body.preferredSystemId === 'string' && body.preferredSystemId.trim()
+          ? body.preferredSystemId.trim()
+          : undefined,
+        requiredScopes: Array.isArray(body.requiredScopes) ? body.requiredScopes.map(String) : undefined,
+        collaborativeSessionId: typeof body.collaborativeSessionId === 'string' ? body.collaborativeSessionId : undefined,
+        actorId,
+        cycleId: typeof body.cycleId === 'string' ? body.cycleId : undefined,
+      });
+      res.status(201).json(rec);
+    } catch (err) {
+      sendError(res, 400, 'GIL_RECOMMEND_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post(
+    '/intelligence/gil/recommendations/:recommendationId/coordinate',
+    sessionGuard.requireOperatorSession,
+    async (req, res) => {
+      try {
+        const body = req.body ?? {};
+        const actorId = (req as unknown as { operatorSession?: { actorId?: string } }).operatorSession?.actorId ?? 'operator';
+        const result = await platform.generalIntelligence.coordinateRecommendationThroughCab(
+          String(req.params.recommendationId),
+          {
+            actorId,
+            operatorApproved: body.operatorApproved === true || body.explicitOperatorApproval === true,
+            executeIfAuthorized: body.executeIfAuthorized === true || body.executeNow === true,
+            input:
+              body.input && typeof body.input === 'object'
+                ? body.input
+                : body.operationInput && typeof body.operationInput === 'object'
+                  ? body.operationInput
+                  : undefined,
+          }
+        );
+        res.json(result);
+      } catch (err) {
+        sendError(res, 400, 'GIL_COORDINATE_ERROR', (err as Error).message);
+      }
+    }
+  );
+
+  router.post('/intelligence/gil/reflect', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const actorId = (req as unknown as { operatorSession?: { actorId?: string } }).operatorSession?.actorId ?? 'operator';
+      const lesson = await platform.generalIntelligence.reflectOnOutcome({
+        domain: String(body.domain ?? 'general'),
+        subjectRef: String(body.subjectRef ?? ''),
+        operationRef: String(body.operationRef ?? ''),
+        expectedOutcome: String(body.expectedOutcome ?? ''),
+        actualOutcome: String(body.actualOutcome ?? ''),
+        matchedExpectation:
+          body.matchedExpectation !== undefined ? Boolean(body.matchedExpectation) : body.succeeded === true,
+        epistemicOrigin: body.epistemicOrigin ?? 'verified',
+        sourceProvenance: String(body.sourceProvenance ?? 'operator_api_reflection'),
+        recommendationId: typeof body.recommendationId === 'string' ? body.recommendationId : undefined,
+        hypothesisId: typeof body.hypothesisId === 'string' ? body.hypothesisId : undefined,
+        validUntilIso: typeof body.validUntilIso === 'string' ? body.validUntilIso : undefined,
+        actorId,
+      });
+      res.status(201).json(lesson);
+    } catch (err) {
+      sendError(res, 400, 'GIL_REFLECT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/intelligence/gil/reevaluate', sessionGuard.requireOperatorSession, async (_req, res) => {
+    try {
+      const report = await platform.generalIntelligence.reevaluateStaleAndContradictoryKnowledge();
+      res.json(report);
+    } catch (err) {
+      sendError(res, 500, 'GIL_REEVALUATE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/intelligence/gil/cycles', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const actorId = (req as unknown as { operatorSession?: { actorId?: string } }).operatorSession?.actorId ?? 'operator';
+      const cycle = await platform.generalIntelligence.startIntelligenceCycle({
+        domain: String(body.domain ?? 'general'),
+        subjectRef: String(body.subjectRef ?? 'environment'),
+        objective: String(body.objective ?? ''),
+        readOnlyMode: body.readOnlyMode !== false,
+        actorId,
+      });
+      res.status(201).json(cycle);
+    } catch (err) {
+      sendError(res, 400, 'GIL_CYCLE_START_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/intelligence/gil/cycles/:cycleId/advance', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const actorId = (req as unknown as { operatorSession?: { actorId?: string } }).operatorSession?.actorId ?? 'operator';
+      const updated = await platform.generalIntelligence.advanceIntelligenceCycle(String(req.params.cycleId), {
+        nextStage: body.nextStage,
+        note: String(body.note ?? ''),
+        pauseForHuman: body.pauseForHuman === true,
+        actorId,
+      });
+      res.json(updated);
+    } catch (err) {
+      sendError(res, 400, 'GIL_CYCLE_ADVANCE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/intelligence/gil/cycles/:cycleId/terminate', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const actorId = (req as unknown as { operatorSession?: { actorId?: string } }).operatorSession?.actorId ?? 'operator';
+      const updated = await platform.generalIntelligence.terminateIntelligenceCycle(
+        String(req.params.cycleId),
+        String(body.reason ?? 'Terminated by operator'),
+        actorId
+      );
+      res.json(updated);
+    } catch (err) {
+      sendError(res, 400, 'GIL_CYCLE_TERMINATE_ERROR', (err as Error).message);
+    }
+  });
+
+  // =========================================================================
+  // Device-Agnostic Systems-of-Systems Coordination APIs (Stages 1–11)
+  // =========================================================================
+
+  router.get('/coordination/overview', async (_req, res) => {
+    try {
+      const overview = await platform.eac.getCoordinationOverview();
+      res.json({
+        ...overview,
+        tupleSpace: {
+          size: platform.distributedExtensions.tupleSpace.size(),
+          spaces: platform.distributedExtensions.tupleSpace.listSpaces(),
+        },
+        dtnQueuedBundles: platform.distributedExtensions.dtnQueue
+          .listBundles()
+          .filter((b) => b.status === 'queued_for_link').length,
+      });
+    } catch (err) {
+      sendError(res, 500, 'COORDINATION_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/coordination/adapters/matrix', async (_req, res) => {
+    try {
+      res.json(await platform.operations.uecl.buildAdapterSupportMatrix());
+    } catch (err) {
+      sendError(res, 500, 'ADAPTER_MATRIX_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/coordination/topology/discover', sessionGuard.requireOperatorSession, async (_req, res) => {
+    try {
+      const result = await platform.topology.discoverLocalTopology();
+      res.json({
+        ...result,
+        snapshot: platform.topology.getSnapshot(),
+      });
+    } catch (err) {
+      sendError(res, 500, 'TOPOLOGY_DISCOVER_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/coordination/plans/compile', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.intendedOutcome !== 'string' || !Array.isArray(body.tasks)) {
+        sendError(res, 400, 'INVALID_MULTI_STEP_PLAN', 'intendedOutcome (string) and tasks (array) are required.');
+        return;
+      }
+      const plan = await platform.operations.uoic.compileMultiStepPlan({
+        actorId: getOperatorId(req),
+        intendedOutcome: body.intendedOutcome,
+        completionCriteria: Array.isArray(body.completionCriteria) ? body.completionCriteria.map(String) : undefined,
+        tasks: body.tasks,
+      });
+      res.status(plan.valid ? 200 : 422).json(plan);
+    } catch (err) {
+      sendError(res, 400, 'MULTI_STEP_COMPILE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/coordination/plans/execute', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (!body.plan || typeof body.plan !== 'object') {
+        sendError(res, 400, 'INVALID_TRACKED_PLAN', 'A compiled UOIC multi-step plan object is required.');
+        return;
+      }
+      const actorId = getOperatorId(req);
+      const tracked = await platform.continuity.executeTrackedPlan(body.plan, {
+        actorId,
+        explicitApprovalGranted: body.explicitApprovalGranted === true,
+        approvedBy: body.explicitApprovalGranted === true ? actorId : undefined,
+        selectedPathId: typeof body.selectedPathId === 'string' ? body.selectedPathId : undefined,
+        maxRetries: typeof body.maxRetries === 'number' ? body.maxRetries : undefined,
+      });
+      res.status(tracked.status === 'completed' ? 200 : 202).json(tracked);
+    } catch (err) {
+      sendError(res, 400, 'TRACKED_EXECUTION_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/coordination/paths/select', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const sourceNodeId =
+        typeof body.sourceNodeId === 'string' && body.sourceNodeId.trim()
+          ? body.sourceNodeId.trim()
+          : platform.nodeIdentity.getNodeId();
+      const targetNodeId = typeof body.targetNodeId === 'string' ? body.targetNodeId.trim() : '';
+      if (!targetNodeId) {
+        sendError(res, 400, 'INVALID_PATH_SELECT', 'targetNodeId is required.');
+        return;
+      }
+      const selection = await platform.pathSelector.selectBestPath({
+        actorId: getOperatorId(req),
+        sourceNodeId,
+        targetNodeId,
+        targetSystemId: typeof body.targetSystemId === 'string' ? body.targetSystemId : undefined,
+        capabilityId: typeof body.capabilityId === 'string' ? body.capabilityId : undefined,
+        operationId: typeof body.operationId === 'string' ? body.operationId : undefined,
+        requiredPermissions: Array.isArray(body.requiredPermissions) ? body.requiredPermissions.map(String) : undefined,
+        requireVerifiedCapability: body.requireVerifiedCapability === true,
+        priority: typeof body.priority === 'number' ? body.priority : undefined,
+        urgency: body.urgency,
+        preferLowPower: body.preferLowPower === true,
+        preferHighBandwidth: body.preferHighBandwidth === true,
+        maxHops: typeof body.maxHops === 'number' ? body.maxHops : undefined,
+        resourceKey: typeof body.resourceKey === 'string' ? body.resourceKey : undefined,
+      });
+      res.status(selection.found ? 200 : 404).json(selection);
+    } catch (err) {
+      sendError(res, 400, 'PATH_SELECT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/coordination/multihop/coordinate', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const sourceNodeId =
+        typeof body.sourceNodeId === 'string' && body.sourceNodeId.trim()
+          ? body.sourceNodeId.trim()
+          : platform.nodeIdentity.getNodeId();
+      const targetNodeId = typeof body.targetNodeId === 'string' ? body.targetNodeId.trim() : '';
+      if (!targetNodeId) {
+        sendError(res, 400, 'INVALID_MULTIHOP', 'targetNodeId is required.');
+        return;
+      }
+      const outcome = await platform.multiHop.coordinateMultiHopOperation({
+        actorId: getOperatorId(req),
+        sourceNodeId,
+        targetNodeId,
+        targetSystemId: typeof body.targetSystemId === 'string' ? body.targetSystemId : undefined,
+        capabilityId: typeof body.capabilityId === 'string' ? body.capabilityId : undefined,
+        operationKey: typeof body.operationKey === 'string' ? body.operationKey : undefined,
+        requiredPermissions: Array.isArray(body.requiredPermissions) ? body.requiredPermissions.map(String) : undefined,
+        requireVerifiedCapability: body.requireVerifiedCapability === true,
+        payload: body.payload && typeof body.payload === 'object' ? body.payload : {},
+        priority: typeof body.priority === 'number' ? body.priority : undefined,
+        urgency: body.urgency,
+        maxHops: typeof body.maxHops === 'number' ? body.maxHops : undefined,
+        allowStoreAndForward: body.allowStoreAndForward === true,
+      });
+      res.status(outcome.succeeded ? 200 : 409).json(outcome);
+    } catch (err) {
+      sendError(res, 400, 'MULTIHOP_COORDINATION_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/coordination/operations', (_req, res) => {
+    try {
+      res.json({ operations: platform.continuity.listOperations(50) });
+    } catch (err) {
+      sendError(res, 500, 'CONTINUITY_LIST_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/coordination/operations/:operationId/resume', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const updated = await platform.eac.resumeTrackedOperation(
+        String(req.params.operationId),
+        getOperatorId(req),
+        body.explicitApprovalGranted === true
+      );
+      res.status(updated.status === 'blocked_revalidation' ? 403 : 200).json(updated);
+    } catch (err) {
+      sendError(res, 400, 'CONTINUITY_RESUME_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/coordination/operations/:operationId/cancel', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const updated = await platform.eac.cancelTrackedOperation(
+        String(req.params.operationId),
+        getOperatorId(req),
+        typeof body.reason === 'string' ? body.reason : 'Cancelled by operator'
+      );
+      res.json(updated);
+    } catch (err) {
+      sendError(res, 400, 'CONTINUITY_CANCEL_ERROR', (err as Error).message);
+    }
+  });
+
   return { router, sessionGuard };
 }
