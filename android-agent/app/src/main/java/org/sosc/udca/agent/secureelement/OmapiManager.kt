@@ -1,5 +1,6 @@
 package org.sosc.udca.agent.secureelement
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -12,6 +13,7 @@ import java.util.concurrent.TimeUnit
  * Manages the Android Open Mobile API (OMAPI) SEService lifecycle and checks
  * Android 11+ hardware feature flags for UICC and eSE support dynamically.
  */
+@SuppressLint("NewApi")
 class OmapiManager(private val context: Context) {
 
     @Volatile

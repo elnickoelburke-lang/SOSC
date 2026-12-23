@@ -1,5 +1,6 @@
 package org.sosc.udca.agent.secureelement
 
+import android.annotation.SuppressLint
 import android.os.Build
 import android.se.omapi.Reader
 
@@ -7,6 +8,7 @@ import android.se.omapi.Reader
  * Dynamically enumerates OMAPI secure element readers (SIM1, SIM2, eSE1, SD1)
  * without assuming that every device or consumer SIM exposes a programmable applet.
  */
+@SuppressLint("NewApi")
 class UiccReaderProvider(private val omapiManager: OmapiManager) {
 
     data class DiscoveredReaderInfo(

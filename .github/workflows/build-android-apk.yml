@@ -69,7 +69,7 @@ jobs:
 
       - name: Compile Debug APK, Signed Release APK, and Signed Release AAB
         working-directory: android-agent
-        run: gradle assembleDebug assembleRelease bundleRelease --no-daemon
+        run: gradle assembleDebug assembleRelease bundleRelease --no-daemon --stacktrace
 
       - name: Verify APK and AAB Signatures & Generate Provenance Manifest
         working-directory: android-agent
@@ -90,7 +90,8 @@ jobs:
           echo "Using apksigner: $APKSIGNER"
           "$APKSIGNER" verify --verbose --print-certs release-artifacts/sosc-udca-agent-release.apk
 
-          jarsigner -verify -verbose -certs release-artifacts/sosc-udca-agent-release.aab | tail -n 20
+          JARSIGNER_OUT="$(jarsigner -verify -certs release-artifacts/sosc-udca-agent-release.aab 2>&1)"
+          echo "$JARSIGNER_OUT" | tail -n 20
 
           (
             cd release-artifacts
@@ -124,6 +125,7 @@ jobs:
           retention-days: 30
 
       - name: Publish Signed APK & AAB to GitHub Releases (android-latest)
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}

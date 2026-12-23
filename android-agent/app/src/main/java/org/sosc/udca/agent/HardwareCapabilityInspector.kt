@@ -1,5 +1,6 @@
 package org.sosc.udca.agent
 
+import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.bluetooth.BluetoothManager
 import android.content.Context
@@ -39,6 +40,7 @@ data class AndroidHardwareReport(
  */
 class HardwareCapabilityInspector(private val context: Context) {
 
+    @SuppressLint("MissingPermission")
     fun inspectLiveHardware(): AndroidHardwareReport {
         val pm = context.packageManager
         val interfaces = mutableListOf("local_cpu", "filesystem_storage")

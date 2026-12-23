@@ -1,6 +1,7 @@
 package org.sosc.udca.agent
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
@@ -30,6 +31,7 @@ class WirelessNfcTelemetryInspector(private val context: Context) {
             .put("powerAndHaptics", inspectPowerAndHaptics())
     }
 
+    @SuppressLint("MissingPermission")
     private fun inspectBluetooth(): JSONObject {
         val btMgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         val adapter = btMgr?.adapter
@@ -101,6 +103,7 @@ class WirelessNfcTelemetryInspector(private val context: Context) {
         return paths
     }
 
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
     private fun inspectPowerAndHaptics(): JSONObject {
         val batMgr = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
         val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))

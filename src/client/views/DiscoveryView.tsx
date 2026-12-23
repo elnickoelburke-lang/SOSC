@@ -1,4 +1,4 @@
-import { Bluetooth, Cable, Cpu, ExternalLink, Globe, Radio, Router, ShieldCheck, Usb, Wifi } from 'lucide-react';
+import { Bluetooth, Cable, Check, Copy, Cpu, ExternalLink, Globe, Radio, Router, ShieldCheck, Usb, Wifi } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { soscApi } from '../api';
 import { OriginLabel, SectionHeader, StatusText } from '../components/StatusLabel';
@@ -190,6 +190,7 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
   const [notice, setNotice] = useState<{ tone: 'positive' | 'negative'; text: string } | null>(null);
   const [latestEvent, setLatestEvent] = useState<any>(history[0] ?? null);
   const [permEnv, setPermEnv] = useState<DevicePermissionEnvironment | null>(null);
+  const [copiedUrl, setCopiedUrl] = useState(false);
 
   const refreshPermissions = useCallback(async () => {
     const env = await inspectDevicePermissionEnvironment();
@@ -989,6 +990,37 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
   }
 
   const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  const standaloneAppUrl = typeof window !== 'undefined' ? window.location.href : currentOrigin;
+
+  async function handleCopyAppUrl() {
+    if (!standaloneAppUrl) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(standaloneAppUrl);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = standaloneAppUrl;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedUrl(true);
+      setNotice({
+        tone: 'positive',
+        text: 'Copied standalone app URL. Paste it into a normal Chrome tab to enable full phone hardware prompts.',
+      });
+      window.setTimeout(() => setCopiedUrl(false), 3000);
+    } catch {
+      setNotice({
+        tone: 'negative',
+        text: 'Clipboard access was blocked by the preview frame. Tap the URL field below to select and copy it manually.',
+      });
+    }
+  }
 
   return (
     <div className="space-y-8">
@@ -1051,20 +1083,43 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
         </div>
 
         {permEnv?.isEmbeddedIframe && !permEnv.hasNativeAndroidBridge ? (
-          <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 rounded-md border border-amber-200 bg-amber-50/70 text-xs text-amber-950">
-            <span>
-              You are viewing SoSC inside an embedded preview iframe, where browsers restrict Bluetooth, USB, Camera, and Microphone popups. Open directly in a full Chrome tab or inside the SoSC Android APK to trigger native phone permission dialogs.
-            </span>
-            {currentOrigin ? (
-              <a
-                href={currentOrigin}
-                target="_top"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-amber-950 bg-white border border-amber-300 hover:bg-amber-100 rounded-md shrink-0"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                Open Full-Screen App
-              </a>
+          <div className="space-y-2.5 px-3.5 py-3 rounded-md border border-amber-200 bg-amber-50/70 text-xs text-amber-950">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span className="max-w-2xl">
+                You are viewing SoSC inside an embedded preview iframe, where browsers restrict Bluetooth, USB, Camera, and Microphone popups. Open directly in a standalone Chrome tab (or install the SoSC Android APK) to trigger native phone permission dialogs.
+              </span>
+              {standaloneAppUrl ? (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <a
+                    href={standaloneAppUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-950 bg-white border border-amber-300 hover:bg-amber-100 rounded-md"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    Open Standalone Tab
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyAppUrl()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-950 bg-white border border-amber-300 hover:bg-amber-100 rounded-md"
+                  >
+                    {copiedUrl ? <Check className="h-3.5 w-3.5 text-emerald-700" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedUrl ? 'Copied URL' : 'Copy App URL'}
+                  </button>
+                </div>
+              ) : null}
+            </div>
+            {standaloneAppUrl ? (
+              <input
+                type="text"
+                readOnly
+                value={standaloneAppUrl}
+                onFocus={(e) => e.currentTarget.select()}
+                onClick={(e) => e.currentTarget.select()}
+                aria-label="Standalone app URL"
+                className="w-full px-2.5 py-1.5 text-[11px] font-mono bg-white border border-amber-200 rounded text-slate-800 select-all"
+              />
             ) : null}
           </div>
         ) : null}

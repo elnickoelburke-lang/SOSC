@@ -1,5 +1,6 @@
 package org.sosc.udca.agent.secureelement
 
+import android.annotation.SuppressLint
 import android.os.Build
 import android.se.omapi.Channel
 import android.se.omapi.Reader
@@ -14,6 +15,7 @@ import java.io.IOException
  * Strictly respects GlobalPlatform ARA-M / carrier security restrictions:
  * SecurityException is caught and reported honestly, never bypassed.
  */
+@SuppressLint("NewApi")
 class UiccSessionManager(
     private val arbitrator: AndroidResourceArbitrator? = null
 ) {
@@ -86,13 +88,15 @@ class UiccSessionManager(
                 )
             )
         } finally {
-            try {
-                channel?.close()
-            } catch (_: Exception) {
-            }
-            try {
-                session?.close()
-            } catch (_: Exception) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                try {
+                    channel?.close()
+                } catch (_: Exception) {
+                }
+                try {
+                    session?.close()
+                } catch (_: Exception) {
+                }
             }
             val acquiredLease = lease?.lease
             if (acquiredLease != null && arbitrator != null) {

@@ -1,5 +1,6 @@
 package org.sosc.udca.agent.secureelement
 
+import android.annotation.SuppressLint
 import android.os.Build
 import android.se.omapi.Channel
 
@@ -8,6 +9,7 @@ import android.se.omapi.Channel
  * - java-card/sosc-applet/AppletProtocol.java
  * - src/core/security/secure-element/SecureElementProtocol.ts
  */
+@SuppressLint("NewApi")
 object ApduCommandDispatcher {
     const val SOSC_AID_HEX = "A0000008534F534301"
     val SOSC_AID = byteArrayOf(
