@@ -91,6 +91,18 @@ function safeParseJson<T>(raw: string | undefined | null): T | null {
   }
 }
 
+const sessionAuthorizedDevices: Partial<Record<'bluetooth' | 'usb' | 'serial' | 'hid', number>> = {};
+
+async function safeCountBrowserDevices(getter: (() => Promise<unknown[]>) | undefined): Promise<number> {
+  if (typeof getter !== 'function') return 0;
+  try {
+    const list = await getter();
+    return Array.isArray(list) ? list.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
 export async function inspectDevicePermissionEnvironment(): Promise<DevicePermissionEnvironment> {
   const bridge = getNativeAndroidBridge();
   const isIframe = isEmbeddedInIframe();
@@ -220,11 +232,20 @@ export async function inspectDevicePermissionEnvironment(): Promise<DevicePermis
   const hasMedia = Boolean(nav.mediaDevices?.getUserMedia || nav.mediaDevices?.enumerateDevices);
   const hasGeo = Boolean(nav.geolocation?.getCurrentPosition);
 
-  const [camPerm, micPerm, geoPerm] = await Promise.all([
+  const [camPerm, micPerm, geoPerm, btCount, usbCount, serialCount, hidCount] = await Promise.all([
     queryBrowserPermission('camera'),
     queryBrowserPermission('microphone'),
     queryBrowserPermission('geolocation'),
+    safeCountBrowserDevices(nav.bluetooth?.getDevices ? () => nav.bluetooth.getDevices() : undefined),
+    safeCountBrowserDevices(nav.usb?.getDevices ? () => nav.usb.getDevices() : undefined),
+    safeCountBrowserDevices(nav.serial?.getPorts ? () => nav.serial.getPorts() : undefined),
+    safeCountBrowserDevices(nav.hid?.getDevices ? () => nav.hid.getDevices() : undefined),
   ]);
+
+  const authorizedBt = Math.max(btCount, sessionAuthorizedDevices.bluetooth ?? 0);
+  const authorizedUsb = Math.max(usbCount, sessionAuthorizedDevices.usb ?? 0);
+  const authorizedSerial = Math.max(serialCount, sessionAuthorizedDevices.serial ?? 0);
+  const authorizedHid = Math.max(hidCount, sessionAuthorizedDevices.hid ?? 0);
 
   const mode: DevicePermissionEnvironment['mode'] = isMobile
     ? isIframe
@@ -238,57 +259,75 @@ export async function inspectDevicePermissionEnvironment(): Promise<DevicePermis
     {
       category: 'bluetooth',
       label: 'Bluetooth LE',
-      status: hasBt ? 'prompt' : isIframe ? 'blocked_by_iframe' : 'unsupported',
-      detail: hasBt
-        ? 'Tap Ask Permission / Scan to open the browser Bluetooth device chooser.'
-        : isIframe
-          ? 'Blocked inside embedded preview frame — open app directly in Chrome tab or Android APK.'
-          : 'Web Bluetooth requires Chrome/Edge on Android or Desktop over HTTPS.',
+      status: authorizedBt > 0 ? 'granted' : hasBt ? 'prompt' : isIframe ? 'blocked_by_iframe' : 'unsupported',
+      detail:
+        authorizedBt > 0
+          ? `${authorizedBt} Bluetooth device(s) authorized in this browser. Tap Ask Permission to add another.`
+          : hasBt
+            ? 'Tap Ask Permission to pick a nearby Bluetooth LE device (requires Bluetooth + Android Nearby Devices enabled for Chrome).'
+            : isIframe
+              ? 'Blocked inside embedded preview frame — open app directly in Chrome tab or Android APK.'
+              : 'Web Bluetooth requires Chrome/Edge on Android or Desktop over HTTPS.',
       canPrompt: hasBt,
     },
     {
       category: 'usb',
       label: 'WebUSB / USB-OTG',
-      status: hasUsb ? 'prompt' : isIframe ? 'blocked_by_iframe' : 'unsupported',
-      detail: hasUsb
-        ? 'Tap Ask Permission / Scan to open the USB device chooser.'
-        : isIframe
-          ? 'Blocked inside embedded preview frame — open app directly in Chrome tab or Android APK.'
-          : 'WebUSB requires Chrome/Edge over HTTPS or the Native Android Agent APK.',
+      status: authorizedUsb > 0 ? 'granted' : hasUsb ? 'prompt' : isIframe ? 'blocked_by_iframe' : 'unsupported',
+      detail:
+        authorizedUsb > 0
+          ? `${authorizedUsb} USB device(s) authorized in this browser. Tap Ask Permission to add another.`
+          : hasUsb
+            ? 'Plug in a USB-OTG device, then tap Ask Permission to authorize it in the USB chooser.'
+            : isIframe
+              ? 'Blocked inside embedded preview frame — open app directly in Chrome tab or Android APK.'
+              : 'WebUSB requires Chrome/Edge over HTTPS or the Native Android Agent APK.',
       canPrompt: hasUsb,
     },
     {
       category: 'serial',
       label: 'Web Serial (UART)',
-      status: hasSerial
-        ? 'prompt'
-        : isMobile
-          ? 'requires_android_apk_or_desktop'
-          : isIframe
-            ? 'blocked_by_iframe'
-            : 'unsupported',
-      detail: hasSerial
-        ? 'Tap Ask Permission / Scan to choose a serial/UART port.'
-        : isMobile
-          ? 'Chrome on Android does not ship Web Serial; install the SoSC Android APK for native USB-OTG Serial.'
-          : 'Web Serial requires Chrome/Edge in a top-level HTTPS tab.',
+      status:
+        authorizedSerial > 0
+          ? 'granted'
+          : hasSerial
+            ? 'prompt'
+            : isMobile
+              ? 'requires_android_apk_or_desktop'
+              : isIframe
+                ? 'blocked_by_iframe'
+                : 'unsupported',
+      detail:
+        authorizedSerial > 0
+          ? `${authorizedSerial} Serial/UART port(s) authorized. Tap Ask Permission to add another.`
+          : hasSerial
+            ? 'Connect a Serial/UART or Bluetooth SPP device, then tap Ask Permission to choose a port.'
+            : isMobile
+              ? 'Chrome on Android does not ship Web Serial; install the SoSC Android APK for native USB-OTG Serial.'
+              : 'Web Serial requires Chrome/Edge in a top-level HTTPS tab.',
       canPrompt: hasSerial,
     },
     {
       category: 'hid',
       label: 'WebHID',
-      status: hasHid
-        ? 'prompt'
-        : isMobile
-          ? 'requires_android_apk_or_desktop'
-          : isIframe
-            ? 'blocked_by_iframe'
-            : 'unsupported',
-      detail: hasHid
-        ? 'Tap Ask Permission / Scan to choose a HID controller/peripheral.'
-        : isMobile
-          ? 'Chrome on Android does not ship WebHID; install the SoSC Android APK for native USB-OTG HID.'
-          : 'WebHID requires Chrome/Edge in a top-level HTTPS tab.',
+      status:
+        authorizedHid > 0
+          ? 'granted'
+          : hasHid
+            ? 'prompt'
+            : isMobile
+              ? 'requires_android_apk_or_desktop'
+              : isIframe
+                ? 'blocked_by_iframe'
+                : 'unsupported',
+      detail:
+        authorizedHid > 0
+          ? `${authorizedHid} HID peripheral(s) authorized. Tap Ask Permission to add another.`
+          : hasHid
+            ? 'Connect a HID controller/peripheral, then tap Ask Permission to select it in the chooser.'
+            : isMobile
+              ? 'Chrome on Android does not ship WebHID; install the SoSC Android APK for native USB-OTG HID.'
+              : 'WebHID requires Chrome/Edge in a top-level HTTPS tab.',
       canPrompt: hasHid,
     },
     {
@@ -485,10 +524,28 @@ export async function requestPermissionPrompt(
       };
     }
     try {
+      if (typeof nav.bluetooth.getAvailability === 'function') {
+        const available = await nav.bluetooth.getAvailability();
+        if (available === false) {
+          return {
+            ok: false,
+            message: 'Bluetooth radio is off or unavailable on this device. Turn on Bluetooth and try again.',
+          };
+        }
+      }
       const dev = await nav.bluetooth.requestDevice({ acceptAllDevices: true });
+      sessionAuthorizedDevices.bluetooth = (sessionAuthorizedDevices.bluetooth ?? 0) + 1;
       return { ok: true, message: `Bluetooth permission granted for "${dev.name || dev.id}".` };
     } catch (err) {
-      return { ok: false, message: `Bluetooth permission: ${(err as Error).message}` };
+      const msg = (err as Error)?.message || '';
+      if (/cancel|notfound|no device/i.test(msg)) {
+        return {
+          ok: false,
+          message:
+            'No Bluetooth device selected. Make sure Bluetooth is ON and Chrome has Android "Nearby devices" permission (Settings → Apps → Chrome → Permissions), then pick a nearby BLE device from the chooser.',
+        };
+      }
+      return { ok: false, message: `Bluetooth permission: ${msg}` };
     }
   }
 
@@ -503,9 +560,24 @@ export async function requestPermissionPrompt(
     }
     try {
       const dev = await nav.usb.requestDevice({ filters: [] });
+      if (!dev) {
+        return {
+          ok: false,
+          message: 'No USB device selected. Plug a USB-OTG peripheral into your phone first, then tap Ask Permission.',
+        };
+      }
+      sessionAuthorizedDevices.usb = (sessionAuthorizedDevices.usb ?? 0) + 1;
       return { ok: true, message: `USB permission granted for "${dev.productName || 'USB Device'}".` };
     } catch (err) {
-      return { ok: false, message: `USB permission: ${(err as Error).message}` };
+      const msg = (err as Error)?.message || '';
+      if (/no device selected|notfound|cancel/i.test(msg)) {
+        return {
+          ok: false,
+          message:
+            'No USB device was selected. Plug a USB-OTG peripheral into your phone first, then tap Ask Permission and select it in the chooser.',
+        };
+      }
+      return { ok: false, message: `USB permission: ${msg}` };
     }
   }
 
@@ -519,10 +591,29 @@ export async function requestPermissionPrompt(
       };
     }
     try {
-      await nav.serial.requestPort();
-      return { ok: true, message: 'Serial/UART port permission granted.' };
+      const port = await nav.serial.requestPort();
+      if (!port) {
+        return {
+          ok: false,
+          message: 'No Serial/UART port was selected. Connect a USB-Serial or Bluetooth Serial device and try again.',
+        };
+      }
+      const info = typeof port.getInfo === 'function' ? port.getInfo() : {};
+      sessionAuthorizedDevices.serial = (sessionAuthorizedDevices.serial ?? 0) + 1;
+      const vidPid =
+        info?.usbVendorId && info?.usbProductId
+          ? ` (USB ${Number(info.usbVendorId).toString(16)}:${Number(info.usbProductId).toString(16)})`
+          : '';
+      return { ok: true, message: `Serial/UART port permission granted${vidPid}.` };
     } catch (err) {
-      return { ok: false, message: `Serial permission: ${(err as Error).message}` };
+      const msg = (err as Error)?.message || '';
+      if (/no port selected|notfound|cancel/i.test(msg)) {
+        return {
+          ok: false,
+          message: 'No Serial/UART port selected. Connect a USB-Serial or Bluetooth SPP device first, then pick it in the chooser.',
+        };
+      }
+      return { ok: false, message: `Serial permission: ${msg}` };
     }
   }
 
@@ -537,9 +628,25 @@ export async function requestPermissionPrompt(
     }
     try {
       const devs = await nav.hid.requestDevice({ filters: [] });
-      return { ok: true, message: `HID permission granted for ${devs?.length ?? 0} device(s).` };
+      const count = Array.isArray(devs) ? devs.length : 0;
+      if (count === 0) {
+        return {
+          ok: false,
+          message:
+            'No HID device was selected or connected. Connect a USB/Bluetooth HID controller or peripheral first, then select it in the chooser.',
+        };
+      }
+      sessionAuthorizedDevices.hid = (sessionAuthorizedDevices.hid ?? 0) + count;
+      return { ok: true, message: `HID permission granted for ${count} device(s).` };
     } catch (err) {
-      return { ok: false, message: `HID permission: ${(err as Error).message}` };
+      const msg = (err as Error)?.message || '';
+      if (/no device selected|notfound|cancel/i.test(msg)) {
+        return {
+          ok: false,
+          message: 'No HID device selected. Connect a HID peripheral first, then pick it in the chooser.',
+        };
+      }
+      return { ok: false, message: `HID permission: ${msg}` };
     }
   }
 
@@ -549,7 +656,7 @@ export async function requestPermissionPrompt(
     const ok = mediaRes.ok || geoRes.ok;
     return {
       ok,
-      message: `${mediaRes.message} ${geoRes.message}`.trim(),
+      message: `${mediaRes.message} ${geoRes.message} (Bluetooth, USB, Serial, and HID must be tapped individually in a browser.)`.trim(),
     };
   }
 

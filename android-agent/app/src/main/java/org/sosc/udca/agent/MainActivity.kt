@@ -17,14 +17,16 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.widget.FrameLayout
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
@@ -36,10 +38,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var deviceAdminInspector: DeviceAdminInspector
     private lateinit var peerTrustStore: AndroidPeerTrustStore
     private lateinit var resourceArbitrator: AndroidResourceArbitrator
+    private lateinit var consoleBackend: AndroidAppConsoleBackend
     private lateinit var localNodeServer: UdcaLocalNodeServer
     private lateinit var webView: WebView
-    private lateinit var urlInput: EditText
-    private lateinit var statusLine: TextView
 
     private val localPort = 7474
 
@@ -78,8 +79,6 @@ class MainActivity : AppCompatActivity() {
         if (geoCb != null && geoOrigin != null) {
             geoCb.invoke(geoOrigin, permissionManager.isCategoryGranted("location_wifi"), false)
         }
-
-        updateStatusLine()
 
         val resultJson = JSONObject()
             .put("category", activePermissionCategory)
@@ -120,7 +119,14 @@ class MainActivity : AppCompatActivity() {
         peerTrustStore = AndroidPeerTrustStore(applicationContext)
         resourceArbitrator = AndroidResourceArbitrator(
             localNodeId = identity.nodeId,
-            storageFile = java.io.File(applicationContext.filesDir, "udca_arbitration_state.json")
+            storageFile = File(applicationContext.filesDir, "udca_arbitration_state.json")
+        )
+        consoleBackend = AndroidAppConsoleBackend(
+            identity = identity,
+            resourceArbitrator = resourceArbitrator,
+            peerTrustStore = peerTrustStore,
+            deviceAdminProvider = { deviceAdminInspector.inspect() },
+            storageFile = File(applicationContext.filesDir, "sosc_console_state.json")
         )
         localNodeServer = UdcaLocalNodeServer(
             port = localPort,
@@ -128,7 +134,9 @@ class MainActivity : AppCompatActivity() {
             hardwareProvider = { hardwareInspector.inspectLiveHardware() },
             resourceArbitrator = resourceArbitrator,
             peerTrustStore = peerTrustStore,
-            deviceAdminProvider = { deviceAdminInspector.inspect() }
+            deviceAdminProvider = { deviceAdminInspector.inspect() },
+            consoleBackend = consoleBackend,
+            staticAssetProvider = { path -> loadBundledWebAsset(path) }
         )
         localNodeServer.start()
 
@@ -139,11 +147,7 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
 
-        val prefs = getSharedPreferences("sosc_agent_prefs", Context.MODE_PRIVATE)
-        val savedUrl = prefs.getString("console_url", "http://127.0.0.1:$localPort/api/v1/android/hardware")!!
-
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val container = FrameLayout(this).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -151,57 +155,24 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(0xFFFFFFFF.toInt())
         }
 
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(16, 16, 16, 12)
-        }
-
-        urlInput = EditText(this).apply {
-            setText(savedUrl)
-            hint = "https://your-sosc-console-url"
-            textSize = 13f
-            isSingleLine = true
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-
-        val connectBtn = Button(this).apply {
-            text = "Open"
-            setOnClickListener {
-                val target = urlInput.text.toString().trim()
-                if (target.startsWith("http://") || target.startsWith("https://")) {
-                    prefs.edit().putString("console_url", target).apply()
-                    webView.loadUrl(target)
-                }
-            }
-        }
-
-        val permsBtn = Button(this).apply {
-            text = "Perms"
-            setOnClickListener {
-                requestNativeCategoryPermissions("all")
-            }
-        }
-
-        topBar.addView(urlInput)
-        topBar.addView(connectBtn)
-        topBar.addView(permsBtn)
-
-        statusLine = TextView(this).apply {
-            textSize = 11f
-            setPadding(16, 0, 16, 10)
-            setTextColor(0xFF334155.toInt())
+        // Respect Android system status/navigation bar insets so UI never overlaps clock or gesture bar
+        ViewCompat.setOnApplyWindowInsetsListener(container) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
         }
 
         webView = WebView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
+            layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
+                ViewGroup.LayoutParams.MATCH_PARENT
             )
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.setGeolocationEnabled(true)
             settings.mediaPlaybackRequiresUserGesture = false
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     return false
@@ -265,14 +236,59 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        root.addView(topBar)
-        root.addView(statusLine)
-        root.addView(webView)
-        setContentView(root)
+        container.addView(webView)
+        setContentView(container)
 
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (::webView.isInitialized && webView.canGoBack()) {
+                    webView.goBack()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+
+        // Launch the full bundled SoSC app directly from the embedded on-device server
+        webView.loadUrl("http://127.0.0.1:$localPort/")
+
+        // Ask Android runtime permissions cleanly on startup
         requestNativeCategoryPermissions("all")
-        updateStatusLine()
-        webView.loadUrl(savedUrl)
+    }
+
+    private fun loadBundledWebAsset(rawPath: String): Pair<String, ByteArray>? {
+        val clean = rawPath
+            .substringBefore("?")
+            .removePrefix("/")
+            .ifBlank { "index.html" }
+        if (clean.contains("..")) return null
+
+        val assetPath = "web/$clean"
+        return try {
+            val bytes = assets.open(assetPath).use { it.readBytes() }
+            mimeTypeForPath(clean) to bytes
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun mimeTypeForPath(path: String): String {
+        val lower = path.lowercase()
+        return when {
+            lower.endsWith(".html") -> "text/html; charset=utf-8"
+            lower.endsWith(".js") || lower.endsWith(".mjs") -> "application/javascript; charset=utf-8"
+            lower.endsWith(".css") -> "text/css; charset=utf-8"
+            lower.endsWith(".json") -> "application/json; charset=utf-8"
+            lower.endsWith(".svg") -> "image/svg+xml"
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+            lower.endsWith(".webp") -> "image/webp"
+            lower.endsWith(".ico") -> "image/x-icon"
+            lower.endsWith(".woff2") -> "font/woff2"
+            lower.endsWith(".woff") -> "font/woff"
+            else -> "application/octet-stream"
+        }
     }
 
     private fun requestNativeCategoryPermissions(category: String): JSONObject {
@@ -297,7 +313,7 @@ class MainActivity : AppCompatActivity() {
             .put("category", normalized)
             .put("prompted", missing.isNotEmpty())
             .put("alreadyGranted", missing.isEmpty())
-            .put("requestedPermissions", org.json.JSONArray(missing))
+            .put("requestedPermissions", JSONArray(missing))
             .put("snapshot", permissionManager.getPermissionsSnapshotJson())
     }
 
@@ -310,7 +326,7 @@ class MainActivity : AppCompatActivity() {
             }
             return JSONObject()
                 .put("permissionPrompted", true)
-                .put("missingPermissions", org.json.JSONArray(missing))
+                .put("missingPermissions", JSONArray(missing))
                 .put("message", "Android Bluetooth permission dialog opened. Tap Allow, then scan again.")
         }
         val bt = wirelessInspector.inspectAll().optJSONObject("bluetooth") ?: JSONObject()
@@ -334,7 +350,7 @@ class MainActivity : AppCompatActivity() {
         }
         val report = permissionManager.inspectNativeCamerasAndAudioJson()
         report.put("permissionPrompted", missing.isNotEmpty())
-        report.put("missingPermissions", org.json.JSONArray(missing))
+        report.put("missingPermissions", JSONArray(missing))
         return report
     }
 
@@ -348,14 +364,6 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
-    }
-
-    private fun updateStatusLine() {
-        val hw = hardwareInspector.inspectLiveHardware()
-        val ip = hw.rawJson.getJSONObject("device").getJSONArray("lanIpv4").let { arr ->
-            if (arr.length() > 0) arr.getString(0) else "127.0.0.1"
-        }
-        statusLine.text = "UDCA v1.1 Node ${identity.nodeId} · LAN http://$ip:$localPort · ${hw.capabilityIds.size} HW caps"
     }
 
     override fun onDestroy() {

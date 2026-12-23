@@ -33,7 +33,9 @@ class UdcaLocalNodeServer(
     private val resourceArbitrator: AndroidResourceArbitrator,
     private val peerTrustStore: AndroidPeerTrustStore,
     private val deviceAdminProvider: (() -> AndroidAdminInspectionReport)? = null,
-    private val secureElementProvider: (() -> JSONObject)? = null
+    private val secureElementProvider: (() -> JSONObject)? = null,
+    private val consoleBackend: AndroidAppConsoleBackend? = null,
+    private val staticAssetProvider: ((String) -> Pair<String, ByteArray>?)? = null
 ) {
     constructor(
         port: Int,
@@ -581,6 +583,11 @@ class UdcaLocalNodeServer(
             }
         }
 
+        if ((isLoopback || isOperatorAuthed) && consoleBackend != null && path.startsWith("/api/v1/")) {
+            val handled = consoleBackend.handleApiRequest(method, path, requestBody, hw)
+            if (handled != null) return handled
+        }
+
         return errorResponse(404, "NOT_FOUND", "Unknown path: $path")
     }
 
@@ -619,6 +626,27 @@ class UdcaLocalNodeServer(
             }
 
             val isLoopback = client.inetAddress?.isLoopbackAddress == true
+
+            // Serve bundled standalone SoSC web UI for non-API GET requests on loopback
+            if (method == "GET" && isLoopback && !path.startsWith("/api/") && staticAssetProvider != null) {
+                val asset = staticAssetProvider.invoke(path) ?: staticAssetProvider.invoke("/index.html")
+                if (asset != null) {
+                    val (contentType, assetBytes) = asset
+                    val header = buildString {
+                        append("HTTP/1.1 200 OK\r\n")
+                        append("Content-Type: $contentType\r\n")
+                        append("Content-Length: ${assetBytes.size}\r\n")
+                        append("Cache-Control: no-cache\r\n")
+                        append("Connection: close\r\n\r\n")
+                    }
+                    val out = client.getOutputStream()
+                    out.write(header.toByteArray(Charsets.UTF_8))
+                    out.write(assetBytes)
+                    out.flush()
+                    return
+                }
+            }
+
             val (statusCode, bodyJson) = dispatchRequest(method, path, authHeader, isLoopback, requestBody)
 
             val bodyBytes = bodyJson.toString().toByteArray(Charsets.UTF_8)
