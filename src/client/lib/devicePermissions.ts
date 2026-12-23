@@ -449,14 +449,28 @@ export async function requestPermissionPrompt(
       return { ok: false, message: 'Geolocation API is unavailable in this browser.' };
     }
     return new Promise((resolve) => {
+      let settled = false;
+      const done = (result: { ok: boolean; message: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(safetyTimer);
+        resolve(result);
+      };
+      const safetyTimer = setTimeout(() => {
+        done({
+          ok: false,
+          message: 'Location prompt timed out (check if phone Location/GPS is turned on).',
+        });
+      }, 4500);
+
       nav.geolocation.getCurrentPosition(
-        () => resolve({ ok: true, message: 'Location permission granted by device.' }),
+        () => done({ ok: true, message: 'Location permission granted by device.' }),
         (err: GeolocationPositionError) =>
-          resolve({
+          done({
             ok: false,
             message: `Location permission: ${err.message || 'denied or unavailable'}.`,
           }),
-        { timeout: 8000 }
+        { timeout: 4000, maximumAge: 60000, enableHighAccuracy: false }
       );
     });
   }

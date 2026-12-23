@@ -54,6 +54,21 @@ export default function App() {
     setRefreshing(true);
     setLoadError(null);
     try {
+      // Load core views first in a modest batch so mobile browsers & proxies don't drop sockets
+      const coreResults = await Promise.allSettled([
+        soscApi.getAuthStatus(),
+        soscApi.getOverview(),
+        soscApi.getSystems({ includeExpired: 'true' }),
+        soscApi.getCapabilities(),
+        soscApi.getDiscoveryHistory(),
+        soscApi.getConnectors(),
+        soscApi.getCommunication(),
+        soscApi.getSecurity(),
+        soscApi.getOrchestration(),
+        soscApi.getDeveloperDocs(),
+        soscApi.getSettings(),
+      ]);
+
       const [
         authRes,
         ov,
@@ -66,29 +81,21 @@ export default function App() {
         orchRes,
         devRes,
         setRes,
-        udcaRes,
-        sdimRes,
-        seRes,
-        upfRes,
-        udcrRes,
-        ecoRes,
-        saieRes,
-        eacRes,
-        udideRes,
-        intelRes,
-        gilRes,
-      ] = await Promise.all([
-        soscApi.getAuthStatus(),
-        soscApi.getOverview(),
-        soscApi.getSystems({ includeExpired: 'true' }),
-        soscApi.getCapabilities(),
-        soscApi.getDiscoveryHistory(),
-        soscApi.getConnectors(),
-        soscApi.getCommunication(),
-        soscApi.getSecurity(),
-        soscApi.getOrchestration(),
-        soscApi.getDeveloperDocs(),
-        soscApi.getSettings(),
+      ] = coreResults;
+
+      if (authRes.status === 'fulfilled') setAuthStatus(authRes.value);
+      if (ov.status === 'fulfilled') setOverview(ov.value);
+      if (sysRes.status === 'fulfilled') setSystems(sysRes.value.systems);
+      if (capRes.status === 'fulfilled') setCapabilities(capRes.value.capabilities);
+      if (discRes.status === 'fulfilled') setDiscoveryHistory(discRes.value.history);
+      if (connRes.status === 'fulfilled') setConnectorsData(connRes.value);
+      if (commRes.status === 'fulfilled') setCommData(commRes.value);
+      if (secRes.status === 'fulfilled') setSecurityData(secRes.value);
+      if (orchRes.status === 'fulfilled') setOrchestrationData(orchRes.value);
+      if (devRes.status === 'fulfilled') setDeveloperData(devRes.value);
+      if (setRes.status === 'fulfilled') setSettingsData(setRes.value);
+
+      const extResults = await Promise.allSettled([
         soscApi.getUdcaOverview(),
         soscApi.getSdimOverview(),
         soscApi.getSecureElementOverview(),
@@ -102,28 +109,38 @@ export default function App() {
         soscApi.getGilOverview(),
       ]);
 
-      setAuthStatus(authRes);
-      setOverview(ov);
-      setSystems(sysRes.systems);
-      setCapabilities(capRes.capabilities);
-      setDiscoveryHistory(discRes.history);
-      setConnectorsData(connRes);
-      setCommData(commRes);
-      setSecurityData(secRes);
-      setOrchestrationData(orchRes);
-      setDeveloperData(devRes);
-      setSettingsData(setRes);
-      setUdcaData(udcaRes);
-      setSdimData(sdimRes);
-      setSecureElementData(seRes);
-      setUpfData(upfRes);
-      setUdcrData(udcrRes);
-      setEcosystemData(ecoRes);
-      setSaieData(saieRes);
-      setEacData(eacRes);
-      setUdideData(udideRes);
-      setIntelligenceData(intelRes);
-      setGilData(gilRes);
+      const [
+        udcaRes,
+        sdimRes,
+        seRes,
+        upfRes,
+        udcrRes,
+        ecoRes,
+        saieRes,
+        eacRes,
+        udideRes,
+        intelRes,
+        gilRes,
+      ] = extResults;
+
+      if (udcaRes.status === 'fulfilled') setUdcaData(udcaRes.value);
+      if (sdimRes.status === 'fulfilled') setSdimData(sdimRes.value);
+      if (seRes.status === 'fulfilled') setSecureElementData(seRes.value);
+      if (upfRes.status === 'fulfilled') setUpfData(upfRes.value);
+      if (udcrRes.status === 'fulfilled') setUdcrData(udcrRes.value);
+      if (ecoRes.status === 'fulfilled') setEcosystemData(ecoRes.value);
+      if (saieRes.status === 'fulfilled') setSaieData(saieRes.value);
+      if (eacRes.status === 'fulfilled') setEacData(eacRes.value);
+      if (udideRes.status === 'fulfilled') setUdideData(udideRes.value);
+      if (intelRes.status === 'fulfilled') setIntelligenceData(intelRes.value);
+      if (gilRes.status === 'fulfilled') setGilData(gilRes.value);
+
+      const allResults = [...coreResults, ...extResults];
+      const succeededCount = allResults.filter((r) => r.status === 'fulfilled').length;
+      if (succeededCount === 0) {
+        const firstRejected = allResults.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+        setLoadError(firstRejected?.reason?.message || 'Unable to reach SoSC backend.');
+      }
     } catch (err) {
       setLoadError((err as Error).message);
     } finally {
@@ -170,8 +187,15 @@ export default function App() {
 
         <main className="flex-1 px-4 sm:px-8 py-6 max-w-[1440px] w-full mx-auto">
           {loadError ? (
-            <div className="mb-6 px-4 py-3 rounded-md border border-red-200 bg-red-50 text-sm text-red-900">
-              Backend connection error: {loadError}
+            <div className="mb-6 flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-md border border-red-200 bg-red-50 text-sm text-red-900">
+              <span>Backend connection error: {loadError}</span>
+              <button
+                type="button"
+                onClick={() => void refreshAll()}
+                className="px-3 py-1 text-xs font-medium text-red-900 bg-white border border-red-300 hover:bg-red-100 rounded-md"
+              >
+                Retry Connection
+              </button>
             </div>
           ) : null}
 

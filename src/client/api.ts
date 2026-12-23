@@ -68,19 +68,59 @@ async function apiRequest<T>(path: string, init: RequestInit = {}, options?: { s
     headers.Authorization = `Bearer ${operatorToken}`;
   }
 
-  const res = await fetch(`/api/v1${path}`, { ...init, headers });
-  const text = await res.text();
-  const parsed = text ? JSON.parse(text) : {};
+  const maxAttempts = method === 'GET' ? 3 : 1;
+  let lastError: Error | null = null;
 
-  if (!res.ok) {
-    if (res.status === 401 && !options?.skipAuthTrigger && method !== 'GET') {
-      operatorToken = null;
-      currentOperatorId = null;
-      notifyAuthRequired();
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(`/api/v1${path}`, {
+        credentials: 'same-origin',
+        ...init,
+        headers,
+      });
+
+      if (method === 'GET' && (res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, attempt * 300));
+        continue;
+      }
+
+      const text = await res.text();
+      let parsed: any = {};
+      if (text) {
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          if (!res.ok) {
+            throw new Error(`API error ${res.status}`);
+          }
+          throw new Error('Unexpected non-JSON response from backend (session may need refresh).');
+        }
+      }
+
+      if (!res.ok) {
+        if (res.status === 401 && !options?.skipAuthTrigger && method !== 'GET') {
+          operatorToken = null;
+          currentOperatorId = null;
+          notifyAuthRequired();
+        }
+        throw new Error(parsed?.error?.message || `API error ${res.status}`);
+      }
+      return parsed as T;
+    } catch (err) {
+      const e = err instanceof Error ? err : new Error(String(err));
+      lastError = e;
+      const isTransientNetwork =
+        method === 'GET' &&
+        (e.name === 'TypeError' || /failed to fetch|networkerror|load failed|aborted/i.test(e.message));
+      if (isTransientNetwork && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, attempt * 350));
+        continue;
+      }
+      throw e;
     }
-    throw new Error(parsed?.error?.message || `API error ${res.status}`);
   }
-  return parsed as T;
+
+  throw lastError ?? new Error('Failed to reach backend.');
 }
 
 export const soscApi = {
