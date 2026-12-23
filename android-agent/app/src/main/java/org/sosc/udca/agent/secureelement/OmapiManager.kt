@@ -41,7 +41,11 @@ class OmapiManager(private val context: Context) {
         } else {
             false
         }
-        val connected = seService?.isConnected == true
+        val connected = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            seService?.isConnected == true
+        } else {
+            false
+        }
         val note = when {
             !omapiAvailable -> "Android API ${Build.VERSION.SDK_INT} does not support android.se.omapi (requires API 28+)."
             !uiccDeclared && !eseDeclared -> "Device does not advertise OMAPI UICC/eSE system features."
@@ -59,12 +63,12 @@ class OmapiManager(private val context: Context) {
 
     @Synchronized
     fun connect(timeoutMs: Long = 3_000L): SEService? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            return null
+        }
         val existing = seService
         if (existing != null && existing.isConnected) {
             return existing
-        }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-            return null
         }
 
         val latch = CountDownLatch(1)
@@ -79,6 +83,7 @@ class OmapiManager(private val context: Context) {
     }
 
     fun getConnectedService(): SEService? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
         val svc = seService
         return if (svc != null && svc.isConnected) svc else null
     }
@@ -86,7 +91,9 @@ class OmapiManager(private val context: Context) {
     @Synchronized
     fun shutdown() {
         try {
-            seService?.shutdown()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                seService?.shutdown()
+            }
         } catch (_: Exception) {
             // Best-effort cleanup
         } finally {

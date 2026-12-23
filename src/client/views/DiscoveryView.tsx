@@ -1,7 +1,14 @@
-import { Bluetooth, Cable, Cpu, Globe, Radio, Router, Usb, Wifi } from 'lucide-react';
-import { useState } from 'react';
+import { Bluetooth, Cable, Cpu, ExternalLink, Globe, Radio, Router, ShieldCheck, Usb, Wifi } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
 import { soscApi } from '../api';
 import { OriginLabel, SectionHeader, StatusText } from '../components/StatusLabel';
+import {
+  DevicePermissionCategory,
+  DevicePermissionEnvironment,
+  getNativeAndroidBridge,
+  inspectDevicePermissionEnvironment,
+  requestPermissionPrompt,
+} from '../lib/devicePermissions';
 
 interface DiscoveryViewProps {
   history: any[];
@@ -182,14 +189,100 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'positive' | 'negative'; text: string } | null>(null);
   const [latestEvent, setLatestEvent] = useState<any>(history[0] ?? null);
+  const [permEnv, setPermEnv] = useState<DevicePermissionEnvironment | null>(null);
+
+  const refreshPermissions = useCallback(async () => {
+    const env = await inspectDevicePermissionEnvironment();
+    setPermEnv(env);
+  }, []);
+
+  useEffect(() => {
+    void refreshPermissions();
+    const onNativePerm = (evt: Event) => {
+      const detail = (evt as CustomEvent)?.detail;
+      void refreshPermissions();
+      if (detail && typeof detail === 'object') {
+        const cat = String(detail.category || 'device');
+        const ok = detail.allGranted === true;
+        setNotice({
+          tone: ok ? 'positive' : 'negative',
+          text: ok
+            ? `Android granted ${cat} permissions. You can now scan and register devices.`
+            : `Android permission dialog finished for ${cat} (some permissions remain off).`,
+        });
+      }
+    };
+    window.addEventListener('sosc:android-permission-result', onNativePerm);
+    return () => window.removeEventListener('sosc:android-permission-result', onNativePerm);
+  }, [refreshPermissions]);
 
   const registeredIds = new Set(systems.map((s) => s.systemId));
+  const nativeBridge = getNativeAndroidBridge();
   const nav = typeof navigator !== 'undefined' ? (navigator as any) : {};
-  const hasWebBluetooth = Boolean(nav.bluetooth?.requestDevice);
-  const hasWebUsb = Boolean(nav.usb?.requestDevice);
-  const hasWebSerial = Boolean(nav.serial?.requestPort);
-  const hasWebHid = Boolean(nav.hid?.requestDevice);
-  const hasMediaDevices = Boolean(nav.mediaDevices?.enumerateDevices);
+  const hasWebBluetooth = Boolean(nativeBridge?.scanNativeBluetoothJson || nav.bluetooth?.requestDevice);
+  const hasWebUsb = Boolean(nativeBridge?.scanNativeUsbDevicesJson || nav.usb?.requestDevice);
+  const hasWebSerial = Boolean(nativeBridge?.scanNativeUsbDevicesJson || nav.serial?.requestPort);
+  const hasWebHid = Boolean(nativeBridge?.scanNativeUsbDevicesJson || nav.hid?.requestDevice);
+  const hasMediaDevices = Boolean(
+    nativeBridge?.scanNativeMediaDevicesJson || nav.mediaDevices?.getUserMedia || nav.mediaDevices?.enumerateDevices
+  );
+
+  async function recordHardwareOrShowLocal(payload: {
+    channel: 'web_bluetooth' | 'web_usb' | 'web_serial' | 'web_hid' | 'media_devices' | 'browser_client';
+    source: string;
+    notes: string;
+    devices: Array<{
+      systemId: string;
+      name: string;
+      classification: 'hardware_device' | 'iot_device' | 'edge_node' | 'software_application';
+      connectorCategory: string;
+      endpointUri: string;
+      liveDetails?: Record<string, unknown>;
+    }>;
+  }) {
+    try {
+      const event = await soscApi.recordBrowserHardwareDiscovery(payload);
+      setLatestEvent(event);
+      await onRefresh();
+      setNotice({ tone: 'positive', text: event.notes });
+    } catch (err) {
+      const msg = (err as Error).message || 'Failed to save discovery event.';
+      // Keep locally discovered devices visible even if operator hasn't signed in yet (401)
+      setLatestEvent({
+        discoveryId: `local_${Date.now()}`,
+        mode: 'browser_hardware',
+        source: payload.source,
+        probeSucceeded: true,
+        notes: `${payload.notes} (Sign in as Operator to persist into the server registry.)`,
+        discoveredSystems: payload.devices.map((d) => ({
+          ...d,
+          origin: 'browser_hardware',
+          alreadyRegistered: false,
+        })),
+        timestamp: new Date().toISOString(),
+      });
+      setNotice({
+        tone: 'negative',
+        text: /unauthorized|operator|sign in|401/i.test(msg)
+          ? `Discovered ${payload.devices.length} device(s) locally, but saving to SoSC requires Operator Sign-In first.`
+          : msg,
+      });
+    }
+  }
+
+  async function handleRequestPermission(category: DevicePermissionCategory) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await requestPermissionPrompt(category);
+      await refreshPermissions();
+      setNotice({ tone: res.ok ? 'positive' : 'negative', text: res.message });
+    } catch (err) {
+      setNotice({ tone: 'negative', text: (err as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function handleInspectLocalHost() {
     setBusy(true);
@@ -354,14 +447,59 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
     }
   }
 
-  // --- Genuine Browser-Native Hardware API Scanners (Zero Simulation) ---
+  // --- Native Android Permission-Connected & Browser-Native Hardware Scanners (Zero Simulation) ---
 
   async function handleScanWebBluetooth() {
     setNotice(null);
-    if (!hasWebBluetooth) {
+    if (nativeBridge?.scanNativeBluetoothJson) {
+      setBusy(true);
+      try {
+        const parsed = JSON.parse(nativeBridge.scanNativeBluetoothJson() || '{}');
+        await refreshPermissions();
+        if (parsed.permissionPrompted) {
+          setNotice({
+            tone: 'positive',
+            text: parsed.message || 'Android Bluetooth permission prompt opened. Tap Allow, then tap Scan Bluetooth again.',
+          });
+          return;
+        }
+        const bonded: any[] = Array.isArray(parsed.bondedDevices) ? parsed.bondedDevices : [];
+        const devices = bonded.map((d: any, idx: number) => {
+          const slug = sanitizeSlug(d.address || d.name || `bt-${idx}`);
+          return {
+            systemId: `sys.ble.${slug}`,
+            name: d.name || `Android Bluetooth Device (${d.address || idx + 1})`,
+            classification: 'iot_device' as const,
+            connectorCategory: 'web_bluetooth',
+            endpointUri: `ble://${slug}`,
+            liveDetails: {
+              address: d.address || 'n/a',
+              type: d.type ?? 'unknown',
+              bleGattSupported: Boolean(parsed.bleGattSupported),
+              enabled: Boolean(parsed.enabled),
+            },
+          };
+        });
+        await recordHardwareOrShowLocal({
+          channel: 'web_bluetooth',
+          source: 'Native Android Bluetooth / BLE Scanner',
+          notes: `Native Android Bluetooth scan (enabled=${Boolean(parsed.enabled)}, bleGatt=${Boolean(parsed.bleGattSupported)}, bonded=${devices.length}).`,
+          devices,
+        });
+      } catch (err) {
+        setNotice({ tone: 'negative', text: `Native Android Bluetooth scan: ${(err as Error).message}` });
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    if (!nav.bluetooth?.requestDevice) {
       setNotice({
         tone: 'negative',
-        text: 'Web Bluetooth LE is unavailable in this browser/iframe context. Open this app directly in Chrome/Edge over HTTPS or use the native SoSC Android Agent for BLE GATT scanning.',
+        text: permEnv?.isEmbeddedIframe
+          ? 'Bluetooth prompt is blocked inside an embedded preview iframe. Open the app directly in Chrome (top-level tab) or install the SoSC Android APK.'
+          : 'Web Bluetooth LE is unavailable in this browser. Open directly in Chrome/Edge over HTTPS or use the native SoSC Android APK.',
       });
       return;
     }
@@ -386,7 +524,7 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
       }
 
       const idSlug = sanitizeSlug(device.id || device.name || 'ble');
-      const event = await soscApi.recordBrowserHardwareDiscovery({
+      await recordHardwareOrShowLocal({
         channel: 'web_bluetooth',
         source: `Web Bluetooth LE GATT Scan (${device.name || 'Unnamed BLE Device'})`,
         notes: `Paired/selected real BLE device "${device.name || 'Unnamed BLE'}" (id=${device.id}, gattConnected=${gattConnected}, services=${gattServices.length}).`,
@@ -406,22 +544,75 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
           },
         ],
       });
-      setLatestEvent(event);
-      await onRefresh();
-      setNotice({ tone: 'positive', text: event.notes });
     } catch (err) {
       setNotice({ tone: 'negative', text: `Bluetooth LE scan: ${(err as Error).message}` });
     } finally {
+      await refreshPermissions();
       setBusy(false);
     }
   }
 
+  async function scanViaNativeAndroidUsb(filterMode: 'usb' | 'serial' | 'hid') {
+    if (!nativeBridge?.scanNativeUsbDevicesJson) return false;
+    setBusy(true);
+    try {
+      const parsed = JSON.parse(nativeBridge.scanNativeUsbDevicesJson(filterMode) || '{}');
+      await refreshPermissions();
+      const matched: any[] = Array.isArray(parsed.devices) ? parsed.devices : [];
+      if (matched.length === 0) {
+        setNotice({
+          tone: 'negative',
+          text:
+            parsed.attachedCount === 0
+              ? `No USB-OTG ${filterMode.toUpperCase()} device is plugged into this phone. Connect a USB-OTG peripheral and tap again to trigger Android's USB permission dialog.`
+              : `Found ${parsed.attachedCount} attached USB device(s), none matching ${filterMode.toUpperCase()}.`,
+        });
+        return true;
+      }
+      const channel = filterMode === 'serial' ? 'web_serial' : filterMode === 'hid' ? 'web_hid' : 'web_usb';
+      const devices = matched.map((d: any) => {
+        const vid = String(d.vendorIdHex || '0000').replace(/^0x/i, '');
+        const pid = String(d.productIdHex || '0000').replace(/^0x/i, '');
+        return {
+          systemId: `sys.${filterMode}.${vid}-${pid}`,
+          name: d.productName || `Android USB ${filterMode.toUpperCase()} (${vid}:${pid})`,
+          classification: (filterMode === 'serial' ? 'iot_device' : 'hardware_device') as 'iot_device' | 'hardware_device',
+          connectorCategory: channel,
+          endpointUri: `${filterMode}://${vid}:${pid}`,
+          liveDetails: {
+            vendorId: d.vendorIdHex,
+            productId: d.productIdHex,
+            detectedMode: d.detectedMode,
+            hasUsbPermission: Boolean(d.hasUsbPermission),
+          },
+        };
+      });
+      await recordHardwareOrShowLocal({
+        channel,
+        source: `Native Android USB-OTG (${filterMode.toUpperCase()})`,
+        notes:
+          parsed.promptedCount > 0
+            ? `Opened Android USB permission popup for ${parsed.promptedCount} device(s) and detected ${devices.length} USB-OTG peripheral(s).`
+            : `Detected ${devices.length} authorized Android USB-OTG ${filterMode.toUpperCase()} peripheral(s).`,
+        devices,
+      });
+    } catch (err) {
+      setNotice({ tone: 'negative', text: `Native Android USB (${filterMode}): ${(err as Error).message}` });
+    } finally {
+      setBusy(false);
+    }
+    return true;
+  }
+
   async function handleScanWebUsb() {
     setNotice(null);
-    if (!hasWebUsb) {
+    if (await scanViaNativeAndroidUsb('usb')) return;
+    if (!nav.usb?.requestDevice) {
       setNotice({
         tone: 'negative',
-        text: 'WebUSB is unavailable in this browser/iframe context. Open directly in Chrome/Edge over HTTPS or use the native Android USB Host bridge.',
+        text: permEnv?.isEmbeddedIframe
+          ? 'WebUSB prompt is blocked inside an embedded preview iframe. Open directly in Chrome (top-level tab) or install the native Android APK.'
+          : 'WebUSB is unavailable in this browser. Open directly in Chrome/Edge over HTTPS or use the native Android Agent APK.',
       });
       return;
     }
@@ -431,7 +622,7 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
       const vid = Number(device.vendorId).toString(16).padStart(4, '0');
       const pid = Number(device.productId).toString(16).padStart(4, '0');
       const label = device.productName || `USB Device ${vid}:${pid}`;
-      const event = await soscApi.recordBrowserHardwareDiscovery({
+      await recordHardwareOrShowLocal({
         channel: 'web_usb',
         source: `WebUSB Hardware Inspection (${label})`,
         notes: `Selected real USB hardware "${label}" (VID=0x${vid}, PID=0x${pid}, manufacturer=${device.manufacturerName || 'unknown'}).`,
@@ -451,22 +642,23 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
           },
         ],
       });
-      setLatestEvent(event);
-      await onRefresh();
-      setNotice({ tone: 'positive', text: event.notes });
     } catch (err) {
       setNotice({ tone: 'negative', text: `WebUSB scan: ${(err as Error).message}` });
     } finally {
+      await refreshPermissions();
       setBusy(false);
     }
   }
 
   async function handleScanWebSerial() {
     setNotice(null);
-    if (!hasWebSerial) {
+    if (await scanViaNativeAndroidUsb('serial')) return;
+    if (!nav.serial?.requestPort) {
       setNotice({
         tone: 'negative',
-        text: 'Web Serial (UART/IoT) requires Chrome/Edge in a top-level HTTPS tab.',
+        text: permEnv?.isMobileBrowser
+          ? 'Chrome on Android does not ship Web Serial. Install the SoSC Android Agent APK (from GitHub Releases) to trigger Android’s native USB-OTG Serial permission manager.'
+          : 'Web Serial (UART/IoT) requires Chrome/Edge in a top-level HTTPS tab.',
       });
       return;
     }
@@ -476,7 +668,7 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
       const info = port.getInfo ? port.getInfo() : {};
       const vid = info.usbVendorId ? Number(info.usbVendorId).toString(16).padStart(4, '0') : 'uart';
       const pid = info.usbProductId ? Number(info.usbProductId).toString(16).padStart(4, '0') : 'port';
-      const event = await soscApi.recordBrowserHardwareDiscovery({
+      await recordHardwareOrShowLocal({
         channel: 'web_serial',
         source: `Web Serial / UART Port (${vid}:${pid})`,
         notes: `Selected real Serial/UART port (usbVendorId=${vid}, usbProductId=${pid}).`,
@@ -494,22 +686,23 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
           },
         ],
       });
-      setLatestEvent(event);
-      await onRefresh();
-      setNotice({ tone: 'positive', text: event.notes });
     } catch (err) {
       setNotice({ tone: 'negative', text: `Web Serial scan: ${(err as Error).message}` });
     } finally {
+      await refreshPermissions();
       setBusy(false);
     }
   }
 
   async function handleScanWebHid() {
     setNotice(null);
-    if (!hasWebHid) {
+    if (await scanViaNativeAndroidUsb('hid')) return;
+    if (!nav.hid?.requestDevice) {
       setNotice({
         tone: 'negative',
-        text: 'WebHID requires Chrome/Edge in a top-level HTTPS tab.',
+        text: permEnv?.isMobileBrowser
+          ? 'Chrome on Android does not ship WebHID. Install the SoSC Android Agent APK (from GitHub Releases) to trigger Android’s native USB-OTG HID permission manager.'
+          : 'WebHID requires Chrome/Edge in a top-level HTTPS tab.',
       });
       return;
     }
@@ -532,31 +725,84 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
           liveDetails: { vendorId: `0x${vid}`, productId: `0x${pid}` },
         };
       });
-      const event = await soscApi.recordBrowserHardwareDiscovery({
+      await recordHardwareOrShowLocal({
         channel: 'web_hid',
         source: `WebHID Scan (${mapped.length} device(s))`,
         notes: `Selected ${mapped.length} real HID peripheral(s) from browser hardware chooser.`,
         devices: mapped,
       });
-      setLatestEvent(event);
-      await onRefresh();
-      setNotice({ tone: 'positive', text: event.notes });
     } catch (err) {
       setNotice({ tone: 'negative', text: `WebHID scan: ${(err as Error).message}` });
     } finally {
+      await refreshPermissions();
       setBusy(false);
     }
   }
 
   async function handleScanMediaDevices() {
     setNotice(null);
-    if (!hasMediaDevices) {
-      setNotice({ tone: 'negative', text: 'MediaDevices API is unavailable in this browser context.' });
+    if (nativeBridge?.scanNativeMediaDevicesJson) {
+      setBusy(true);
+      try {
+        const parsed = JSON.parse(nativeBridge.scanNativeMediaDevicesJson() || '{}');
+        await refreshPermissions();
+        if (parsed.permissionPrompted) {
+          setNotice({
+            tone: 'positive',
+            text: 'Opened Android Camera & Microphone permission dialog. Tap Allow to authorize full media device access.',
+          });
+        }
+        const cams: any[] = Array.isArray(parsed.cameras) ? parsed.cameras : [];
+        const audio: any[] = Array.isArray(parsed.audioDevices) ? parsed.audioDevices : [];
+        const mapped = [
+          ...cams.map((c: any) => ({
+            systemId: `sys.media.cam-${sanitizeSlug(String(c.cameraId || c.name))}`,
+            name: String(c.name || `Android Camera ${c.cameraId}`),
+            classification: 'hardware_device' as const,
+            connectorCategory: 'media_devices',
+            endpointUri: `media://videoinput/${c.cameraId}`,
+            liveDetails: { kind: 'videoinput', facing: c.facing, permissionGranted: Boolean(c.permissionGranted) },
+          })),
+          ...audio.slice(0, 10).map((a: any) => ({
+            systemId: `sys.media.aud-${sanitizeSlug(String(a.id || a.name))}`,
+            name: String(a.name || `Android Audio ${a.id}`),
+            classification: 'hardware_device' as const,
+            connectorCategory: 'media_devices',
+            endpointUri: `media://${a.kind || 'audio'}/${a.id}`,
+            liveDetails: {
+              kind: a.kind,
+              deviceType: a.deviceType,
+              permissionGranted: Boolean(a.permissionGranted),
+            },
+          })),
+        ];
+        await recordHardwareOrShowLocal({
+          channel: 'media_devices',
+          source: `Native Android Cameras & Audio (${mapped.length} device(s))`,
+          notes: `Detected ${cams.length} camera(s) and ${audio.length} audio device(s) (cameraGranted=${Boolean(parsed.cameraPermissionGranted)}, audioGranted=${Boolean(parsed.audioPermissionGranted)}).`,
+          devices: mapped,
+        });
+      } catch (err) {
+        setNotice({ tone: 'negative', text: `Native media scan: ${(err as Error).message}` });
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    if (!nav.mediaDevices?.getUserMedia && !nav.mediaDevices?.enumerateDevices) {
+      setNotice({
+        tone: 'negative',
+        text: 'MediaDevices API is unavailable in this browser context. Open directly in Chrome over HTTPS or use the Android APK.',
+      });
       return;
     }
     setBusy(true);
     try {
-      const list = await nav.mediaDevices.enumerateDevices();
+      // Trigger the real phone/browser Camera & Microphone permission popup FIRST
+      const permResult = await requestPermissionPrompt('camera_audio');
+      await refreshPermissions();
+      const list = nav.mediaDevices?.enumerateDevices ? await nav.mediaDevices.enumerateDevices() : [];
       const mapped = (list || []).slice(0, 12).map((m: MediaDeviceInfo, idx: number) => ({
         systemId: `sys.media.${sanitizeSlug(m.kind)}-${sanitizeSlug(m.deviceId || String(idx)).slice(0, 12)}`,
         name: m.label || `${m.kind} #${idx + 1}`,
@@ -569,15 +815,16 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
           groupId: m.groupId ? m.groupId.slice(0, 10) : 'n/a',
         },
       }));
-      const event = await soscApi.recordBrowserHardwareDiscovery({
+      if (mapped.length === 0 && !permResult.ok) {
+        setNotice({ tone: 'negative', text: permResult.message });
+        return;
+      }
+      await recordHardwareOrShowLocal({
         channel: 'media_devices',
         source: `Local Media Hardware Enumeration (${mapped.length} device(s))`,
-        notes: `Enumerated ${mapped.length} real browser-visible camera/microphone/audio device(s).`,
+        notes: `${permResult.ok ? permResult.message + ' ' : ''}Enumerated ${mapped.length} real camera/microphone/audio device(s).`,
         devices: mapped,
       });
-      setLatestEvent(event);
-      await onRefresh();
-      setNotice({ tone: 'positive', text: event.notes });
     } catch (err) {
       setNotice({ tone: 'negative', text: `Media device scan: ${(err as Error).message}` });
     } finally {
@@ -589,6 +836,39 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
     setBusy(true);
     setNotice(null);
     try {
+      if (nativeBridge?.requestPermissionsForCategory && nativeBridge?.getLiveHardwareReportJson) {
+        nativeBridge.requestPermissionsForCategory('phone_register');
+        await refreshPermissions();
+        const hw = JSON.parse(nativeBridge.getLiveHardwareReportJson() || '{}');
+        const dev = hw.device ?? {};
+        const tel = hw.telemetry ?? {};
+        const nodeId = nativeBridge.getNodeId ? nativeBridge.getNodeId() : 'android-local';
+        const slug = sanitizeSlug(`${dev.manufacturer || 'android'}-${dev.model || nodeId}`);
+        await recordHardwareOrShowLocal({
+          channel: 'browser_client',
+          source: `Native Android Phone (${dev.manufacturer || 'Android'} ${dev.model || ''})`.trim(),
+          notes: `Inspected native Android phone (${dev.manufacturer || 'Android'} ${dev.model || ''}, Android ${dev.androidRelease || '?'}, cores=${dev.cpuCores || '?'}, battery=${tel.batteryPct ?? 'n/a'}%, sensors=${hw.sensorCount ?? 0}).`,
+          devices: [
+            {
+              systemId: `sys.client.${slug}`,
+              name: `${dev.manufacturer || 'Android'} ${dev.model || 'Phone'}`.trim(),
+              classification: 'edge_node',
+              connectorCategory: 'android',
+              endpointUri: `http://127.0.0.1:${nativeBridge.getLocalAgentPort ? nativeBridge.getLocalAgentPort() : 7474}`,
+              liveDetails: {
+                androidRelease: dev.androidRelease || 'unknown',
+                sdkInt: dev.sdkInt ?? 'unknown',
+                cores: dev.cpuCores ?? 'unknown',
+                batteryPct: tel.batteryPct ?? 'n/a',
+                sensorCount: hw.sensorCount ?? 0,
+                nodeId,
+              },
+            },
+          ],
+        });
+        return;
+      }
+
       const ua = nav.userAgent || 'Browser Client';
       const platform = nav.userAgentData?.platform || nav.platform || 'Unknown OS';
       const isMobile = /Android|iPhone|iPad|Mobile/i.test(ua);
@@ -605,7 +885,7 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
         // Battery API unavailable
       }
       const slug = sanitizeSlug(`${platform}-${isMobile ? 'mobile' : 'desktop'}-${cores}c`);
-      const event = await soscApi.recordBrowserHardwareDiscovery({
+      await recordHardwareOrShowLocal({
         channel: 'browser_client',
         source: `Client Device Telemetry (${platform})`,
         notes: `Inspected live client device (${platform}, cores=${cores}, mem=${memGb}, net=${conn?.effectiveType ?? 'unknown'}, rtt=${conn?.rtt ?? 'n/a'}ms, battery=${batteryInfo}).`,
@@ -628,12 +908,10 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
           },
         ],
       });
-      setLatestEvent(event);
-      await onRefresh();
-      setNotice({ tone: 'positive', text: event.notes });
     } catch (err) {
       setNotice({ tone: 'negative', text: (err as Error).message });
     } finally {
+      await refreshPermissions();
       setBusy(false);
     }
   }
@@ -731,13 +1009,109 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
         </div>
       ) : null}
 
-      {/* 1. Bluetooth LE & Direct Browser Hardware Bus Discovery */}
+      {/* 0. Native Android & Phone/Browser Permission Manager */}
+      <section className="border border-slate-200 rounded-lg bg-white p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 text-blue-700" />
+            <h2 className="text-sm font-semibold text-slate-900">
+              Phone &amp; Device Permission Manager
+            </h2>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-mono text-slate-600">
+              {permEnv?.hasNativeAndroidBridge
+                ? 'Mode: Native Android Agent Bridge'
+                : permEnv?.isEmbeddedIframe
+                  ? 'Mode: Embedded Preview Frame'
+                  : permEnv?.isMobileBrowser
+                    ? 'Mode: Mobile Browser'
+                    : 'Mode: Desktop Browser'}
+            </span>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleRequestPermission('all')}
+              className="px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md disabled:opacity-50"
+            >
+              Request All Permissions
+            </button>
+            {permEnv?.canOpenNativeSettings ? (
+              <button
+                type="button"
+                onClick={() => {
+                  nativeBridge?.openSystemPermissionSettings?.();
+                }}
+                className="px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-md"
+              >
+                Android App Settings
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        {permEnv?.isEmbeddedIframe && !permEnv.hasNativeAndroidBridge ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 rounded-md border border-amber-200 bg-amber-50/70 text-xs text-amber-950">
+            <span>
+              You are viewing SoSC inside an embedded preview iframe, where browsers restrict Bluetooth, USB, Camera, and Microphone popups. Open directly in a full Chrome tab or inside the SoSC Android APK to trigger native phone permission dialogs.
+            </span>
+            {currentOrigin ? (
+              <a
+                href={currentOrigin}
+                target="_top"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-amber-950 bg-white border border-amber-300 hover:bg-amber-100 rounded-md shrink-0"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Open Full-Screen App
+              </a>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {(permEnv?.entries ?? []).map((entry) => (
+            <div
+              key={entry.category}
+              className="border border-slate-200 rounded-md p-3 flex flex-col justify-between gap-2 bg-slate-50/50"
+            >
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-900">{entry.label}</span>
+                  <span
+                    className={`text-[10px] font-mono uppercase ${
+                      entry.status === 'granted'
+                        ? 'text-emerald-700'
+                        : entry.status === 'denied' || entry.status === 'blocked_by_iframe'
+                          ? 'text-red-700'
+                          : 'text-slate-600'
+                    }`}
+                  >
+                    {entry.status.replace(/_/g, ' ')}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 leading-snug">{entry.detail}</p>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleRequestPermission(entry.category)}
+                className="w-full px-2.5 py-1.5 text-[11px] font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded disabled:opacity-50"
+              >
+                {entry.status === 'granted' ? 'Re-check Permission' : 'Ask Permission'}
+              </button>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* 1. Bluetooth LE & Direct Browser / Native Android Hardware Bus Discovery */}
       <section className="border border-slate-200 rounded-lg bg-white p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Bluetooth className="h-4 w-4 text-blue-700" />
             <h2 className="text-sm font-semibold text-slate-900">
-              Bluetooth LE (GATT) &amp; Direct Hardware Discovery (This Device&apos;s Browser)
+              Bluetooth LE (GATT) &amp; Direct Hardware Discovery ({nativeBridge ? 'Native Android Agent' : 'This Device’s Browser'})
             </h2>
           </div>
           <span className="text-[11px] font-mono text-slate-500">
@@ -746,9 +1120,9 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
           </span>
         </div>
         <p className="text-xs text-slate-600 leading-relaxed">
-          Invokes genuine W3C hardware APIs directly on the laptop, desktop, or phone running this console — scan real
-          nearby Bluetooth Low Energy peripherals, USB devices, UART/IoT serial boards, HID controllers, cameras/mics,
-          or register this device&apos;s live hardware &amp; cellular/Wi-Fi telemetry.
+          Triggers real native Android OS permission dialogs (inside the SoSC Android APK) or W3C browser hardware
+          permission prompts (in Chrome/Edge over HTTPS) to scan nearby Bluetooth LE peripherals, USB/Serial/HID OTG
+          devices, cameras/microphones, or register this phone/PC.
         </p>
         <div className="flex flex-wrap gap-2">
           <button

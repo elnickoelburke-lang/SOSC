@@ -1,5 +1,6 @@
 package org.sosc.udca.agent.secureelement
 
+import android.os.Build
 import android.se.omapi.Channel
 import android.se.omapi.Reader
 import android.se.omapi.Session
@@ -30,6 +31,10 @@ class UiccSessionManager(
         priority: Int = 80,
         block: (ChannelResult) -> T
     ): T {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            return block(ChannelResult.Unavailable("Android OMAPI requires API 28+ (current API ${Build.VERSION.SDK_INT})."))
+        }
+
         val lease = arbitrator?.requestLease(
             resourceKey = readerInfo.resourceUri,
             holderSubsystem = requesterSystemId,

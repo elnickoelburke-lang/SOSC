@@ -67,10 +67,51 @@ class UsbOtgDeviceInspector(private val context: Context) {
     fun requestUsbPermission(device: UsbDevice): Boolean {
         val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return false
         if (usbManager.hasPermission(device)) return true
-        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
-        val pi = PendingIntent.getBroadcast(context, 0, Intent(ACTION_USB_PERMISSION), flags)
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val intent = Intent(ACTION_USB_PERMISSION).setPackage(context.packageName)
+        val pi = PendingIntent.getBroadcast(context, device.deviceId, intent, flags)
         usbManager.requestPermission(device, pi)
         return false
+    }
+
+    fun requestPermissionsForAttachedDevices(filterMode: String = "all"): JSONObject {
+        val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager
+        val devices = usbManager?.deviceList?.values.orEmpty().toList()
+        var promptedCount = 0
+        var alreadyGrantedCount = 0
+        val matched = JSONArray()
+        for (dev in devices) {
+            val mode = classifyUsbMode(dev)
+            val include = when (filterMode.trim().lowercase()) {
+                "serial", "web_serial" -> mode.contains("serial") || mode.contains("cdc_acm") || mode == "generic_usb_device"
+                "hid", "web_hid" -> mode == "usb_hid" || mode == "generic_usb_device"
+                else -> true
+            }
+            if (!include) continue
+            val granted = requestUsbPermission(dev)
+            if (granted) alreadyGrantedCount++ else promptedCount++
+            matched.put(
+                JSONObject()
+                    .put("deviceName", dev.deviceName)
+                    .put("vendorIdHex", "0x%04x".format(dev.vendorId))
+                    .put("productIdHex", "0x%04x".format(dev.productId))
+                    .put("productName", dev.productName ?: JSONObject.NULL)
+                    .put("manufacturerName", dev.manufacturerName ?: JSONObject.NULL)
+                    .put("detectedMode", mode)
+                    .put("hasUsbPermission", granted)
+            )
+        }
+        return JSONObject()
+            .put("filterMode", filterMode)
+            .put("attachedCount", devices.size)
+            .put("matchedCount", matched.length())
+            .put("alreadyGrantedCount", alreadyGrantedCount)
+            .put("promptedCount", promptedCount)
+            .put("devices", matched)
     }
 
     private fun classifyUsbMode(dev: UsbDevice): String {

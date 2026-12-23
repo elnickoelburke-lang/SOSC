@@ -85,7 +85,8 @@ jobs:
           cp "$RELEASE_APK" release-artifacts/sosc-udca-agent-release.apk
           cp "$RELEASE_AAB" release-artifacts/sosc-udca-agent-release.aab
 
-          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner | sort -V | tail -n 1)"
           echo "Using apksigner: $APKSIGNER"
           "$APKSIGNER" verify --verbose --print-certs release-artifacts/sosc-udca-agent-release.apk
 
@@ -129,23 +130,26 @@ jobs:
         run: |
           RELEASE_TAG="android-latest"
           RELEASE_TITLE="SoSC UDCA Android Agent (Latest CI Build)"
-          RELEASE_NOTES="Automated Android build from commit \`${GITHUB_SHA}\` (Run #${GITHUB_RUN_ID}).
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          Automated Android build from commit \`${GITHUB_SHA}\` (Run #${GITHUB_RUN_ID}).
 
           - **Signing Mode:** \`${SIGNING_MODE}\`
           - **Installable APK:** \`sosc-udca-agent-release.apk\` (or \`sosc-udca-agent-debug.apk\`)
           - **App Bundle:** \`sosc-udca-agent-release.aab\`
-          - **Integrity:** Verify against \`SHA256SUMS.txt\` and \`build-provenance.json\`"
+          - **Integrity:** Verify against \`SHA256SUMS.txt\` and \`build-provenance.json\`
+          EOF
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release edit "$RELEASE_TAG" \
               --title "$RELEASE_TITLE" \
-              --notes "$RELEASE_NOTES" \
+              --notes-file "$NOTES_FILE" \
               --target "$GITHUB_SHA"
             gh release upload "$RELEASE_TAG" android-agent/release-artifacts/* --clobber
           else
             gh release create "$RELEASE_TAG" android-agent/release-artifacts/* \
               --title "$RELEASE_TITLE" \
-              --notes "$RELEASE_NOTES" \
+              --notes-file "$NOTES_FILE" \
               --target "$GITHUB_SHA" \
               --prerelease
           fi

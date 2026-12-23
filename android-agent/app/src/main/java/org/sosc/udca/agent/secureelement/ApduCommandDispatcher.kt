@@ -1,5 +1,6 @@
 package org.sosc.udca.agent.secureelement
 
+import android.os.Build
 import android.se.omapi.Channel
 
 /**
@@ -50,6 +51,9 @@ object ApduCommandDispatcher {
     }
 
     fun transmit(channel: Channel, command: ByteArray): ApduResult {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            return ApduResult(data = ByteArray(0), sw = 0x6F00, ok = false)
+        }
         val raw = channel.transmit(command)
         require(raw.size >= 2) { "Malformed APDU response (< 2 bytes)" }
         val sw1 = raw[raw.size - 2].toInt() and 0xFF

@@ -19,6 +19,13 @@ export async function createAppServer() {
 
   const app = express();
   app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader(
+      'Permissions-Policy',
+      'bluetooth=(self), usb=(self), serial=(self), hid=(self), camera=(self), microphone=(self), geolocation=(self)'
+    );
+    next();
+  });
   app.use(express.json({ limit: '5mb' }));
 
   const { router, sessionGuard } = createApiRouter(platform);

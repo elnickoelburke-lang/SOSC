@@ -1,5 +1,6 @@
 package org.sosc.udca.agent.secureelement
 
+import android.os.Build
 import android.se.omapi.Reader
 
 /**
@@ -18,6 +19,7 @@ class UiccReaderProvider(private val omapiManager: OmapiManager) {
     )
 
     fun enumerateReaders(): List<DiscoveredReaderInfo> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return emptyList()
         val service = omapiManager.connect() ?: return emptyList()
         val readers = try {
             service.readers

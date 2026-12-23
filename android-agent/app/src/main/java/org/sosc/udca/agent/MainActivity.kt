@@ -2,11 +2,18 @@ package org.sosc.udca.agent
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.pm.PackageManager
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
 import android.view.ViewGroup
+import android.webkit.GeolocationPermissions
+import android.webkit.PermissionRequest
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -17,11 +24,16 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var identity: NodeIdentityManager
     private lateinit var hardwareInspector: HardwareCapabilityInspector
+    private lateinit var permissionManager: AndroidPermissionManager
+    private lateinit var usbInspector: UsbOtgDeviceInspector
+    private lateinit var wirelessInspector: WirelessNfcTelemetryInspector
+    private lateinit var deviceAdminInspector: DeviceAdminInspector
     private lateinit var peerTrustStore: AndroidPeerTrustStore
     private lateinit var resourceArbitrator: AndroidResourceArbitrator
     private lateinit var localNodeServer: UdcaLocalNodeServer
@@ -31,10 +43,68 @@ class MainActivity : AppCompatActivity() {
 
     private val localPort = 7474
 
+    @Volatile
+    private var activePermissionCategory: String = "all"
+    private var pendingWebPermissionRequest: PermissionRequest? = null
+    private var pendingGeoOrigin: String? = null
+    private var pendingGeoCallback: GeolocationPermissions.Callback? = null
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) {
+    ) { results ->
+        // Fulfill any pending WebView camera/microphone PermissionRequest
+        val webReq = pendingWebPermissionRequest
+        pendingWebPermissionRequest = null
+        if (webReq != null) {
+            val grantedResources = webReq.resources.filter { res ->
+                when (res) {
+                    PermissionRequest.RESOURCE_VIDEO_CAPTURE -> permissionManager.isCategoryGranted("camera")
+                    PermissionRequest.RESOURCE_AUDIO_CAPTURE -> permissionManager.isCategoryGranted("audio")
+                    else -> true
+                }
+            }.toTypedArray()
+            if (grantedResources.isNotEmpty()) {
+                webReq.grant(grantedResources)
+            } else {
+                webReq.deny()
+            }
+        }
+
+        // Fulfill any pending WebView Geolocation prompt
+        val geoCb = pendingGeoCallback
+        val geoOrigin = pendingGeoOrigin
+        pendingGeoCallback = null
+        pendingGeoOrigin = null
+        if (geoCb != null && geoOrigin != null) {
+            geoCb.invoke(geoOrigin, permissionManager.isCategoryGranted("location_wifi"), false)
+        }
+
         updateStatusLine()
+
+        val resultJson = JSONObject()
+            .put("category", activePermissionCategory)
+            .put("allGranted", results.values.all { it })
+            .put("snapshot", permissionManager.getPermissionsSnapshotJson())
+        dispatchPermissionEventToWebView(resultJson)
+    }
+
+    private val usbPermissionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != UsbOtgDeviceInspector.ACTION_USB_PERMISSION) return
+            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+            @Suppress("DEPRECATION")
+            val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+            } else {
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+            }
+            val payload = JSONObject()
+                .put("category", "usb")
+                .put("allGranted", granted)
+                .put("deviceName", device?.deviceName ?: JSONObject.NULL)
+                .put("snapshot", permissionManager.getPermissionsSnapshotJson())
+            dispatchPermissionEventToWebView(payload)
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -43,19 +113,31 @@ class MainActivity : AppCompatActivity() {
 
         identity = NodeIdentityManager(applicationContext)
         hardwareInspector = HardwareCapabilityInspector(applicationContext)
+        permissionManager = AndroidPermissionManager(applicationContext)
+        usbInspector = UsbOtgDeviceInspector(applicationContext)
+        wirelessInspector = WirelessNfcTelemetryInspector(applicationContext)
+        deviceAdminInspector = DeviceAdminInspector(applicationContext)
         peerTrustStore = AndroidPeerTrustStore(applicationContext)
         resourceArbitrator = AndroidResourceArbitrator(
             localNodeId = identity.nodeId,
             storageFile = java.io.File(applicationContext.filesDir, "udca_arbitration_state.json")
         )
         localNodeServer = UdcaLocalNodeServer(
-            localPort,
-            identity,
-            hardwareInspector,
-            resourceArbitrator,
-            peerTrustStore
+            port = localPort,
+            identity = identity,
+            hardwareProvider = { hardwareInspector.inspectLiveHardware() },
+            resourceArbitrator = resourceArbitrator,
+            peerTrustStore = peerTrustStore,
+            deviceAdminProvider = { deviceAdminInspector.inspect() }
         )
         localNodeServer.start()
+
+        ContextCompat.registerReceiver(
+            this,
+            usbPermissionReceiver,
+            IntentFilter(UsbOtgDeviceInspector.ACTION_USB_PERMISSION),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
 
         val prefs = getSharedPreferences("sosc_agent_prefs", Context.MODE_PRIVATE)
         val savedUrl = prefs.getString("console_url", "http://127.0.0.1:$localPort/api/v1/android/hardware")!!
@@ -93,16 +175,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val hwBtn = Button(this).apply {
-            text = "HW"
+        val permsBtn = Button(this).apply {
+            text = "Perms"
             setOnClickListener {
-                webView.loadUrl("http://127.0.0.1:$localPort/api/v1/android/hardware")
+                requestNativeCategoryPermissions("all")
             }
         }
 
         topBar.addView(urlInput)
         topBar.addView(connectBtn)
-        topBar.addView(hwBtn)
+        topBar.addView(permsBtn)
 
         statusLine = TextView(this).apply {
             textSize = 11f
@@ -118,14 +200,67 @@ class MainActivity : AppCompatActivity() {
             )
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.setGeolocationEnabled(true)
             settings.mediaPlaybackRequiresUserGesture = false
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     return false
                 }
             }
+            webChromeClient = object : WebChromeClient() {
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    if (request == null) return
+                    runOnUiThread {
+                        val needed = mutableListOf<String>()
+                        for (res in request.resources) {
+                            if (res == PermissionRequest.RESOURCE_VIDEO_CAPTURE && !permissionManager.isCategoryGranted("camera")) {
+                                needed.add(Manifest.permission.CAMERA)
+                            }
+                            if (res == PermissionRequest.RESOURCE_AUDIO_CAPTURE && !permissionManager.isCategoryGranted("audio")) {
+                                needed.add(Manifest.permission.RECORD_AUDIO)
+                            }
+                        }
+                        if (needed.isEmpty()) {
+                            request.grant(request.resources)
+                        } else {
+                            pendingWebPermissionRequest = request
+                            activePermissionCategory = "camera_audio"
+                            permissionLauncher.launch(needed.distinct().toTypedArray())
+                        }
+                    }
+                }
+
+                override fun onGeolocationPermissionsShowPrompt(
+                    origin: String?,
+                    callback: GeolocationPermissions.Callback?
+                ) {
+                    if (origin == null || callback == null) return
+                    runOnUiThread {
+                        val missing = permissionManager.missingPermissionsForCategory("location_wifi")
+                        if (missing.isEmpty()) {
+                            callback.invoke(origin, true, false)
+                        } else {
+                            pendingGeoOrigin = origin
+                            pendingGeoCallback = callback
+                            activePermissionCategory = "location_wifi"
+                            permissionLauncher.launch(missing.toTypedArray())
+                        }
+                    }
+                }
+            }
             addJavascriptInterface(
-                SoscJsHardwareBridge(identity, hardwareInspector, resourceArbitrator, peerTrustStore, localPort),
+                SoscJsHardwareBridge(
+                    identity = identity,
+                    hardwareInspector = hardwareInspector,
+                    resourceArbitrator = resourceArbitrator,
+                    peerTrustStore = peerTrustStore,
+                    localServerPort = localPort,
+                    permissionManager = permissionManager,
+                    onRequestPermissionCategory = { category -> requestNativeCategoryPermissions(category) },
+                    onScanNativeBluetooth = { scanNativeBluetoothWithPermissions() },
+                    onScanNativeUsb = { mode -> scanNativeUsbWithPermissions(mode) },
+                    onScanNativeMedia = { scanNativeMediaWithPermissions() }
+                ),
                 "SoSCNativeAndroid"
             )
         }
@@ -135,9 +270,84 @@ class MainActivity : AppCompatActivity() {
         root.addView(webView)
         setContentView(root)
 
-        requestHardwarePermissions()
+        requestNativeCategoryPermissions("all")
         updateStatusLine()
         webView.loadUrl(savedUrl)
+    }
+
+    private fun requestNativeCategoryPermissions(category: String): JSONObject {
+        val normalized = category.trim().lowercase()
+        if (normalized == "usb" || normalized == "serial" || normalized == "web_serial" || normalized == "hid" || normalized == "web_hid") {
+            val usbRes = usbInspector.requestPermissionsForAttachedDevices(normalized)
+            return JSONObject()
+                .put("category", normalized)
+                .put("prompted", usbRes.optInt("promptedCount", 0) > 0)
+                .put("usb", usbRes)
+                .put("snapshot", permissionManager.getPermissionsSnapshotJson())
+        }
+
+        val missing = permissionManager.missingPermissionsForCategory(normalized)
+        if (missing.isNotEmpty()) {
+            activePermissionCategory = normalized
+            runOnUiThread {
+                permissionLauncher.launch(missing.toTypedArray())
+            }
+        }
+        return JSONObject()
+            .put("category", normalized)
+            .put("prompted", missing.isNotEmpty())
+            .put("alreadyGranted", missing.isEmpty())
+            .put("requestedPermissions", org.json.JSONArray(missing))
+            .put("snapshot", permissionManager.getPermissionsSnapshotJson())
+    }
+
+    private fun scanNativeBluetoothWithPermissions(): JSONObject {
+        val missing = permissionManager.missingPermissionsForCategory("bluetooth")
+        if (missing.isNotEmpty()) {
+            activePermissionCategory = "bluetooth"
+            runOnUiThread {
+                permissionLauncher.launch(missing.toTypedArray())
+            }
+            return JSONObject()
+                .put("permissionPrompted", true)
+                .put("missingPermissions", org.json.JSONArray(missing))
+                .put("message", "Android Bluetooth permission dialog opened. Tap Allow, then scan again.")
+        }
+        val bt = wirelessInspector.inspectAll().optJSONObject("bluetooth") ?: JSONObject()
+        bt.put("permissionPrompted", false)
+        return bt
+    }
+
+    private fun scanNativeUsbWithPermissions(filterMode: String): JSONObject {
+        val req = usbInspector.requestPermissionsForAttachedDevices(filterMode)
+        req.put("descriptors", usbInspector.inspectAttachedUsbDevices())
+        return req
+    }
+
+    private fun scanNativeMediaWithPermissions(): JSONObject {
+        val missing = permissionManager.missingPermissionsForCategory("camera_audio")
+        if (missing.isNotEmpty()) {
+            activePermissionCategory = "camera_audio"
+            runOnUiThread {
+                permissionLauncher.launch(missing.toTypedArray())
+            }
+        }
+        val report = permissionManager.inspectNativeCamerasAndAudioJson()
+        report.put("permissionPrompted", missing.isNotEmpty())
+        report.put("missingPermissions", org.json.JSONArray(missing))
+        return report
+    }
+
+    private fun dispatchPermissionEventToWebView(payload: JSONObject) {
+        val encoded = JSONObject.quote(payload.toString())
+        runOnUiThread {
+            if (::webView.isInitialized) {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('sosc:android-permission-result', { detail: JSON.parse($encoded) }));",
+                    null
+                )
+            }
+        }
     }
 
     private fun updateStatusLine() {
@@ -148,33 +358,11 @@ class MainActivity : AppCompatActivity() {
         statusLine.text = "UDCA v1.1 Node ${identity.nodeId} · LAN http://$ip:$localPort · ${hw.capabilityIds.size} HW caps"
     }
 
-    private fun requestHardwarePermissions() {
-        val desired = mutableListOf(
-            Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION,
-            Manifest.permission.CAMERA,
-            Manifest.permission.RECORD_AUDIO,
-            Manifest.permission.BODY_SENSORS,
-            Manifest.permission.READ_PHONE_STATE
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            desired.add(Manifest.permission.BLUETOOTH_SCAN)
-            desired.add(Manifest.permission.BLUETOOTH_CONNECT)
-            desired.add(Manifest.permission.BLUETOOTH_ADVERTISE)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            desired.add(Manifest.permission.NEARBY_WIFI_DEVICES)
-            desired.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        val missing = desired.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isNotEmpty()) {
-            permissionLauncher.launch(missing.toTypedArray())
-        }
-    }
-
     override fun onDestroy() {
+        try {
+            unregisterReceiver(usbPermissionReceiver)
+        } catch (_: Exception) {
+        }
         localNodeServer.stop()
         super.onDestroy()
     }
