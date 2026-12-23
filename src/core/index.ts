@@ -58,6 +58,7 @@ import { DistributedExtensionsHub } from './udca/distributed-extensions.js';
 import { DISCOVERY_ADAPTER_CATALOG, PeerFederationManager } from './udca/federation.js';
 import { UniversalNodeIdentityManager } from './udca/identity.js';
 import { CapabilityNegotiator } from './udca/negotiator.js';
+import { UmadeDeploymentEngine } from './umade/index.js';
 import { SignedNodeStateSnapshot, SignedUdcaNodeManifest, UDCA_SPEC_VERSION } from './udca/types.js';
 import { UniversalProtocolFabric } from './upf/index.js';
 import { UniversalDeviceDiscoveryEngine } from './udide/index.js';
@@ -120,6 +121,7 @@ export class SoSCPlatform {
   readonly pathSelector: AdaptivePathSelector;
   readonly multiHop: MultiHopPitStopCoordinator;
   readonly continuity: OperationContinuityManager;
+  readonly umade: UmadeDeploymentEngine;
   readonly workspaceRoot: string;
 
   private readonly tcpTransport = new TcpSocketTransport();
@@ -392,6 +394,9 @@ export class SoSCPlatform {
       continuity: this.continuity,
       uecl: this.operations.uecl,
     });
+    this.umade = new UmadeDeploymentEngine(this.storage, this.security, this.arbitrator, {
+      artifactRootDir: path.join(this.workspaceRoot, 'umade-artifacts'),
+    });
 
     // Close the 7-stage continuous operational learning feedback loop:
     // CAB, UOIC, and UECL consult UDIDE/UTKI + Operational Memory (advisory only)
@@ -575,6 +580,7 @@ export class SoSCPlatform {
     await this.distributedExtensions.hydrate();
     await this.pathSelector.hydrate();
     await this.continuity.hydrate();
+    await this.umade.initialize();
     await this.arbitrator.discoverLocalResources(this.nodeIdentity.getNodeId());
     await this.secureElement.discoverReaders();
     await this.topology.discoverLocalTopology();
@@ -2099,3 +2105,4 @@ export * from './upf/universal-catalogue.js';
 export * from './upf/fabric.js';
 export * from './dacp/protocol.js';
 export * from './operations/index.js';
+export * from './umade/index.js';

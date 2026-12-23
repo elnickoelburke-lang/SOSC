@@ -314,6 +314,15 @@ class AndroidAppConsoleBackend(
 
         if (method == "GET" && path == "/api/v1/security") {
             return 200 to JSONObject()
+                .put(
+                    "summary",
+                    JSONObject()
+                        .put("registeredIdentities", registeredSystems.size + 1)
+                        .put("activeGrants", registeredSystems.size + 1)
+                        .put("pendingRequests", 0)
+                        .put("revokedGrants", 0)
+                        .put("deniedChecks", 0)
+                )
                 .put("identities", JSONArray())
                 .put("requests", JSONArray())
                 .put("grants", JSONArray())
@@ -337,6 +346,83 @@ class AndroidAppConsoleBackend(
                 .put("storageBackend", "android_local_json")
                 .put("operatingMode", "local_fallback")
                 .put("localNodeId", identity.nodeId)
+        }
+
+        if (method == "GET" && path == "/api/v1/umade/overview") {
+            val supportedAbis = android.os.Build.SUPPORTED_ABIS?.toList() ?: emptyList()
+            val primaryAbi = supportedAbis.firstOrNull() ?: "arm64-v8a"
+            val cpuArch = when {
+                primaryAbi.startsWith("arm64") -> "arm64"
+                primaryAbi.startsWith("armeabi") -> "arm32"
+                primaryAbi == "x86_64" -> "x86_64"
+                primaryAbi == "x86" -> "x86"
+                else -> "unknown"
+            }
+            val abiNormalized = when (primaryAbi) {
+                "x86_64" -> "android-x86_64"
+                "x86" -> "android-x86"
+                else -> primaryAbi
+            }
+            val hostProfile = JSONObject()
+                .put("profileId", "android:${identity.nodeId}:$cpuArch:$abiNormalized")
+                .put("detectedAt", nowIso)
+                .put("hostname", modelLabel)
+                .put("cpuArch", cpuArch)
+                .put("endianness", "LE")
+                .put("wordSizeBits", if (cpuArch == "arm32" || cpuArch == "x86") 32 else 64)
+                .put("os", "android")
+                .put("osName", "Android ${dev.optString("androidRelease", android.os.Build.VERSION.RELEASE)}")
+                .put("osVersion", dev.optInt("sdkInt", android.os.Build.VERSION.SDK_INT).toString())
+                .put("kernelVersion", System.getProperty("os.version") ?: "linux-android")
+                .put("abi", abiNormalized)
+                .put("callingConvention", "Android Bionic ($primaryAbi)")
+                .put("libc", "bionic")
+                .put(
+                    "runtimeEnvironment",
+                    JSONObject()
+                        .put("runtime", "android-art")
+                        .put("version", "API ${dev.optInt("sdkInt", android.os.Build.VERSION.SDK_INT)}")
+                        .put("isContainerized", false)
+                )
+                .put("instructionSetCapabilities", JSONArray(supportedAbis))
+                .put("nativeExecutionSupported", true)
+                .put("availableDependencies", JSONArray(listOf("bionic", "android-api:${android.os.Build.VERSION.SDK_INT}")))
+                .put("translationEngines", JSONArray())
+                .put(
+                    "restrictions",
+                    JSONObject()
+                        .put("isRootOrAdmin", false)
+                        .put("privilegeElevationAllowed", false)
+                        .put("autoPrivilegedInstallAllowed", false)
+                        .put("notes", JSONArray(listOf("Android app sandbox; privilege elevation prohibited.")))
+                )
+                .put("hardwareValidation", "VERIFIED_ON_HOST")
+
+            return 200 to JSONObject()
+                .put("schemaVersion", "1.0.0")
+                .put("hostProfile", hostProfile)
+                .put("supportedTargetsMatrix", JSONArray())
+                .put("publishers", JSONArray())
+                .put("manifests", JSONArray())
+                .put("binaries", JSONArray())
+                .put("liveSelections", JSONArray())
+                .put("deployments", JSONArray())
+                .put("activeComponents", JSONArray())
+                .put("rollbacks", JSONArray())
+                .put("revocations", JSONArray())
+                .put(
+                    "summary",
+                    JSONObject()
+                        .put("supportedTargetsCount", supportedAbis.size)
+                        .put("registeredManifests", 0)
+                        .put("availableBinaries", 0)
+                        .put("trustedPublishers", 0)
+                        .put("revocationsCount", 0)
+                        .put("deploymentsCount", 0)
+                        .put("successfulDeployments", 0)
+                        .put("availableTranslationEngines", 0)
+                )
+                .put("runtime", "android_standalone")
         }
 
         if (method == "GET" && (

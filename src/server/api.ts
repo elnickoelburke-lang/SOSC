@@ -4717,5 +4717,142 @@ export function createApiRouter(
     }
   });
 
+  // ---------------------------------------------------------------------------
+  // UMADE — Universal Multi-Architecture Deployment & Execution
+  // ---------------------------------------------------------------------------
+  router.get('/umade/overview', (_req, res) => {
+    try {
+      res.json(platform.umade.getOverview());
+    } catch (err) {
+      sendError(res, 500, 'UMADE_OVERVIEW_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/umade/architecture', (_req, res) => {
+    try {
+      res.json({ profile: platform.umade.detectHostArchitecture() });
+    } catch (err) {
+      sendError(res, 500, 'UMADE_ARCH_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/umade/publishers', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const record = await platform.umade.registerTrustedPublisher(
+        {
+          publisherId: String(body.publisherId ?? ''),
+          displayName: String(body.displayName ?? ''),
+          keyId: String(body.keyId ?? 'default'),
+          publicKeyPem: String(body.publicKeyPem ?? ''),
+        },
+        getOperatorId(req)
+      );
+      res.status(201).json({ publisher: record });
+    } catch (err) {
+      sendError(res, 400, 'UMADE_PUBLISHER_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/umade/manifests', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const outcome = await platform.umade.registerManifest(req.body?.manifest ?? req.body, getOperatorId(req));
+      if (!outcome.accepted) {
+        sendError(res, 400, 'UMADE_MANIFEST_INVALID', outcome.errors.join(' '));
+        return;
+      }
+      res.status(201).json(outcome);
+    } catch (err) {
+      sendError(res, 400, 'UMADE_MANIFEST_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/umade/select', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const componentId = typeof body.componentId === 'string' ? body.componentId.trim() : '';
+      if (!componentId) {
+        sendError(res, 400, 'UMADE_INVALID_SELECT', 'componentId is required.');
+        return;
+      }
+      const selection = platform.umade.selectBinary(componentId, body.targetProfile, {
+        version: typeof body.version === 'string' ? body.version : undefined,
+        preferredTranslationEngine: body.preferredTranslationEngine,
+      });
+      res.json(selection);
+    } catch (err) {
+      sendError(res, 400, 'UMADE_SELECT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/umade/deploy', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const componentId = typeof body.componentId === 'string' ? body.componentId.trim() : '';
+      if (!componentId) {
+        sendError(res, 400, 'UMADE_INVALID_DEPLOY', 'componentId is required.');
+        return;
+      }
+      const record = await platform.umade.deployAndExecute({
+        componentId,
+        version: typeof body.version === 'string' ? body.version : undefined,
+        actorId: getOperatorId(req),
+        targetNodeId: typeof body.targetNodeId === 'string' ? body.targetNodeId : undefined,
+        targetProfile: body.targetProfile,
+        allowTranslation: body.allowTranslation === true,
+        preferredTranslationEngine: body.preferredTranslationEngine,
+        executeAfterVerify: body.executeAfterVerify === true,
+        executionArgs: Array.isArray(body.executionArgs) ? body.executionArgs.map(String) : undefined,
+      });
+      res.status(record.status === 'succeeded' ? 200 : 409).json(record);
+    } catch (err) {
+      sendError(res, 400, 'UMADE_DEPLOY_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/umade/rollback', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const componentId = typeof body.componentId === 'string' ? body.componentId.trim() : '';
+      const targetNodeId = typeof body.targetNodeId === 'string' ? body.targetNodeId.trim() : '';
+      if (!componentId || !targetNodeId) {
+        sendError(res, 400, 'UMADE_INVALID_ROLLBACK', 'componentId and targetNodeId are required.');
+        return;
+      }
+      const record = await platform.umade.rollbackComponent({
+        componentId,
+        targetNodeId,
+        actorId: getOperatorId(req),
+        reason: typeof body.reason === 'string' ? body.reason : undefined,
+      });
+      res.status(record.status === 'rolled_back' ? 200 : 409).json(record);
+    } catch (err) {
+      sendError(res, 400, 'UMADE_ROLLBACK_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/umade/revoke', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const targetType = body.targetType;
+      const targetId = typeof body.targetId === 'string' ? body.targetId.trim() : '';
+      if (!['publisher', 'entry', 'sha256'].includes(targetType) || !targetId) {
+        sendError(res, 400, 'UMADE_INVALID_REVOKE', 'targetType (publisher|entry|sha256) and targetId are required.');
+        return;
+      }
+      const record = await platform.umade.revokeTarget(
+        {
+          targetType,
+          targetId,
+          reason: typeof body.reason === 'string' ? body.reason : 'Revoked via UMADE console',
+        },
+        getOperatorId(req)
+      );
+      res.json({ revocation: record });
+    } catch (err) {
+      sendError(res, 400, 'UMADE_REVOKE_ERROR', (err as Error).message);
+    }
+  });
+
   return { router, sessionGuard };
 }

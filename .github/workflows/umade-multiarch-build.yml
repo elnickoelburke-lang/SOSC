@@ -1,0 +1,186 @@
+name: UMADE Multi-Architecture Build & Verification
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # 1. Android Multi-ABI Splits (arm64-v8a, armeabi-v7a, x86_64, x86 + Universal)
+  build-android-multiabi:
+    name: Android Multi-ABI (arm64-v8a, armeabi-v7a, x86_64, x86)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build bundled SoSC Web UI for Android WebView
+        run: |
+          npm install --legacy-peer-deps --no-audit --no-fund
+          npm run build
+          rm -rf android-agent/app/src/main/assets/web
+          mkdir -p android-agent/app/src/main/assets/web
+          cp -r dist/* android-agent/app/src/main/assets/web/
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build per-ABI Android APKs (arm64-v8a, armeabi-v7a, x86_64, x86)
+        working-directory: android-agent
+        run: |
+          gradle assembleDebug -PsoscEnableAbiSplits=true --no-daemon --stacktrace
+          mkdir -p ../artifacts-android
+          cp app/build/outputs/apk/debug/*.apk ../artifacts-android/
+          ls -lh ../artifacts-android/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: umade-android-apks
+          path: artifacts-android/*.apk
+
+  # 2. Linux Multi-Architecture Native Probe (x86_64 native + aarch64 cross-compiled)
+  build-linux-multiarch:
+    name: Linux Native (x86_64 + aarch64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install aarch64 cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu file
+
+      - name: Compile and validate Linux x86_64 & aarch64 ELF64 binaries
+        run: |
+          mkdir -p artifacts-linux
+          gcc -O2 -Wall -Wextra -std=c99 native/sosc-arch-probe/sosc_arch_probe.c -o artifacts-linux/sosc-arch-probe-linux-x86_64
+          aarch64-linux-gnu-gcc -O2 -Wall -Wextra -std=c99 native/sosc-arch-probe/sosc_arch_probe.c -o artifacts-linux/sosc-arch-probe-linux-aarch64
+          file artifacts-linux/sosc-arch-probe-linux-x86_64
+          file artifacts-linux/sosc-arch-probe-linux-aarch64
+          # Execute native x86_64 probe directly on host runner
+          ./artifacts-linux/sosc-arch-probe-linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: umade-linux-binaries
+          path: artifacts-linux/*
+
+  # 3. Windows Multi-Architecture Host Agent (.NET 8 win-x64 + win-arm64)
+  build-windows-multiarch:
+    name: Windows Host Agent (x86_64 + ARM64)
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [win-x64, win-arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish SoSC Windows Host Agent (${{ matrix.rid }})
+        run: |
+          dotnet publish windows-agent/SoSCWindowsHostAgent.csproj -c Release -r ${{ matrix.rid }} --self-contained false -o artifacts-windows/${{ matrix.rid }}
+          Compress-Archive -Path artifacts-windows/${{ matrix.rid }}/* -DestinationPath artifacts-windows/sosc-windows-agent-${{ matrix.rid }}.zip -Force
+          Get-ChildItem artifacts-windows/*.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: umade-windows-${{ matrix.rid }}
+          path: artifacts-windows/sosc-windows-agent-${{ matrix.rid }}.zip
+
+  # 4. macOS Multi-Architecture Native Probe (x86_64, arm64, and genuine lipo Universal Mach-O)
+  build-macos-multiarch:
+    name: macOS Native (x86_64, arm64, Universal Mach-O)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile x86_64, arm64, and Universal Mach-O binaries
+        run: |
+          mkdir -p artifacts-macos
+          clang -O2 -Wall -Wextra -std=c99 -arch x86_64 native/sosc-arch-probe/sosc_arch_probe.c -o artifacts-macos/sosc-arch-probe-macos-x86_64
+          clang -O2 -Wall -Wextra -std=c99 -arch arm64 native/sosc-arch-probe/sosc_arch_probe.c -o artifacts-macos/sosc-arch-probe-macos-arm64
+          lipo -create -output artifacts-macos/sosc-arch-probe-macos-universal \
+            artifacts-macos/sosc-arch-probe-macos-x86_64 \
+            artifacts-macos/sosc-arch-probe-macos-arm64
+          lipo -info artifacts-macos/sosc-arch-probe-macos-universal
+          file artifacts-macos/sosc-arch-probe-macos-*
+          ./artifacts-macos/sosc-arch-probe-macos-universal
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: umade-macos-binaries
+          path: artifacts-macos/*
+
+  # 5. Assemble, Checksum, Ed25519-Sign & Validate UMADE Deployment Manifest + Run Tests
+  assemble-and-verify-manifest:
+    name: Assemble Signed UMADE Manifest & Run Verification Suite
+    runs-on: ubuntu-latest
+    needs:
+      - build-android-multiabi
+      - build-linux-multiarch
+      - build-windows-multiarch
+      - build-macos-multiarch
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies and run automated UMADE + SoSC tests
+        run: |
+          npm install --legacy-peer-deps --no-audit --no-fund
+          npm test
+
+      - name: Download all platform build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-multiarch
+
+      - name: Build & Ed25519-sign UMADE v1.0.0 deployment manifest
+        env:
+          UMADE_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.UMADE_SIGNING_PRIVATE_KEY_PEM }}
+        run: |
+          node scripts/build-umade-manifest.mjs \
+            --artifacts-dir dist-multiarch \
+            --output dist-multiarch/umade-deployment-manifest.json \
+            --release-version 1.2.0 \
+            --commit "${{ github.sha }}" \
+            --repo "${{ github.repository }}"
+
+      - name: Validate generated manifest against UMADE JSON Schema v1.0.0
+        run: |
+          npx tsx -e "
+            import fs from 'node:fs';
+            import { validateUmadeManifest, verifyUmadeManifestSignature } from './src/core/umade/manifest-schema.js';
+            const manifest = JSON.parse(fs.readFileSync('dist-multiarch/umade-deployment-manifest.json', 'utf8'));
+            const pubPem = fs.readFileSync('dist-multiarch/umade-publisher-public-key.pem', 'utf8');
+            const v = validateUmadeManifest(manifest);
+            if (!v.valid) { console.error(v.errors); process.exit(1); }
+            if (!verifyUmadeManifestSignature(manifest, pubPem)) { console.error('Signature verification failed'); process.exit(1); }
+            console.log('Validated UMADE manifest with', manifest.binaries.length, 'entries.');
+          "
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: umade-signed-manifest
+          path: |
+            dist-multiarch/umade-deployment-manifest.json
+            dist-multiarch/umade-publisher-public-key.pem

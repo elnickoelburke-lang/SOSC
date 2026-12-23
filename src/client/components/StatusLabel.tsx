@@ -6,7 +6,7 @@ const TONE_CLASSES: Record<Tone, string> = {
   positive: 'text-emerald-700',
   warning: 'text-amber-700',
   negative: 'text-red-700',
-  cobalt: 'text-blue-700',
+  cobalt: 'text-cobalt-600',
   violet: 'text-violet-700',
   neutral: 'text-slate-600',
 };
@@ -26,10 +26,13 @@ export function OriginLabel({ origin }: { origin: string }) {
   if (origin === 'local_host') {
     return <StatusText label="Local Host" tone="positive" />;
   }
+  if (origin === 'android_native') {
+    return <StatusText label="Android Native" tone="cobalt" />;
+  }
   if (origin === 'external_sdk') {
     return <StatusText label="External SDK" tone="violet" />;
   }
-  return <StatusText label={origin} tone="neutral" />;
+  return <StatusText label={origin || 'unknown'} tone="neutral" />;
 }
 
 export function VerificationLabel({ status }: { status: string }) {
@@ -43,24 +46,29 @@ export function VerificationLabel({ status }: { status: string }) {
     case 'UNAVAILABLE':
       return <StatusText label="UNAVAILABLE" tone="negative" mono />;
     default:
-      return <StatusText label={status} tone="neutral" mono />;
+      return <StatusText label={status || 'UNKNOWN'} tone="neutral" mono />;
   }
 }
 
 export function SectionHeader({
+  kicker,
   title,
   description,
   actions,
 }: {
+  kicker?: string;
   title: string;
   description: string;
   actions?: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between pb-5 border-b border-slate-200">
+    <div className="sosc-card px-5 py-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
       <div className="min-w-0">
-        <h1 className="text-xl font-semibold tracking-tight text-slate-900">{title}</h1>
-        <p className="mt-1 text-sm text-slate-600 max-w-3xl">{description}</p>
+        {kicker ? (
+          <div className="text-xs font-semibold text-cobalt-600 mb-0.5">{kicker}</div>
+        ) : null}
+        <h2 className="text-base sm:text-lg font-bold tracking-tight text-slate-900">{title}</h2>
+        <p className="mt-1 text-xs sm:text-sm text-slate-600 max-w-3xl leading-relaxed">{description}</p>
       </div>
       {actions ? <div className="flex items-center gap-2 shrink-0">{actions}</div> : null}
     </div>

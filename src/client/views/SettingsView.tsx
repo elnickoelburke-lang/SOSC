@@ -1,6 +1,8 @@
+import { Settings } from 'lucide-react';
 import { useState } from 'react';
 import { soscApi } from '../api';
-import { SectionHeader, StatusText } from '../components/StatusLabel';
+import { PageBanner } from '../components/PanelPrimitives';
+import { StatusText } from '../components/StatusLabel';
 
 interface SettingsViewProps {
   data: any;
@@ -50,10 +52,12 @@ export function SettingsView({ data, onRefresh }: SettingsViewProps) {
   }
 
   return (
-    <div className="space-y-8">
-      <SectionHeader
-        title="Settings &amp; Hybrid Topology"
-        description="Configure framework logging, registration TTL, storage backend inspection, AI provider modularity, and Domain 7 hybrid vs. local-standalone operating mode."
+    <div className="space-y-4">
+      <PageBanner
+        compact
+        icon={Settings}
+        title="Settings & Hybrid Topology"
+        subtitle="Configure framework logging, registration TTL, storage backend inspection, AI provider modularity, and Domain 7 hybrid vs. local-standalone operating mode."
       />
 
       {notice ? (

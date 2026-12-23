@@ -6,6 +6,11 @@
 
 export type NavSectionId =
   | 'overview'
+  | 'devices'
+  | 'topology'
+  | 'operations'
+  | 'subsystems'
+  | 'about'
   | 'intelligence'
   | 'eac'
   | 'discovery'
@@ -15,6 +20,7 @@ export type NavSectionId =
   | 'communication'
   | 'upf'
   | 'security'
+  | 'audit'
   | 'orchestration'
   | 'udca'
   | 'sdim'
@@ -1187,6 +1193,33 @@ export const soscApi = {
     apiRequest<any>(`/intelligence/gil/cycles/${encodeURIComponent(cycleId)}/terminate`, {
       method: 'POST',
       body: JSON.stringify({ reason }),
+    }),
+  getUmadeOverview: () => apiRequest<any>('/umade/overview'),
+  selectUmadeBinary: (body: { componentId: string; version?: string; preferredTranslationEngine?: string }) =>
+    apiRequest<any>('/umade/select', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deployUmadeBinary: (body: {
+    componentId: string;
+    version?: string;
+    targetNodeId?: string;
+    allowTranslation?: boolean;
+    executeAfterVerify?: boolean;
+  }) =>
+    apiRequest<any>('/umade/deploy', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  rollbackUmadeComponent: (body: { componentId: string; targetNodeId: string; reason?: string }) =>
+    apiRequest<any>('/umade/rollback', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  revokeUmadeTarget: (body: { targetType: 'publisher' | 'entry' | 'sha256'; targetId: string; reason: string }) =>
+    apiRequest<any>('/umade/revoke', {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
 };
 

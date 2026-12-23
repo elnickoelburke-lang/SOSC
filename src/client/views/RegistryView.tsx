@@ -1,17 +1,24 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { soscApi } from '../api';
 import { OriginLabel, SectionHeader, StatusText } from '../components/StatusLabel';
 
 interface RegistryViewProps {
   systems: any[];
+  initialSelectedId?: string | null;
   onRefresh: () => Promise<void>;
 }
 
-export function RegistryView({ systems, onRefresh }: RegistryViewProps) {
+export function RegistryView({ systems, initialSelectedId, onRefresh }: RegistryViewProps) {
   const [search, setSearch] = useState('');
   const [originFilter, setOriginFilter] = useState<'all' | 'local_host' | 'remote_network' | 'external_sdk'>('all');
-  const [selectedId, setSelectedId] = useState<string | null>(systems[0]?.systemId ?? null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialSelectedId ?? systems[0]?.systemId ?? null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (initialSelectedId) {
+      setSelectedId(initialSelectedId);
+    }
+  }, [initialSelectedId]);
 
   const filtered = systems.filter((s) => {
     if (originFilter !== 'all' && s.contract.origin !== originFilter) return false;
