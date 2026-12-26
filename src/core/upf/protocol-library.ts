@@ -6,7 +6,11 @@ import {
   UniversalNormalizedMessage,
   UnknownProtocolStructuralProfile,
 } from './types.js';
-import { createIndustrialProtocolAdapters } from './industrial-protocols.js';
+import {
+  computeHartXorChecksum,
+  computeModbusCrc16,
+  createIndustrialProtocolAdapters,
+} from './industrial-protocols.js';
 import { createDeviceConnectivityProtocolAdapters } from './device-protocols.js';
 import {
   cloudEventsProtocolAdapter,
@@ -14,31 +18,18 @@ import {
   grpcFrameProtocolAdapter,
   natsJetStreamProtocolAdapter,
 } from './distributed-protocols.js';
+import { asn1DerCodec, protobufCodec } from '../ubde/codecs.js';
+import { DEFAULT_UBDE_SECURITY_LIMITS } from '../ubde/types.js';
 
 /**
- * Genuine CRC-16/MODBUS calculation (polynomial 0xA001, init 0xFFFF).
+ * Genuine CRC-16/MODBUS calculation delegated to canonical industrial-protocols helper.
  */
 export function computeCrc16Modbus(buf: Buffer): number {
-  let crc = 0xffff;
-  for (let i = 0; i < buf.length; i++) {
-    crc ^= buf[i]!;
-    for (let b = 0; b < 8; b++) {
-      if ((crc & 0x0001) !== 0) {
-        crc = (crc >>> 1) ^ 0xa001;
-      } else {
-        crc >>>= 1;
-      }
-    }
-  }
-  return crc & 0xffff;
+  return computeModbusCrc16(buf);
 }
 
 export function computeXor8(buf: Buffer): number {
-  let x = 0;
-  for (let i = 0; i < buf.length; i++) {
-    x ^= buf[i]!;
-  }
-  return x & 0xff;
+  return computeHartXorChecksum(buf);
 }
 
 function encodeVarint(value: number): number[] {
@@ -672,76 +663,64 @@ const asn1DerAdapter: ProtocolReceiverAdapter = {
   supportsEncode: true,
   declaredCapabilities: ['cap.upf.presentation.asn1'],
   requiredPermissions: ['data:decode'],
-  hardwareRequirementNote: 'Pure software ASN.1 DER codec (used in X.509, UICC/SIM, and ECDSA signatures).',
+  hardwareRequirementNote: 'Canonical UBDE-backed software ASN.1 DER codec (used in X.509, UICC/SIM, and ECDSA signatures).',
   detectAndDecode(raw: Buffer): DecodedProtocolFrame | null {
     if (raw.length < 4 || raw[0] !== 0x30) return null; // DER SEQUENCE
-    let len = raw[1]!;
-    let offset = 2;
-    if ((len & 0x80) !== 0) {
-      const numBytes = len & 0x7f;
-      if (numBytes === 0 || numBytes > 2 || offset + numBytes > raw.length) return null;
-      len = 0;
-      for (let i = 0; i < numBytes; i++) {
-        len = (len << 8) | raw[offset++]!;
+    // Delegate binary validation & parsing to canonical UBDE ASN.1 DER codec
+    if (asn1DerCodec.detect && !asn1DerCodec.detect(raw, DEFAULT_UBDE_SECURITY_LIMITS)) return null;
+    try {
+      const decoded = asn1DerCodec.decode(raw, {}, DEFAULT_UBDE_SECURITY_LIMITS);
+      if (decoded.root.kind !== 'array' || !decoded.root.items || decoded.root.items.length === 0) {
+        return null;
       }
-    }
-    if (offset + len !== raw.length) return null;
-
-    const items: Array<{ tagHex: string; length: number; valueHex: string; utf8?: string }> = [];
-    let cursor = offset;
-    while (cursor < raw.length && items.length < 32) {
-      if (cursor + 2 > raw.length) return null;
-      const tag = raw[cursor++]!;
-      let itemLen = raw[cursor++]!;
-      if ((itemLen & 0x80) !== 0) {
-        const nb = itemLen & 0x7f;
-        if (nb === 0 || nb > 2 || cursor + nb > raw.length) return null;
-        itemLen = 0;
-        for (let i = 0; i < nb; i++) itemLen = (itemLen << 8) | raw[cursor++]!;
-      }
-      if (cursor + itemLen > raw.length) return null;
-      const val = raw.subarray(cursor, cursor + itemLen);
-      items.push({
-        tagHex: `0x${tag.toString(16).padStart(2, '0').toUpperCase()}`,
-        length: itemLen,
-        valueHex: val.toString('hex'),
-        utf8: tag === 0x0c || tag === 0x13 || tag === 0x16 ? val.toString('utf8') : undefined,
+      const seqHeaderOffset = (raw[1]! & 0x80) !== 0 ? 2 + (raw[1]! & 0x7f) : 2;
+      const seqLen = raw.length - seqHeaderOffset;
+      const elements = decoded.root.items.slice(0, 32).map((item) => {
+        const start = item.byteOffset ?? seqHeaderOffset;
+        const totalLen = item.byteLength ?? 0;
+        const tag = raw[start] ?? 0;
+        const lenByte = raw[start + 1] ?? 0;
+        const valOffset = start + 2 + ((lenByte & 0x80) !== 0 ? lenByte & 0x7f : 0);
+        const valSlice = raw.subarray(valOffset, Math.min(raw.length, start + totalLen));
+        return {
+          tagHex: `0x${tag.toString(16).padStart(2, '0').toUpperCase()}`,
+          length: valSlice.length,
+          valueHex: valSlice.toString('hex'),
+          utf8: item.kind === 'string' ? String(item.value ?? '') : undefined,
+        };
       });
-      cursor += itemLen;
-    }
-    if (cursor !== raw.length || items.length === 0) return null;
 
-    return {
-      identified: true,
-      protocolId: 'asn1_der_tlv',
-      protocolName: 'ASN.1 DER Tag-Length-Value',
-      osiLayer: 6,
-      spannedLayers: [6],
-      protocolVersion: 'X.690',
-      confidence: 0.91,
-      framingType: 'asn1_der_sequence',
-      encoding: 'tlv',
-      fields: { sequenceLength: len, elementCount: items.length, elements: items },
-      payloadBytesHex: raw.subarray(offset).toString('hex'),
-      inferredCapabilities: ['cap.upf.presentation.asn1'],
-      requiredPermissions: ['data:decode'],
-      hardwareRequirementNote: this.hardwareRequirementNote,
-    };
+      return {
+        identified: true,
+        protocolId: 'asn1_der_tlv',
+        protocolName: 'ASN.1 DER Tag-Length-Value',
+        osiLayer: 6,
+        spannedLayers: [6],
+        protocolVersion: 'X.690',
+        confidence: 0.91,
+        framingType: 'asn1_der_sequence',
+        encoding: 'tlv',
+        fields: { sequenceLength: seqLen, elementCount: elements.length, elements },
+        payloadBytesHex: raw.subarray(seqHeaderOffset).toString('hex'),
+        inferredCapabilities: ['cap.upf.presentation.asn1'],
+        requiredPermissions: ['data:decode'],
+        hardwareRequirementNote: this.hardwareRequirementNote,
+      };
+    } catch {
+      return null;
+    }
   },
   encodeFromUniversal(msg: UniversalNormalizedMessage): Buffer {
-    const tlvUtf8 = (s: string) => {
-      const b = Buffer.from(s.slice(0, 120), 'utf8');
-      return Buffer.concat([Buffer.from([0x0c, b.length]), b]);
-    };
-    const inner = Buffer.concat([
-      tlvUtf8(msg.action),
-      tlvUtf8(msg.topicOrTarget),
-      tlvUtf8(JSON.stringify(msg.attributes).slice(0, 120)),
-    ]);
-    if (inner.length < 128) {
-      return Buffer.concat([Buffer.from([0x30, inner.length]), inner]);
-    }
-    return Buffer.concat([Buffer.from([0x30, 0x81, inner.length & 0xff]), inner]);
+    const encoded = asn1DerCodec.encode(
+      [
+        msg.action.slice(0, 120),
+        msg.topicOrTarget.slice(0, 120),
+        JSON.stringify(msg.attributes).slice(0, 120),
+      ],
+      { format: 'asn1_der' },
+      DEFAULT_UBDE_SECURITY_LIMITS
+    );
+    return encoded.buffer;
   },
 };
 
@@ -754,76 +733,67 @@ const protobufWireAdapter: ProtocolReceiverAdapter = {
   supportsEncode: true,
   declaredCapabilities: ['cap.upf.presentation.protobuf'],
   requiredPermissions: ['data:decode'],
-  hardwareRequirementNote: 'Pure software wire codec.',
+  hardwareRequirementNote: 'Canonical UBDE-backed software Protobuf wire codec.',
   detectAndDecode(raw: Buffer): DecodedProtocolFrame | null {
     if (raw.length < 4) return null;
-    // Walk exact protobuf wire tags to confirm complete frame consumption without leftover garbage
-    let cursor = 0;
-    const fields: Record<string, unknown> = {};
-    let fieldCount = 0;
-    let hasStringField = false;
-
-    while (cursor < raw.length && fieldCount < 32) {
-      const tagRes = decodeVarint(raw, cursor);
-      if (!tagRes) return null;
-      const fieldNum = tagRes.value >>> 3;
-      const wireType = tagRes.value & 0x07;
-      if (fieldNum < 1 || fieldNum > 64) return null;
-      cursor = tagRes.nextOffset;
-
-      if (wireType === 0) {
-        const valRes = decodeVarint(raw, cursor);
-        if (!valRes) return null;
-        fields[`f${fieldNum}`] = valRes.value;
-        cursor = valRes.nextOffset;
-      } else if (wireType === 2) {
-        const lenRes = decodeVarint(raw, cursor);
-        if (!lenRes || cursor + lenRes.value > raw.length) return null;
-        cursor = lenRes.nextOffset;
-        const slice = raw.subarray(cursor, cursor + lenRes.value);
-        const asUtf8 = slice.toString('utf8');
-        const isPrintable = slice.length > 0 && /^[\x20-\x7E]+$/.test(asUtf8);
-        if (isPrintable) hasStringField = true;
-        fields[`f${fieldNum}`] = isPrintable ? asUtf8 : slice.toString('hex');
-        cursor += lenRes.value;
-      } else if (wireType === 5) {
-        if (cursor + 4 > raw.length) return null;
-        fields[`f${fieldNum}`] = raw.readUInt32LE(cursor);
-        cursor += 4;
-      } else {
-        return null;
+    // Delegate wire-stream parsing & bounds validation to canonical UBDE Protobuf codec
+    if (protobufCodec.detect && !protobufCodec.detect(raw, DEFAULT_UBDE_SECURITY_LIMITS)) return null;
+    try {
+      const decoded = protobufCodec.decode(raw, {}, DEFAULT_UBDE_SECURITY_LIMITS);
+      const entries = decoded.root.entries ?? [];
+      if (entries.length < 2) return null;
+      const fields: Record<string, unknown> = {};
+      let hasStringField = false;
+      for (const entry of entries.slice(0, 32)) {
+        const fieldNum = entry.fieldId ?? 0;
+        if (fieldNum < 1 || fieldNum > 64) return null;
+        if (entry.value.kind === 'string') {
+          const text = String(entry.value.value ?? '');
+          if (text.length > 0 && /^[\x20-\x7E]+$/.test(text)) {
+            hasStringField = true;
+            fields[`f${fieldNum}`] = text;
+          } else {
+            fields[`f${fieldNum}`] = Buffer.from(text, 'utf8').toString('hex');
+          }
+        } else if (entry.value.kind === 'bytes') {
+          fields[`f${fieldNum}`] = entry.value.hex ?? '';
+        } else {
+          fields[`f${fieldNum}`] = entry.value.value;
+        }
       }
-      fieldCount++;
-    }
-    if (cursor !== raw.length || fieldCount < 2 || !hasStringField) return null;
+      if (!hasStringField) return null;
 
-    return {
-      identified: true,
-      protocolId: 'protobuf_wire',
-      protocolName: 'Protocol Buffers Binary Wire Format',
-      osiLayer: 6,
-      spannedLayers: [6],
-      protocolVersion: 'proto3',
-      confidence: 0.84,
-      framingType: 'protobuf_varint_wire',
-      encoding: 'binary',
-      fields,
-      payloadBytesHex: raw.toString('hex'),
-      inferredCapabilities: ['cap.upf.presentation.protobuf'],
-      requiredPermissions: ['data:decode'],
-      hardwareRequirementNote: this.hardwareRequirementNote,
-    };
+      return {
+        identified: true,
+        protocolId: 'protobuf_wire',
+        protocolName: 'Protocol Buffers Binary Wire Format',
+        osiLayer: 6,
+        spannedLayers: [6],
+        protocolVersion: 'proto3',
+        confidence: 0.84,
+        framingType: 'protobuf_varint_wire',
+        encoding: 'binary',
+        fields,
+        payloadBytesHex: raw.toString('hex'),
+        inferredCapabilities: ['cap.upf.presentation.protobuf'],
+        requiredPermissions: ['data:decode'],
+        hardwareRequirementNote: this.hardwareRequirementNote,
+      };
+    } catch {
+      return null;
+    }
   },
   encodeFromUniversal(msg: UniversalNormalizedMessage): Buffer {
-    const encodeStr = (fieldNum: number, str: string) => {
-      const b = Buffer.from(str, 'utf8');
-      return Buffer.concat([Buffer.from(encodeVarint((fieldNum << 3) | 2)), Buffer.from(encodeVarint(b.length)), b]);
-    };
-    return Buffer.concat([
-      encodeStr(1, msg.action),
-      encodeStr(2, msg.topicOrTarget),
-      encodeStr(3, JSON.stringify(msg.attributes)),
-    ]);
+    const encoded = protobufCodec.encode(
+      {
+        field_1: msg.action,
+        field_2: msg.topicOrTarget,
+        field_3: JSON.stringify(msg.attributes),
+      },
+      { format: 'protobuf' },
+      DEFAULT_UBDE_SECURITY_LIMITS
+    );
+    return encoded.buffer;
   },
 };
 
@@ -974,77 +944,8 @@ const bleGattAdvAdapter: ProtocolReceiverAdapter = {
   },
 };
 
-const serialModbusRtuAdapter: ProtocolReceiverAdapter = {
-  protocolId: 'serial_modbus_rtu',
-  name: 'Serial Modbus-RTU Binary Frame (CRC-16 Verified)',
-  osiLayer: 2,
-  spannedLayers: [7, 2, 1],
-  version: 'RTU-1.1b3',
-  supportsEncode: true,
-  declaredCapabilities: ['cap.upf.serial.modbus', 'cap.industrial.plc'],
-  requiredPermissions: ['hardware:serial'],
-  hardwareRequirementNote: 'Software Modbus-RTU CRC-16 codec active; live RS-485/UART requires Web Serial or Linux/Android serial port.',
-  detectAndDecode(raw: Buffer): DecodedProtocolFrame | null {
-    if (raw.length < 6 || raw.length > 256) return null;
-    const slaveAddr = raw[0]!;
-    const funcCode = raw[1]!;
-    if (slaveAddr === 0 || slaveAddr > 247) return null;
-    // Standard Modbus RTU function codes: 0x01..0x06, 0x0F, 0x10
-    if (![1, 2, 3, 4, 5, 6, 15, 16].includes(funcCode)) return null;
-
-    const expectedCrc = computeCrc16Modbus(raw.subarray(0, raw.length - 2));
-    const frameCrc = raw.readUInt16LE(raw.length - 2);
-    if (expectedCrc !== frameCrc) return null;
-
-    const data = raw.subarray(2, raw.length - 2);
-    const fields: Record<string, unknown> = {
-      slaveAddress: slaveAddr,
-      functionCode: funcCode,
-      crc16Hex: `0x${frameCrc.toString(16).padStart(4, '0').toUpperCase()}`,
-    };
-    if ((funcCode === 3 || funcCode === 4) && data.length === 4) {
-      fields.startRegister = data.readUInt16BE(0);
-      fields.registerCount = data.readUInt16BE(2);
-    } else if (funcCode === 6 && data.length === 4) {
-      fields.registerAddress = data.readUInt16BE(0);
-      fields.registerValue = data.readUInt16BE(2);
-    } else {
-      fields.dataHex = data.toString('hex').toUpperCase();
-    }
-
-    return {
-      identified: true,
-      protocolId: 'serial_modbus_rtu',
-      protocolName: 'Serial Modbus-RTU Binary Frame (CRC-16 Verified)',
-      osiLayer: 2,
-      spannedLayers: [7, 2, 1],
-      protocolVersion: 'RTU-1.1b3',
-      confidence: 0.98,
-      framingType: 'modbus_rtu_crc16',
-      encoding: 'binary',
-      checksumValid: true,
-      fields,
-      payloadBytesHex: data.toString('hex'),
-      inferredCapabilities: ['cap.upf.serial.modbus', 'cap.industrial.plc'],
-      requiredPermissions: ['hardware:serial'],
-      hardwareRequirementNote: this.hardwareRequirementNote,
-    };
-  },
-  encodeFromUniversal(msg: UniversalNormalizedMessage): Buffer {
-    const slave = Math.max(1, Math.min(247, Number(msg.attributes.slaveAddress ?? 1)));
-    const reg = Math.max(0, Math.min(65535, Number(msg.attributes.registerAddress ?? 0)));
-    const val = Math.max(0, Math.min(65535, Number(msg.attributes.registerValue ?? msg.attributes.value ?? 1)));
-    const body = Buffer.alloc(6);
-    body[0] = slave;
-    body[1] = 0x06; // Write Single Register
-    body.writeUInt16BE(reg, 2);
-    body.writeUInt16BE(val, 4);
-    const crc = computeCrc16Modbus(body);
-    const crcBuf = Buffer.alloc(2);
-    crcBuf.writeUInt16LE(crc, 0);
-    return Buffer.concat([body, crcBuf]);
-  },
-};
+// Note: Canonical Modbus RTU (`serial_modbus_rtu`) adapter is owned by `industrial-protocols.ts`
+// (`modbusRtuIndustrialAdapter`) and registered via `createIndustrialProtocolAdapters()`.
 
 const canFrameAdapter: ProtocolReceiverAdapter = {
   protocolId: 'can_frame',

@@ -29,6 +29,7 @@ import type {
 } from '../eac/privilege-router.js';
 import type { UdideAdvisoryPort } from '../udide/advisory-port.js';
 import type { CollaborativeSession } from '../intelligence/types.js';
+import type { UiaTerminalOutcome } from './uia-contracts.js';
 
 const CAB_DECISIONS_NS = 'cab_decisions';
 
@@ -148,10 +149,17 @@ export interface CabIntelligenceArbitrationVerdict {
   rationale: string;
 }
 
+export type CabExternalReceiptSourcePath =
+  | 'upf_industrial'
+  | 'eac_privilege'
+  | 'uecl_runtime'
+  | 'windows_host_agent'
+  | 'autonomous_task';
+
 export interface CabDecisionRecord {
   decisionId: string;
   timestamp: string;
-  sourcePath: CabCoordinatedExecutionRequest['sourcePath'];
+  sourcePath: CabCoordinatedExecutionRequest['sourcePath'] | CabExternalReceiptSourcePath;
   actorId: string;
   capabilityId: string;
   operationId: string;
@@ -165,6 +173,8 @@ export interface CabDecisionRecord {
   saieScore?: number;
   failoverUsed: boolean;
   succeeded: boolean;
+  terminalOutcome?: UiaTerminalOutcome;
+  authorizationChecked?: boolean;
   durationMs: number;
   summary: string;
   priorKnowledgeConsulted?: {
@@ -540,6 +550,49 @@ export class CentralApplicationBrain {
     });
 
     return { plan: updatedPlan, execution };
+  }
+
+  /**
+   * Records a CAB-owned coordination receipt for non-USIC execution pathways
+   * (UPF industrial, EAC privilege router, UECL runtime, Windows Host Agent, AutonomousTaskManager)
+   * so CAB remains the single coordination authority across all execution subsystems.
+   */
+  async recordExternalCoordinationReceipt(params: {
+    sourcePath: CabExternalReceiptSourcePath;
+    actorId: string;
+    capabilityId: string;
+    operationId: string;
+    selectedSystemId: string;
+    selectedNodeId?: string;
+    priority?: number;
+    leaseId?: string;
+    succeeded: boolean;
+    terminalOutcome: UiaTerminalOutcome;
+    authorizationChecked: boolean;
+    durationMs: number;
+    summary: string;
+  }): Promise<CabDecisionRecord> {
+    const record: CabDecisionRecord = {
+      decisionId: `cab_ext_${crypto.randomBytes(6).toString('hex')}`,
+      timestamp: new Date().toISOString(),
+      sourcePath: params.sourcePath,
+      actorId: params.actorId,
+      capabilityId: params.capabilityId,
+      operationId: params.operationId,
+      selectedNodeId: params.selectedNodeId ?? this.deps.nodeIdentity.getNodeId(),
+      selectedSystemId: params.selectedSystemId,
+      targetType: 'local',
+      priority: params.priority ?? 55,
+      leaseId: params.leaseId,
+      failoverUsed: false,
+      succeeded: params.succeeded,
+      terminalOutcome: params.terminalOutcome,
+      authorizationChecked: params.authorizationChecked,
+      durationMs: Math.max(0, Math.round(params.durationMs)),
+      summary: params.summary,
+    };
+    await this.recordDecision(record);
+    return record;
   }
 
   private async recordDecision(record: CabDecisionRecord): Promise<void> {

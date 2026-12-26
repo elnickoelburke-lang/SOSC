@@ -73,6 +73,20 @@ export class UniversalProtocolFabric {
   private readonly saie?: AdaptiveIntelligenceEngine;
   private readonly arbitrator?: ResourceArbitrator;
   private readonly nodeIdProvider?: () => string;
+  private recordCabReceipt?: (params: {
+    sourcePath: 'upf_industrial';
+    actorId: string;
+    capabilityId: string;
+    operationId: string;
+    selectedSystemId: string;
+    priority?: number;
+    leaseId?: string;
+    succeeded: boolean;
+    terminalOutcome: 'verified_success' | 'executed_unverified' | 'denied' | 'failed' | 'indeterminate';
+    authorizationChecked: boolean;
+    durationMs: number;
+    summary: string;
+  }) => Promise<unknown>;
   public readonly catalogue: UniversalProtocolHardwareCatalogue;
 
   private adapters = new Map<string, ProtocolReceiverAdapter>();
@@ -89,6 +103,7 @@ export class UniversalProtocolFabric {
     saie?: AdaptiveIntelligenceEngine;
     arbitrator?: ResourceArbitrator;
     nodeIdProvider?: () => string;
+    recordCabReceipt?: UniversalProtocolFabric['recordCabReceipt'];
   }) {
     this.storage = deps.storage ?? new MemoryStorageAdapter();
     this.bus = deps.bus;
@@ -97,11 +112,16 @@ export class UniversalProtocolFabric {
     this.saie = deps.saie;
     this.arbitrator = deps.arbitrator;
     this.nodeIdProvider = deps.nodeIdProvider;
+    this.recordCabReceipt = deps.recordCabReceipt;
     this.catalogue = new UniversalProtocolHardwareCatalogue(this.storage);
 
     for (const adapter of createBuiltInProtocolLibrary()) {
       this.adapters.set(adapter.protocolId, adapter);
     }
+  }
+
+  setCoordinationReceiptRecorder(recorder: NonNullable<UniversalProtocolFabric['recordCabReceipt']>): void {
+    this.recordCabReceipt = recorder;
   }
 
   async hydrate(): Promise<void> {
@@ -1269,27 +1289,46 @@ export class UniversalProtocolFabric {
     const resourceKey =
       params.resourceKey?.trim() || `industrial://${params.protocolId}/${params.host}:${params.port}`;
 
-    // Pre-queue deterministic SecurityEngine permission check when supplied
-    if (params.requiredPermission) {
-      const preAuth = await this.security.authorize({
-        ...params.requiredPermission,
-        correlationId: `upf_pre_${crypto.randomBytes(4).toString('hex')}`,
+    // Mandatory fail-closed SecurityEngine authorization (never skipped when requiredPermission is omitted)
+    const effectivePermission = params.requiredPermission ?? {
+      subjectSystemId: this.security.resolveExecutionSubject(params.actorId),
+      targetSystemId: 'sosc.upf.industrial',
+      capabilityId: 'cap.industrial.transport',
+      operationId: `${params.protocolId}:${params.operation ?? 'raw_frame'}`,
+      requiredScopes: ['industrial:execute'],
+    };
+
+    const preAuth = await this.security.authorize({
+      ...effectivePermission,
+      correlationId: `upf_pre_${crypto.randomBytes(4).toString('hex')}`,
+    });
+    if (!preAuth.allowed) {
+      await this.recordCabReceipt?.({
+        sourcePath: 'upf_industrial',
+        actorId: effectivePermission.subjectSystemId,
+        capabilityId: effectivePermission.capabilityId,
+        operationId: effectivePermission.operationId,
+        selectedSystemId: resourceKey,
+        priority: params.priority ?? 55,
+        succeeded: false,
+        terminalOutcome: 'denied',
+        authorizationChecked: true,
+        durationMs: 0,
+        summary: `PERMISSION_DENIED before queuing industrial transport: ${preAuth.reason}`,
       });
-      if (!preAuth.allowed) {
-        return {
-          succeeded: false,
-          protocolId: params.protocolId,
-          transport: transportKind,
-          host: params.host,
-          port: params.port,
-          latencyMs: 0,
-          requestHex: requestBytes.toString('hex').toUpperCase(),
-          error: `PERMISSION_DENIED before queuing: ${preAuth.reason}`,
-        };
-      }
+      return {
+        succeeded: false,
+        protocolId: params.protocolId,
+        transport: transportKind,
+        host: params.host,
+        port: params.port,
+        latencyMs: 0,
+        requestHex: requestBytes.toString('hex').toUpperCase(),
+        error: `PERMISSION_DENIED before queuing: ${preAuth.reason}`,
+      };
     }
 
-    const actorToken = params.requiredPermission?.subjectSystemId ?? params.actorId ?? 'operator.admin';
+    const actorToken = effectivePermission.subjectSystemId;
     const requesterSystemId = `upf:${actorToken}:${crypto.randomBytes(3).toString('hex')}`;
     const localNodeId = this.nodeIdProvider?.() ?? this.sdim.getLogicalNodeId();
     const priority = Math.max(0, Math.min(100, Math.round(params.priority ?? 55)));
@@ -1403,9 +1442,9 @@ export class UniversalProtocolFabric {
           error: `LEASE_REVOKED_BEFORE_EXECUTION: URAL lease "${acquiredLeaseId}" is no longer active.`,
           coordination: coordination ? { ...coordination, deniedByArbitration: true } : undefined,
         };
-      } else if (params.requiredPermission) {
+      } else {
         const postAuth = await this.security.authorize({
-          ...params.requiredPermission,
+          ...effectivePermission,
           correlationId: `upf_post_${crypto.randomBytes(4).toString('hex')}`,
         });
         if (!postAuth.allowed) {
@@ -1436,7 +1475,7 @@ export class UniversalProtocolFabric {
             this.arbitrator && acquiredLeaseId && !this.arbitrator.isLeaseActive(acquiredLeaseId)
           );
           const midAuth = await this.security.authorize({
-            ...params.requiredPermission,
+            ...effectivePermission,
             correlationId: `upf_mid_${crypto.randomBytes(4).toString('hex')}`,
           });
           if (midRevokedLease || !midAuth.allowed) {
@@ -1448,25 +1487,6 @@ export class UniversalProtocolFabric {
             };
           }
         }
-      } else {
-        result = await executeLiveIndustrialTransportExchange({
-          protocolId: params.protocolId,
-          host: params.host,
-          port: params.port,
-          requestBytes,
-          timeoutMs: params.timeoutMs,
-        });
-        if (coordination) {
-          result.coordination = coordination;
-        }
-        if (this.arbitrator && acquiredLeaseId && !this.arbitrator.isLeaseActive(acquiredLeaseId)) {
-          result = {
-            ...result,
-            succeeded: false,
-            error: `LEASE_REVOKED_DURING_EXECUTION: URAL lease "${acquiredLeaseId}" was reclaimed or expired mid-execution.`,
-            coordination: coordination ? { ...coordination, deniedByArbitration: true } : undefined,
-          };
-        }
       }
     } finally {
       if (this.arbitrator && leaseOwnedByCall && acquiredLeaseId) {
@@ -1475,6 +1495,27 @@ export class UniversalProtocolFabric {
         });
       }
     }
+
+    await this.recordCabReceipt?.({
+      sourcePath: 'upf_industrial',
+      actorId: actorToken,
+      capabilityId: effectivePermission.capabilityId,
+      operationId: effectivePermission.operationId,
+      selectedSystemId: resourceKey,
+      priority,
+      leaseId: acquiredLeaseId,
+      succeeded: result.succeeded,
+      terminalOutcome: result.succeeded
+        ? 'verified_success'
+        : String(result.error ?? '').includes('PERMISSION_') || String(result.error ?? '').includes('LEASE_REVOKED')
+          ? 'denied'
+          : 'failed',
+      authorizationChecked: true,
+      durationMs: result.latencyMs,
+      summary: result.succeeded
+        ? `Executed authorized ${params.protocolId} exchange with ${params.host}:${params.port} in ${result.latencyMs}ms.`
+        : `Industrial ${params.protocolId} exchange failed: ${result.error ?? 'unknown error'}`,
+    });
 
     await this.security.recordAudit({
       category: 'orchestration',

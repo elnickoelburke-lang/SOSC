@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { CrdtHlcConvergenceEngine } from '../hybrid/crdt-hlc-engine.js';
 import { MemoryStorageAdapter, StorageAdapter } from '../storage/storage.js';
 
 const CRDT_STATE_NS = 'sosc_dist_crdt_state';
@@ -6,7 +7,8 @@ const TUPLE_SPACE_NS = 'sosc_dist_tuple_space';
 const DTN_BUNDLES_NS = 'sosc_dist_dtn_bundles';
 
 // ============================================================================
-// 1. CRDT (Conflict-Free Replicated Data Types) — LWW-Element-Map + PN-Counter
+// 1. CRDT (Conflict-Free Replicated Data Types) — Compatibility Façade
+//    Backed by canonical CrdtHlcConvergenceEngine (LWW-Element-Map + PN-Counter)
 // ============================================================================
 
 export interface LwwMapEntry<T = unknown> {
@@ -18,18 +20,31 @@ export interface LwwMapEntry<T = unknown> {
 }
 
 export class CrdtReplicatedStateStore {
-  private readonly lwwMap = new Map<string, LwwMapEntry>();
-  private readonly pnPos = new Map<string, Record<string, number>>();
-  private readonly pnNeg = new Map<string, Record<string, number>>();
   private readonly storage: StorageAdapter;
+  private readonly engine: CrdtHlcConvergenceEngine;
+  private readonly ownsEngine: boolean;
 
-  constructor(private readonly localNodeIdProvider: () => string, storage?: StorageAdapter) {
+  constructor(
+    private readonly localNodeIdProvider: () => string,
+    storage?: StorageAdapter,
+    backingEngine?: CrdtHlcConvergenceEngine
+  ) {
     this.storage = storage ?? new MemoryStorageAdapter();
+    this.ownsEngine = !backingEngine;
+    this.engine = backingEngine ?? new CrdtHlcConvergenceEngine(localNodeIdProvider, this.storage);
   }
 
   async hydrate(): Promise<void> {
+    if (this.ownsEngine) {
+      await this.engine.hydrate();
+    }
+    // Migrate any persisted legacy CRDT_STATE_NS entries into the canonical HLC store
     const saved = await this.storage.list<LwwMapEntry>(CRDT_STATE_NS);
-    for (const e of saved) this.lwwMap.set(e.key, e);
+    for (const e of saved) {
+      if (e && typeof e.key === 'string') {
+        await this.engine.mergeLegacyLwwEntry(e);
+      }
+    }
   }
 
   async setRegister(key: string, value: unknown, timestampMs = Date.now()): Promise<LwwMapEntry> {
@@ -43,70 +58,43 @@ export class CrdtReplicatedStateStore {
   }
 
   async mergeRegister(incoming: LwwMapEntry): Promise<LwwMapEntry> {
-    const existing = this.lwwMap.get(incoming.key);
-    const shouldReplace =
-      !existing ||
-      incoming.timestampMs > existing.timestampMs ||
-      (incoming.timestampMs === existing.timestampMs && incoming.nodeId > existing.nodeId);
-    if (shouldReplace) {
-      this.lwwMap.set(incoming.key, incoming);
-      await this.storage.set(CRDT_STATE_NS, incoming.key, incoming);
-      return incoming;
-    }
-    return existing;
+    const res = await this.engine.mergeLegacyLwwEntry(incoming);
+    return {
+      key: res.key,
+      value: res.value,
+      timestampMs: res.timestampMs,
+      nodeId: res.nodeId,
+      deleted: res.deleted,
+    };
   }
 
   async mergeSnapshot(remoteEntries: LwwMapEntry[]): Promise<{ mergedCount: number; totalKeys: number }> {
     let mergedCount = 0;
     for (const entry of remoteEntries) {
-      const before = this.lwwMap.get(entry.key);
-      const after = await this.mergeRegister(entry);
-      if (after !== before) mergedCount++;
+      const res = await this.engine.mergeLegacyLwwEntry(entry);
+      if (res.replaced) mergedCount++;
     }
-    return { mergedCount, totalKeys: this.lwwMap.size };
+    return { mergedCount, totalKeys: this.engine.exportLegacyLwwEntries().length };
   }
 
   incrementCounter(counterKey: string, delta: number, actorNodeId?: string): number {
-    const node = actorNodeId ?? this.localNodeIdProvider();
-    if (delta >= 0) {
-      const map = this.pnPos.get(counterKey) ?? {};
-      map[node] = (map[node] ?? 0) + delta;
-      this.pnPos.set(counterKey, map);
-    } else {
-      const map = this.pnNeg.get(counterKey) ?? {};
-      map[node] = (map[node] ?? 0) + Math.abs(delta);
-      this.pnNeg.set(counterKey, map);
-    }
-    return this.getCounterValue(counterKey);
+    return this.engine.incrementCounterSync(counterKey, delta, actorNodeId);
   }
 
   mergeCounterState(counterKey: string, remotePos: Record<string, number>, remoteNeg: Record<string, number>): number {
-    const p = this.pnPos.get(counterKey) ?? {};
-    for (const [node, val] of Object.entries(remotePos)) p[node] = Math.max(p[node] ?? 0, val);
-    this.pnPos.set(counterKey, p);
-
-    const n = this.pnNeg.get(counterKey) ?? {};
-    for (const [node, val] of Object.entries(remoteNeg)) n[node] = Math.max(n[node] ?? 0, val);
-    this.pnNeg.set(counterKey, n);
-    return this.getCounterValue(counterKey);
+    return this.engine.mergeCounterStateSync(counterKey, remotePos, remoteNeg);
   }
 
   getCounterValue(counterKey: string): number {
-    const pSum = Object.values(this.pnPos.get(counterKey) ?? {}).reduce((a, b) => a + b, 0);
-    const nSum = Object.values(this.pnNeg.get(counterKey) ?? {}).reduce((a, b) => a + b, 0);
-    return pSum - nSum;
+    return this.engine.getCounterValueSync(counterKey);
   }
 
   exportSnapshot(): LwwMapEntry[] {
-    return Array.from(this.lwwMap.values());
+    return this.engine.exportLegacyLwwEntries();
   }
 
   getActiveValues(): Record<string, unknown> {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of this.lwwMap.entries()) {
-      if (!v.deleted) out[k] = v.value;
-    }
-    return out;
+    return this.engine.getActiveRegisterValues();
   }
 }
 
@@ -658,8 +646,12 @@ export class DistributedExtensionsHub {
   readonly supervisor: OtpSupervisionTree;
   readonly telemetry: OpenTelemetryCollector;
 
-  constructor(localNodeIdProvider: () => string, storage?: StorageAdapter) {
-    this.crdt = new CrdtReplicatedStateStore(localNodeIdProvider, storage);
+  constructor(
+    localNodeIdProvider: () => string,
+    storage?: StorageAdapter,
+    crdtEngine?: CrdtHlcConvergenceEngine
+  ) {
+    this.crdt = new CrdtReplicatedStateStore(localNodeIdProvider, storage, crdtEngine);
     this.tupleSpace = new LindaTupleSpace(storage);
     this.dtnQueue = new DtnStoreAndForwardQueue(storage);
     this.supervisor = new OtpSupervisionTree('one_for_one');

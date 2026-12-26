@@ -430,8 +430,47 @@ export class AutonomousTaskManager {
     step: AutonomousTaskStep,
     signal: AbortSignal
   ): Promise<{ ok: boolean; summary: string; verifiedEvidence?: string; recoverable?: boolean }> {
+    const startedMs = performance.now();
     if (signal.aborted) {
       return { ok: false, summary: 'Aborted before execution.' };
+    }
+
+    const subjectSystemId = this.deps.security.resolveExecutionSubject(task.requestedByOperatorId);
+    const scopeForAction =
+      step.actionKind === 'discover_devices' || step.actionKind === 'observe_environment' || step.actionKind === 'observe_resources'
+        ? 'discover'
+        : step.actionKind === 'plan_transport_selection' || step.actionKind === 'plan_operation' || step.actionKind === 'csp_schedule_optimize'
+          ? 'read'
+          : step.actionKind === 'establish_connection'
+            ? 'connect'
+            : 'execute';
+
+    const auth = await this.deps.security.authorize({
+      subjectSystemId,
+      targetSystemId: 'sosc.autonomous.tasks',
+      capabilityId: 'cap.autonomous.coordinate',
+      operationId: step.actionKind,
+      requiredScopes: [scopeForAction],
+      correlationId: `${task.taskId}:${step.stepId}`,
+    });
+    if (!auth.allowed) {
+      await this.deps.brain.recordExternalCoordinationReceipt({
+        sourcePath: 'autonomous_task',
+        actorId: subjectSystemId,
+        capabilityId: 'cap.autonomous.coordinate',
+        operationId: step.actionKind,
+        selectedSystemId: step.targetSystemId ?? 'sosc.autonomous.tasks',
+        succeeded: false,
+        terminalOutcome: 'denied',
+        authorizationChecked: true,
+        durationMs: performance.now() - startedMs,
+        summary: `PERMISSION_DENIED for autonomous builtin step "${step.actionKind}": ${auth.reason}`,
+      });
+      return {
+        ok: false,
+        summary: `PERMISSION_DENIED: ${auth.reason}`,
+        recoverable: false,
+      };
     }
 
     if (step.actionKind === 'discover_devices' || step.actionKind === 'observe_environment') {
@@ -444,18 +483,44 @@ export class AutonomousTaskManager {
         provenance: 'verified',
         summary: `CAB observed ${systems.length} registered system(s) and ${verifiedCaps} verified local capability(s).`,
       });
+      const summary = `Observed ${systems.length} registered system(s) and ${verifiedCaps} verified local capability(s).`;
+      await this.deps.brain.recordExternalCoordinationReceipt({
+        sourcePath: 'autonomous_task',
+        actorId: subjectSystemId,
+        capabilityId: 'cap.autonomous.coordinate',
+        operationId: step.actionKind,
+        selectedSystemId: 'sosc.autonomous.tasks',
+        succeeded: true,
+        terminalOutcome: 'verified_success',
+        authorizationChecked: true,
+        durationMs: performance.now() - startedMs,
+        summary,
+      });
       return {
         ok: true,
-        summary: `Observed ${systems.length} registered system(s) and ${verifiedCaps} verified local capability(s).`,
+        summary,
         verifiedEvidence: `registry.count=${systems.length}; cab.registeredLocalSystems=${env.observedEnvironment.registeredLocalSystems}`,
       };
     }
 
     if (step.actionKind === 'observe_resources') {
       const leases = this.deps.arbitrator.listLeases(false);
+      const summary = `Observed ${leases.length} active URAL resource lease(s).`;
+      await this.deps.brain.recordExternalCoordinationReceipt({
+        sourcePath: 'autonomous_task',
+        actorId: subjectSystemId,
+        capabilityId: 'cap.autonomous.coordinate',
+        operationId: step.actionKind,
+        selectedSystemId: 'sosc.autonomous.tasks',
+        succeeded: true,
+        terminalOutcome: 'verified_success',
+        authorizationChecked: true,
+        durationMs: performance.now() - startedMs,
+        summary,
+      });
       return {
         ok: true,
-        summary: `Observed ${leases.length} active URAL resource lease(s).`,
+        summary,
         verifiedEvidence: `ural.activeLeases=${leases.length}`,
       };
     }
@@ -468,9 +533,22 @@ export class AutonomousTaskManager {
         provenance: 'observed',
         summary: `Connection Intelligence reports ${connOverview.verifiedTransportCount} verified transport(s) and ${connOverview.activeSessionCount} active session(s).`,
       });
+      const summary = `Planned transport selection across ${connOverview.verifiedTransportCount} verified transport(s).`;
+      await this.deps.brain.recordExternalCoordinationReceipt({
+        sourcePath: 'autonomous_task',
+        actorId: subjectSystemId,
+        capabilityId: 'cap.autonomous.coordinate',
+        operationId: step.actionKind,
+        selectedSystemId: 'sosc.autonomous.tasks',
+        succeeded: true,
+        terminalOutcome: 'verified_success',
+        authorizationChecked: true,
+        durationMs: performance.now() - startedMs,
+        summary,
+      });
       return {
         ok: true,
-        summary: `Planned transport selection across ${connOverview.verifiedTransportCount} verified transport(s).`,
+        summary,
         verifiedEvidence: `conn.verifiedTransportCount=${connOverview.verifiedTransportCount}`,
       };
     }
@@ -486,11 +564,24 @@ export class AutonomousTaskManager {
             }))
           : [{ taskId: 'health_check_local', durationMs: 15, requiredResources: ['local:bus'] }];
       const res = await this.deps.cspScheduler.solveSchedule({ tasks: cspTasks }, { persist: false });
+      const summary = res.satisfiable
+        ? `Computed optimal CSP schedule (makespan=${res.makespanMs}ms, optimal=${res.optimalProven}).`
+        : `CSP solver found schedule infeasible (${res.unsatKind}).`;
+      await this.deps.brain.recordExternalCoordinationReceipt({
+        sourcePath: 'autonomous_task',
+        actorId: subjectSystemId,
+        capabilityId: 'cap.autonomous.coordinate',
+        operationId: step.actionKind,
+        selectedSystemId: 'sosc.autonomous.tasks',
+        succeeded: res.satisfiable,
+        terminalOutcome: res.satisfiable ? 'verified_success' : 'failed',
+        authorizationChecked: true,
+        durationMs: performance.now() - startedMs,
+        summary,
+      });
       return {
         ok: res.satisfiable,
-        summary: res.satisfiable
-          ? `Computed optimal CSP schedule (makespan=${res.makespanMs}ms, optimal=${res.optimalProven}).`
-          : `CSP solver found schedule infeasible (${res.unsatKind}).`,
+        summary,
         verifiedEvidence: `csp.runId=${res.runId}; satisfiable=${res.satisfiable}`,
       };
     }
@@ -510,6 +601,18 @@ export class AutonomousTaskManager {
         purpose: `Autonomous task ${task.taskId}: ${step.title}`,
       });
       if (!leaseRes.granted || !leaseRes.lease) {
+        await this.deps.brain.recordExternalCoordinationReceipt({
+          sourcePath: 'autonomous_task',
+          actorId: subjectSystemId,
+          capabilityId: 'cap.autonomous.coordinate',
+          operationId: step.actionKind,
+          selectedSystemId: resourceKey,
+          succeeded: false,
+          terminalOutcome: 'denied',
+          authorizationChecked: true,
+          durationMs: performance.now() - startedMs,
+          summary: `URAL lease denied for "${resourceKey}" (${leaseRes.reason}).`,
+        });
         return {
           ok: false,
           summary: `URAL lease denied for "${resourceKey}" (${leaseRes.reason}).`,
@@ -532,24 +635,104 @@ export class AutonomousTaskManager {
           summary: `Executed under URAL exclusive lease ${leaseRes.lease.leaseId} and verified cleanly.`,
           referenceId: leaseRes.lease.leaseId,
         });
+        const summary =
+          step.actionKind === 'establish_connection'
+            ? `Coordinated and verified connectivity under URAL lease ${leaseRes.lease.leaseId} (${connOverview.verifiedTransportCount} verified transports).`
+            : `Reclaimed stale resources under URAL lease ${leaseRes.lease.leaseId}.`;
+        await this.deps.brain.recordExternalCoordinationReceipt({
+          sourcePath: 'autonomous_task',
+          actorId: subjectSystemId,
+          capabilityId: 'cap.autonomous.coordinate',
+          operationId: step.actionKind,
+          selectedSystemId: resourceKey,
+          leaseId: leaseRes.lease.leaseId,
+          succeeded: true,
+          terminalOutcome: 'verified_success',
+          authorizationChecked: true,
+          durationMs: performance.now() - startedMs,
+          summary,
+        });
         return {
           ok: true,
-          summary:
-            step.actionKind === 'establish_connection'
-              ? `Coordinated and verified connectivity under URAL lease ${leaseRes.lease.leaseId} (${connOverview.verifiedTransportCount} verified transports).`
-              : `Reclaimed stale resources under URAL lease ${leaseRes.lease.leaseId}.`,
-          verifiedEvidence: `ural.leaseId=${leaseRes.lease.leaseId}; verified=true`,
+          summary,
+          verifiedEvidence: `ural.leaseId=${leaseRes.lease.leaseId}; verifiedTransports=${connOverview.verifiedTransportCount}`,
         };
       } finally {
         await this.releaseHeldLeases(task);
       }
     }
 
-    // Generic verified step execution
+    if (step.actionKind === 'revoke_identity') {
+      // Explicit Level-5 operator-approved revocation handler backed by live SecurityEngine + URAL
+      const targetId = step.targetSystemId ?? 'unspecified_target';
+      const existingIdentity = this.deps.security.getIdentity(targetId);
+      let revokedLocalIdentity = false;
+      if (existingIdentity && existingIdentity.active) {
+        await this.deps.security.setTrustClassification(
+          targetId,
+          'revoked',
+          task.requestedByOperatorId,
+          `Operator-approved revocation task ${task.taskId}: ${task.objective}`
+        );
+        await this.deps.arbitrator.revokeActorAccess(
+          targetId,
+          `Operator-approved revocation task ${task.taskId}`
+        );
+        revokedLocalIdentity = true;
+      }
+      const audit = await this.deps.security.recordAudit({
+        category: 'permission_revocation',
+        actorId: task.requestedByOperatorId,
+        targetSystemId: targetId,
+        action: 'autonomous_approved_revoke_identity',
+        outcome: 'allowed',
+        details: {
+          taskId: task.taskId,
+          stepId: step.stepId,
+          revokedLocalIdentity,
+          objective: task.objective,
+        },
+      });
+      const summary = revokedLocalIdentity
+        ? `Revoked registered identity "${targetId}" in SecurityEngine and reclaimed URAL leases (audit=${audit.auditId}).`
+        : `Recorded operator-approved revocation audit for "${targetId}" (not locally registered; audit=${audit.auditId}).`;
+      await this.deps.brain.recordExternalCoordinationReceipt({
+        sourcePath: 'autonomous_task',
+        actorId: subjectSystemId,
+        capabilityId: 'cap.autonomous.coordinate',
+        operationId: 'revoke_identity',
+        selectedSystemId: targetId,
+        succeeded: true,
+        terminalOutcome: revokedLocalIdentity ? 'verified_success' : 'executed_unverified',
+        authorizationChecked: true,
+        durationMs: performance.now() - startedMs,
+        summary,
+      });
+      return {
+        ok: true,
+        summary,
+        verifiedEvidence: `security.auditId=${audit.auditId}; revokedLocalIdentity=${revokedLocalIdentity}`,
+      };
+    }
+
+    // Fail closed for any unbacked / unimplemented builtin actionKind (NEVER fabricate verified=true)
+    const unsupportedMsg = `UNSUPPORTED_BUILTIN_ACTION: No verified execution backend exists for builtin actionKind "${step.actionKind}".`;
+    await this.deps.brain.recordExternalCoordinationReceipt({
+      sourcePath: 'autonomous_task',
+      actorId: subjectSystemId,
+      capabilityId: 'cap.autonomous.coordinate',
+      operationId: step.actionKind,
+      selectedSystemId: step.targetSystemId ?? 'sosc.autonomous.tasks',
+      succeeded: false,
+      terminalOutcome: 'failed',
+      authorizationChecked: true,
+      durationMs: performance.now() - startedMs,
+      summary: unsupportedMsg,
+    });
     return {
-      ok: true,
-      summary: `Executed "${step.title}" cleanly within delegated authority.`,
-      verifiedEvidence: `action=${step.actionKind}; verified=true`,
+      ok: false,
+      summary: unsupportedMsg,
+      recoverable: false,
     };
   }
 

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { ORCHESTRATOR_SYSTEM_ID } from '../orchestration/types.js';
 import { StorageAdapter } from '../storage/storage.js';
 import { IntegrationOrigin } from '../usic/types.js';
 import {
@@ -411,6 +412,24 @@ export class SecurityEngine {
     }
 
     return grant;
+  }
+
+  /**
+   * Resolves the SecurityEngine subjectSystemId for an execution request without
+   * ever falling back to bypass:
+   * - Registered identities (including ungranted/revoked subjects) are always checked under their own ID.
+   * - Local interactive operator labels (`operator.*` / `op.*`) or omitted actorId map to
+   *   `ORCHESTRATOR_SYSTEM_ID` (`sosc.orchestrator.core`), which MUST hold an active, revocable SecurityEngine grant.
+   * - Any other unrecognized actorId is returned as-is so `authorize()` denies fail-closed.
+   */
+  resolveExecutionSubject(actorId?: string): string {
+    const trimmed = actorId?.trim();
+    if (!trimmed) return ORCHESTRATOR_SYSTEM_ID;
+    if (this.identities.has(trimmed)) return trimmed;
+    if (/^(operator|op)\.[a-zA-Z0-9._-]+$/i.test(trimmed)) {
+      return ORCHESTRATOR_SYSTEM_ID;
+    }
+    return trimmed;
   }
 
   /**

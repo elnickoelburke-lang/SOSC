@@ -677,6 +677,55 @@ export class UniversalExecutionCompatibilityLayer {
           }
         }
       }
+    } else {
+      // 4d. Live SecurityEngine verification for ALL non-USIC UECL execution branches
+      const subjectSystemId = this.deps.security.resolveExecutionSubject(options.actorId);
+      const nonUsicScopes = [
+        ir.genericOperation.constraints.mutatesDeviceState ? 'execute' : 'inspect',
+      ];
+      const authDecision = await this.deps.security.authorize({
+        subjectSystemId,
+        targetSystemId: 'sosc.uecl.runtime',
+        capabilityId: 'cap.uecl.non_usic',
+        operationId: ir.genericOperation.operationKey,
+        requiredScopes: nonUsicScopes,
+        correlationId: ir.irId,
+      });
+      if (!authDecision.allowed) {
+        await this.deps.security.recordAudit({
+          category: 'permission_revocation',
+          actorId: options.actorId,
+          action: 'uecl_non_usic_permission_denied',
+          targetSystemId: 'sosc.uecl.runtime',
+          outcome: 'denied',
+          details: {
+            irId: ir.irId,
+            method: instruction.method,
+            operationKey: ir.genericOperation.operationKey,
+            subjectSystemId,
+            missingScopes: authDecision.missingScopes,
+            reason: authDecision.reason,
+          },
+        });
+        await this.deps.brain.recordExternalCoordinationReceipt({
+          sourcePath: 'uecl_runtime',
+          actorId: subjectSystemId,
+          capabilityId: 'cap.uecl.non_usic',
+          operationId: ir.genericOperation.operationKey,
+          selectedSystemId: instruction.targetDeviceId ?? 'sosc.uecl.runtime',
+          priority: ir.normalizedIntent.priority,
+          succeeded: false,
+          terminalOutcome: 'denied',
+          authorizationChecked: true,
+          durationMs: 0,
+          summary: `UECL non-USIC branch "${instruction.method}" denied by SecurityEngine: ${authDecision.reason}`,
+        });
+        return makeFailResult(
+          'denied',
+          'PERMISSION_DENIED',
+          `Live SecurityEngine verification denied non-USIC UECL execution: ${authDecision.reason} [${authDecision.missingScopes.join(', ')}].`
+        );
+      }
     }
 
     // 5. Execute through existing SoSC subsystems with mandatory URAL arbitration, real timeout & AbortSignal enforcement
@@ -960,6 +1009,29 @@ export class UniversalExecutionCompatibilityLayer {
           // Best-effort cleanup if already reclaimed by revocation/disconnect interrupt
         }
       }
+    }
+
+    if (instruction.method !== 'usic_bus_operation') {
+      await this.deps.brain.recordExternalCoordinationReceipt({
+        sourcePath: 'uecl_runtime',
+        actorId: this.deps.security.resolveExecutionSubject(options.actorId),
+        capabilityId: 'cap.uecl.non_usic',
+        operationId: ir.genericOperation.operationKey,
+        selectedSystemId: instruction.targetDeviceId ?? 'sosc.uecl.runtime',
+        priority: ir.normalizedIntent.priority,
+        leaseId: acquiredLeaseId,
+        succeeded: !executionError,
+        terminalOutcome: !executionError
+          ? 'verified_success'
+          : executionError.code === 'PERMISSION_DENIED' || executionError.code === 'URAL_RESOURCE_CONTENTION'
+            ? 'denied'
+            : 'failed',
+        authorizationChecked: true,
+        durationMs: Math.max(0, Date.now() - startedMs),
+        summary: executionError
+          ? `UECL non-USIC execution (${instruction.method}) failed: ${executionError.code} — ${executionError.message}`
+          : `UECL non-USIC execution (${instruction.method}) completed for ${ir.genericOperation.operationKey}.`,
+      });
     }
 
     // 6. Strict non-escalating compatibility fallback:

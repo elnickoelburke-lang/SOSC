@@ -2833,31 +2833,50 @@ export class ExecutableActionsEngine {
     const resourceKey =
       params.resourceKey?.trim() || `pathway://${platformTag}/${targetTag}/${opSpec?.requiredPrivilege ?? 'unknown'}`;
     const localNodeId = this.hooks.nodeIdentity.getNodeId();
-    const actorToken = params.requiredPermission?.subjectSystemId ?? params.actorId ?? 'operator.admin';
+    // Mandatory fail-closed SecurityEngine authorization (never skipped when requiredPermission is omitted)
+    const effectivePermission = params.requiredPermission ?? {
+      subjectSystemId: this.hooks.security.resolveExecutionSubject(params.actorId),
+      targetSystemId: 'sosc.eac.privilege_router',
+      capabilityId: 'cap.eac.privilege_pathway',
+      operationId: params.operationKey,
+      requiredScopes: ['privilege:execute'],
+    };
+    const actorToken = effectivePermission.subjectSystemId;
     const requesterSystemId = `eac:privilege:${actorToken}:${crypto.randomBytes(3).toString('hex')}`;
     const priority = Math.max(0, Math.min(100, Math.round(params.priority ?? 60)));
 
-    if (params.requiredPermission) {
-      const preAuth = await this.hooks.security.authorize({
-        ...params.requiredPermission,
-        correlationId: `eac_priv_pre_${crypto.randomBytes(4).toString('hex')}`,
+    const preAuth = await this.hooks.security.authorize({
+      ...effectivePermission,
+      correlationId: `eac_priv_pre_${crypto.randomBytes(4).toString('hex')}`,
+    });
+    if (!preAuth.allowed) {
+      const preRes = await this.privilegeRouter.resolveExecutionPathway({
+        actionId: params.operationKey,
+        targetPlatform: opSpec?.platform ?? 'linux',
+        requiredPrivilege: opSpec?.requiredPrivilege ?? 'standard_user_or_app',
+        androidContext: params.androidContext,
       });
-      if (!preAuth.allowed) {
-        const preRes = await this.privilegeRouter.resolveExecutionPathway({
-          actionId: params.operationKey,
-          targetPlatform: opSpec?.platform ?? 'linux',
-          requiredPrivilege: opSpec?.requiredPrivilege ?? 'standard_user_or_app',
-          androidContext: params.androidContext,
-        });
-        return {
-          succeeded: false,
-          operationKey: params.operationKey,
-          resolution: preRes,
-          executedLocally: false,
-          durationMs: 0,
-          summary: `PERMISSION_DENIED before queuing: ${preAuth.reason}`,
-        };
-      }
+      await this.hooks.brain?.recordExternalCoordinationReceipt({
+        sourcePath: 'eac_privilege',
+        actorId: actorToken,
+        capabilityId: effectivePermission.capabilityId,
+        operationId: effectivePermission.operationId,
+        selectedSystemId: resourceKey,
+        priority,
+        succeeded: false,
+        terminalOutcome: 'denied',
+        authorizationChecked: true,
+        durationMs: 0,
+        summary: `PERMISSION_DENIED before queuing privilege pathway "${params.operationKey}": ${preAuth.reason}`,
+      });
+      return {
+        succeeded: false,
+        operationKey: params.operationKey,
+        resolution: preRes,
+        executedLocally: false,
+        durationMs: 0,
+        summary: `PERMISSION_DENIED before queuing: ${preAuth.reason}`,
+      };
     }
 
     if (!this.hooks.arbitrator.getResource(resourceKey)) {
@@ -2936,9 +2955,9 @@ export class ExecutableActionsEngine {
         postAuthFailedReason = 'Local SDIM identity was revoked while waiting in URAL queue.';
       } else if (!this.hooks.arbitrator.isLeaseActive(arb.lease.leaseId)) {
         postAuthFailedReason = `URAL lease "${arb.lease.leaseId}" was reclaimed before execution.`;
-      } else if (params.requiredPermission) {
+      } else {
         const postAuth = await this.hooks.security.authorize({
-          ...params.requiredPermission,
+          ...effectivePermission,
           correlationId: `eac_priv_post_${crypto.randomBytes(4).toString('hex')}`,
         });
         if (!postAuth.allowed) {
@@ -2998,6 +3017,25 @@ export class ExecutableActionsEngine {
         actorSystemId: requesterSystemId,
       });
     }
+
+    await this.hooks.brain?.recordExternalCoordinationReceipt({
+      sourcePath: 'eac_privilege',
+      actorId: actorToken,
+      capabilityId: effectivePermission.capabilityId,
+      operationId: effectivePermission.operationId,
+      selectedSystemId: resourceKey,
+      priority,
+      leaseId: arb.lease.leaseId,
+      succeeded: result.succeeded,
+      terminalOutcome: result.succeeded
+        ? 'verified_success'
+        : result.summary.includes('PERMISSION_') || result.summary.includes('LEASE_REVOKED')
+          ? 'denied'
+          : 'failed',
+      authorizationChecked: true,
+      durationMs: result.durationMs,
+      summary: result.summary,
+    });
 
     await this.hooks.security.recordAudit({
       category: 'orchestration',

@@ -761,6 +761,132 @@ export class CrdtHlcConvergenceEngine {
   }
 
   /**
+   * Compatibility helper backing legacy `CrdtReplicatedStateStore` LWW entries in this canonical HLC store.
+   * Preserves deterministic timestamp/nodeId tie-breaking while enforcing the exclusive hardware URAL invariant.
+   */
+  async mergeLegacyLwwEntry(incoming: {
+    key: string;
+    value: unknown;
+    timestampMs: number;
+    nodeId: string;
+    deleted: boolean;
+  }): Promise<{ key: string; value: unknown; timestampMs: number; nodeId: string; deleted: boolean; replaced: boolean }> {
+    this.ensureClockNode();
+    const incomingHlc: HlcTimestamp = {
+      physicalMs: Math.max(0, Math.floor(incoming.timestampMs)),
+      logical: 0,
+      nodeId: incoming.nodeId || this.safeResolveNodeId(),
+    };
+
+    if (isExclusiveHardwareKey(incoming.key)) {
+      const esc = makeDeterministicUralEscalation(
+        incoming.key,
+        incomingHlc,
+        `Exclusive hardware resource key "${incoming.key}" cannot be mutated via legacy CRDT façade; routed to URAL ResourceArbitrator.`
+      );
+      this.escalatedUralConflicts[esc.escalationId] = esc;
+      await this.persist();
+      return { ...incoming, replaced: false };
+    }
+
+    const existing = this.lwwMap[incoming.key];
+    const shouldReplace =
+      !existing ||
+      incomingHlc.physicalMs > existing.hlc.physicalMs ||
+      (incomingHlc.physicalMs === existing.hlc.physicalMs && incomingHlc.nodeId > existing.hlc.nodeId);
+
+    if (shouldReplace) {
+      this.lwwMap[incoming.key] = {
+        key: incoming.key,
+        value: incoming.value,
+        hlc: incomingHlc,
+        deleted: incoming.deleted,
+        preserveConflicts: existing?.preserveConflicts ?? incoming.key.startsWith('kg:'),
+      };
+      await this.persist();
+      return {
+        key: incoming.key,
+        value: incoming.value,
+        timestampMs: incomingHlc.physicalMs,
+        nodeId: incomingHlc.nodeId,
+        deleted: incoming.deleted,
+        replaced: true,
+      };
+    }
+
+    return {
+      key: existing.key,
+      value: existing.value,
+      timestampMs: existing.hlc.physicalMs,
+      nodeId: existing.hlc.nodeId,
+      deleted: existing.deleted,
+      replaced: false,
+    };
+  }
+
+  /**
+   * Synchronous PN-counter increment backing legacy `CrdtReplicatedStateStore.incrementCounter`.
+   */
+  incrementCounterSync(counterKey: string, delta: number, actorNodeId?: string): number {
+    this.ensureClockNode();
+    const nodeId = actorNodeId ?? this.safeResolveNodeId();
+    const state = this.pnCounters[counterKey] ?? { pos: {}, neg: {} };
+    if (delta >= 0) {
+      state.pos[nodeId] = (state.pos[nodeId] ?? 0) + delta;
+    } else {
+      state.neg[nodeId] = (state.neg[nodeId] ?? 0) + Math.abs(delta);
+    }
+    this.pnCounters[counterKey] = state;
+    void this.persist();
+    return evaluatePnCounterValue(state);
+  }
+
+  /**
+   * Synchronous PN-counter merge backing legacy `CrdtReplicatedStateStore.mergeCounterState`.
+   */
+  mergeCounterStateSync(
+    counterKey: string,
+    remotePos: Record<string, number>,
+    remoteNeg: Record<string, number>
+  ): number {
+    this.ensureClockNode();
+    this.pnCounters[counterKey] = mergePnCounterState(this.pnCounters[counterKey], {
+      pos: remotePos,
+      neg: remoteNeg,
+    });
+    void this.persist();
+    return evaluatePnCounterValue(this.pnCounters[counterKey]);
+  }
+
+  getCounterValueSync(counterKey: string): number {
+    return evaluatePnCounterValue(this.pnCounters[counterKey]);
+  }
+
+  exportLegacyLwwEntries(): Array<{
+    key: string;
+    value: unknown;
+    timestampMs: number;
+    nodeId: string;
+    deleted: boolean;
+  }> {
+    return Object.values(this.lwwMap).map((e) => ({
+      key: e.key,
+      value: e.value,
+      timestampMs: e.hlc.physicalMs,
+      nodeId: e.hlc.nodeId,
+      deleted: e.deleted,
+    }));
+  }
+
+  getActiveRegisterValues(): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(this.lwwMap)) {
+      if (!v.deleted) out[k] = v.value;
+    }
+    return out;
+  }
+
+  /**
    * Merges a remote replica snapshot into local state using pure join-semilattice
    * semantics and advances the local HLC clock causally.
    * Rejects malformed remote snapshots fail-closed and escalates any exclusive hardware keys to URAL.

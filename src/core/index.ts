@@ -266,7 +266,12 @@ export class SoSCPlatform {
       targetLocks: this.targetLocks,
       storage: this.storage,
     });
-    this.distributedExtensions = new DistributedExtensionsHub(() => this.nodeIdentity.getNodeId(), this.storage);
+    this.crdtHlc = new CrdtHlcConvergenceEngine(() => this.nodeIdentity.getNodeId(), this.storage);
+    this.distributedExtensions = new DistributedExtensionsHub(
+      () => this.nodeIdentity.getNodeId(),
+      this.storage,
+      this.crdtHlc
+    );
     this.dacp = new DacpNodeEngine({
       label: 'sosc-platform',
       storage: this.storage,
@@ -333,6 +338,12 @@ export class SoSCPlatform {
       storage: this.storage,
     });
     this.orchestration.setBrain(this.brain);
+    this.upf.setCoordinationReceiptRecorder((receipt) =>
+      this.brain.recordExternalCoordinationReceipt(receipt)
+    );
+    this.windowsAgent.setCoordinationReceiptRecorder((receipt) =>
+      this.brain.recordExternalCoordinationReceipt(receipt)
+    );
     this.eac = new ExecutableActionsEngine({
       storage: this.storage,
       sdim: this.sdim,
@@ -615,7 +626,7 @@ export class SoSCPlatform {
     });
     this.mdlGrammar = new MdlBinaryGrammarInferenceEngine(this.storage);
     this.automataLearner = new ActiveAutomataLearner(this.storage);
-    this.crdtHlc = new CrdtHlcConvergenceEngine(() => this.nodeIdentity.getNodeId(), this.storage);
+    // Note: this.crdtHlc is instantiated earlier so DistributedExtensionsHub shares the canonical HLC CRDT store.
     this.cspScheduler = new CspResourceScheduleOptimizer({
       storage: this.storage,
       arbitrator: this.arbitrator,
@@ -872,6 +883,7 @@ export class SoSCPlatform {
     await this.udide.hydrate();
     await this.intelligence.hydrate();
     await this.generalIntelligence.hydrate();
+    await this.crdtHlc.hydrate();
     await this.distributedExtensions.hydrate();
     await this.pathSelector.hydrate();
     await this.continuity.hydrate();
@@ -885,7 +897,6 @@ export class SoSCPlatform {
     await this.redTeamHarness.hydrate();
     await this.mdlGrammar.hydrate();
     await this.automataLearner.hydrate();
-    await this.crdtHlc.hydrate();
     await this.cspScheduler.hydrate();
     await this.supervisor.hydrate();
     await this.autonomousTasks.hydrate();
@@ -904,6 +915,70 @@ export class SoSCPlatform {
     const auth = await this.security.authenticateSystem(ORCHESTRATOR_SYSTEM_ID, issuedSecret, 86400);
     if (auth.authenticated && auth.token) {
       this.orchestratorToken = auth.token;
+    }
+
+    // Provision explicit, revocable SecurityEngine grants for core subsystem execution paths
+    // (only when no grant record — active or previously revoked — exists yet for that subsystem).
+    const subsystemGrants: Array<{
+      targetSystemId: string;
+      capabilityId: string;
+      scopes: string[];
+      justification: string;
+    }> = [
+      {
+        targetSystemId: 'sosc.upf.industrial',
+        capabilityId: 'cap.industrial.transport',
+        scopes: ['industrial:read', 'industrial:execute'],
+        justification: 'Revocable baseline orchestrator authority for authorized UPF industrial transport execution.',
+      },
+      {
+        targetSystemId: 'sosc.eac.privilege_router',
+        capabilityId: 'cap.eac.privilege_pathway',
+        scopes: ['privilege:inspect', 'privilege:execute'],
+        justification: 'Revocable baseline orchestrator authority for allowlisted EAC privilege pathway execution.',
+      },
+      {
+        targetSystemId: 'sosc.uecl.runtime',
+        capabilityId: 'cap.uecl.non_usic',
+        scopes: ['inspect', 'execute'],
+        justification: 'Revocable baseline orchestrator authority for non-USIC UECL execution branches.',
+      },
+      {
+        targetSystemId: 'sosc.windows.host_agent',
+        capabilityId: 'cap.windows.host_agent',
+        scopes: ['windows:inspect', 'windows:execute'],
+        justification: 'Revocable baseline orchestrator authority for native Windows Host Agent dispatch.',
+      },
+      {
+        targetSystemId: 'sosc.autonomous.tasks',
+        capabilityId: 'cap.autonomous.coordinate',
+        scopes: ['read', 'discover', 'connect', 'execute'],
+        justification: 'Revocable baseline orchestrator authority for autonomous builtin task steps.',
+      },
+    ];
+    const existingGrants = this.security.listGrants();
+    for (const spec of subsystemGrants) {
+      const alreadyRecorded = existingGrants.some(
+        (g) =>
+          g.subjectSystemId === ORCHESTRATOR_SYSTEM_ID &&
+          g.targetSystemId === spec.targetSystemId &&
+          g.capabilityId === spec.capabilityId
+      );
+      if (!alreadyRecorded) {
+        const req = await this.security.requestPermission({
+          subjectSystemId: ORCHESTRATOR_SYSTEM_ID,
+          targetSystemId: spec.targetSystemId,
+          capabilityId: spec.capabilityId,
+          requestedScopes: spec.scopes,
+          justification: spec.justification,
+          requestedBy: ORCHESTRATOR_SYSTEM_ID,
+        });
+        await this.security.approvePermissionRequest(
+          req.requestId,
+          'sosc.bootstrap.policy',
+          'Baseline revocable subsystem grant provisioned at platform initialization'
+        );
+      }
     }
 
     // Rehydrate persisted connectors with their saved config & desiredConnected state
@@ -2754,6 +2829,7 @@ export * from './brain/bci.js';
 export * from './brain/central-brain.js';
 export * from './brain/event-bus.js';
 export * from './brain/intelligence-supervisor.js';
+export * from './brain/uia-contracts.js';
 export * from './discovery/index.js';
 export * from './windows/windows-host-agent.js';
 export * from './upf/device-protocols.js';

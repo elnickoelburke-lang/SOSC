@@ -112,6 +112,20 @@ export interface WindowsSignedDriverValidationResult {
 export class WindowsHostAgentManager {
   private readonly agents = new Map<string, WindowsHostAgentRegistration>();
   private readonly storage: StorageAdapter;
+  private recordCabReceipt?: (params: {
+    sourcePath: 'windows_host_agent';
+    actorId: string;
+    capabilityId: string;
+    operationId: string;
+    selectedSystemId: string;
+    priority?: number;
+    leaseId?: string;
+    succeeded: boolean;
+    terminalOutcome: 'verified_success' | 'executed_unverified' | 'denied' | 'failed' | 'indeterminate';
+    authorizationChecked: boolean;
+    durationMs: number;
+    summary: string;
+  }) => Promise<unknown>;
 
   constructor(
     private readonly deps: {
@@ -120,9 +134,15 @@ export class WindowsHostAgentManager {
       security: SecurityEngine;
       targetLocks?: PhysicalTargetLockManager;
       storage?: StorageAdapter;
+      recordCabReceipt?: WindowsHostAgentManager['recordCabReceipt'];
     }
   ) {
     this.storage = deps.storage ?? new MemoryStorageAdapter();
+    this.recordCabReceipt = deps.recordCabReceipt;
+  }
+
+  setCoordinationReceiptRecorder(recorder: NonNullable<WindowsHostAgentManager['recordCabReceipt']>): void {
+    this.recordCabReceipt = recorder;
   }
 
   async hydrate(): Promise<void> {
@@ -444,6 +464,38 @@ export class WindowsHostAgentManager {
     const agent = this.agents.get(params.agentId);
     const uralResourceKey = `win-hw:${params.agentId}:${params.instanceId}`;
 
+    // Mandatory fail-closed SecurityEngine authorization BEFORE acquiring any URAL lease
+    const subjectSystemId = this.deps.security.resolveExecutionSubject(params.actorId);
+    const auth = await this.deps.security.authorize({
+      subjectSystemId,
+      targetSystemId: 'sosc.windows.host_agent',
+      capabilityId: 'cap.windows.host_agent',
+      operationId: params.operationKind,
+      requiredScopes: ['windows:execute'],
+      correlationId: `win_${crypto.randomBytes(4).toString('hex')}`,
+    });
+    if (!auth.allowed) {
+      await this.recordCabReceipt?.({
+        sourcePath: 'windows_host_agent',
+        actorId: subjectSystemId,
+        capabilityId: 'cap.windows.host_agent',
+        operationId: params.operationKind,
+        selectedSystemId: uralResourceKey,
+        priority: 75,
+        succeeded: false,
+        terminalOutcome: 'denied',
+        authorizationChecked: true,
+        durationMs: 0,
+        summary: `PERMISSION_DENIED on WindowsHostAgent "${params.operationKind}": ${auth.reason}`,
+      });
+      return {
+        authorized: false,
+        dispatchedToNativeAgent: false,
+        uralResourceKey,
+        reason: `PERMISSION_DENIED: ${auth.reason}`,
+      };
+    }
+
     if (!agent) {
       return {
         authorized: false,
@@ -488,7 +540,7 @@ export class WindowsHostAgentManager {
     const lease = await this.deps.arbitrator.requestLease({
       resourceKey: uralResourceKey,
       ownerSystemId: `windows-agent:${agent.agentId}`,
-      requesterSystemId: params.actorId,
+      requesterSystemId: subjectSystemId,
       mode: 'exclusive',
       priority: 75,
       ttlSeconds: 45,
@@ -498,6 +550,19 @@ export class WindowsHostAgentManager {
     });
 
     if (!lease.granted || !lease.lease) {
+      await this.recordCabReceipt?.({
+        sourcePath: 'windows_host_agent',
+        actorId: subjectSystemId,
+        capabilityId: 'cap.windows.host_agent',
+        operationId: params.operationKind,
+        selectedSystemId: uralResourceKey,
+        priority: 75,
+        succeeded: false,
+        terminalOutcome: 'denied',
+        authorizationChecked: true,
+        durationMs: 0,
+        summary: `URAL denied exclusive lease for Windows hardware resource "${uralResourceKey}": ${lease.reason}`,
+      });
       return {
         authorized: false,
         dispatchedToNativeAgent: false,
@@ -506,6 +571,21 @@ export class WindowsHostAgentManager {
         reason: `URAL denied exclusive lease for Windows hardware resource "${uralResourceKey}": ${lease.reason}`,
       };
     }
+
+    await this.recordCabReceipt?.({
+      sourcePath: 'windows_host_agent',
+      actorId: subjectSystemId,
+      capabilityId: 'cap.windows.host_agent',
+      operationId: params.operationKind,
+      selectedSystemId: uralResourceKey,
+      priority: 75,
+      leaseId: lease.lease.leaseId,
+      succeeded: true,
+      terminalOutcome: 'executed_unverified',
+      authorizationChecked: true,
+      durationMs: 0,
+      summary: `Authorized "${params.operationKind}" under exclusive URAL lease "${lease.lease.leaseId}" for native Windows Host Agent "${agent.agentId}".`,
+    });
 
     return {
       authorized: true,

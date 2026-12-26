@@ -1,17 +1,20 @@
 import {
   Activity,
   ArrowRight,
+  BarChart3,
   Bell,
+  CheckCircle2,
   Cpu,
-  Grid,
-  Lock,
   Mic,
   MicOff,
+  Monitor,
   MoreHorizontal,
+  Power,
   Radio,
   Settings,
   Shield,
   ShieldAlert,
+  ShieldCheck,
   Square,
   Volume2,
   VolumeX,
@@ -35,6 +38,14 @@ export type SecondaryBranchId =
   | 'configuration';
 
 type CognitiveStage = 'observe' | 'understand' | 'plan' | 'coordinate' | 'execute';
+
+const COGNITIVE_STAGES: Array<{ id: CognitiveStage; label: string; angleDeg: number }> = [
+  { id: 'observe', label: 'Observe', angleDeg: -50 },
+  { id: 'understand', label: 'Understand', angleDeg: -25 },
+  { id: 'plan', label: 'Plan', angleDeg: 0 },
+  { id: 'coordinate', label: 'Coordinate', angleDeg: 25 },
+  { id: 'execute', label: 'Execute', angleDeg: 50 },
+];
 
 const AUTONOMY_META: Array<{ level: 0 | 1 | 2 | 3 | 4; name: string; desc: string }> = [
   { level: 0, name: 'Observe', desc: 'Read-only monitoring & provenance Q&A. Active probes & writes escalate.' },
@@ -82,8 +93,7 @@ export function CentralIntelligenceShell({
   const [bciOverview, setBciOverview] = useState<any>(null);
   const [faceState, setFaceState] = useState<NeuralFaceState>('idle');
   const [activeStage, setActiveStage] = useState<CognitiveStage>('observe');
-  const [stateDetail, setStateDetail] = useState('Idle · Central Application Brain Online');
-  const [heroHeadline, setHeroHeadline] = useState('How can I help you today?');
+  const [heroHeadline, setHeroHeadline] = useState('How can I help you today ?');
   const [heroSubtitle, setHeroSubtitle] = useState('Your devices. Your goals. My intelligence.');
 
   const [inputText, setInputText] = useState('');
@@ -145,37 +155,31 @@ export function CentralIntelligenceShell({
     void loadBciState();
   }, [loadBciState]);
 
-  // Event-driven 3D neural face state machine wired directly to live SoSC SSE stream
+  // Event-driven neural state machine wired directly to live SoSC SSE stream
   useEffect(() => {
     const unsubscribe = subscribeOperationalEvents(({ eventType, payload }) => {
       if (eventType !== 'operational_event' || !payload) return;
       const type = String(payload.type ?? '');
-      const summary = String(payload.summary ?? '');
 
       if (type === 'bci_message_received') {
         setFaceState('thinking');
         setActiveStage('understand');
-        setStateDetail(summary || 'Thinking · Understanding request');
       } else if (type === 'task_stage_changed') {
         const stg = (payload.payload?.stage ?? 'coordinate') as CognitiveStage;
         setActiveStage(stg);
         setFaceState(stg === 'observe' || stg === 'understand' || stg === 'plan' ? 'thinking' : 'processing');
-        setStateDetail(summary || `Stage: ${stg}`);
         void loadBciState();
       } else if (type === 'escalation_required' || type === 'security_revocation' || type === 'device_disconnected') {
         setFaceState('alert');
         setActiveStage('coordinate');
-        setStateDetail(summary || 'Alert · Operator attention required');
         void loadBciState();
       } else if (type === 'task_completed' || type === 'escalation_resolved') {
         setActiveStage('observe');
         if (!voice.speaking) setFaceState('idle');
-        setStateDetail(summary || 'Idle · Coordination nominal');
         void loadBciState();
       } else if (type === 'task_interrupted') {
         setFaceState('listening');
         setActiveStage('observe');
-        setStateDetail(summary || 'Interrupted · Standing by');
         void loadBciState();
       } else if (type === 'autonomy_envelope_updated' || type === 'autonomy_envelope_revoked') {
         void loadBciState();
@@ -184,19 +188,15 @@ export function CentralIntelligenceShell({
     return unsubscribe;
   }, [loadBciState, voice.speaking]);
 
-  // Sync voice listening/speaking states onto 3D neural face
   useEffect(() => {
     if (voice.listening) {
       setFaceState('listening');
-      setStateDetail('Listening · Microphone active');
     } else if (voice.speaking) {
       setFaceState('speaking');
-      setStateDetail('Speaking · Voice & lip-sync active');
     } else if (pendingEscalations.length > 0) {
       setFaceState('alert');
     } else if (!sending && faceState === 'speaking') {
       setFaceState('idle');
-      setStateDetail('Idle · Central Application Brain Online');
     }
   }, [voice.listening, voice.speaking, pendingEscalations.length, sending, faceState]);
 
@@ -214,7 +214,7 @@ export function CentralIntelligenceShell({
       setFaceState('thinking');
       setActiveStage('understand');
       setHeroHeadline('Reasoning across SoSC...');
-      setHeroSubtitle('Consulting CentralApplicationBrain, Knowledge Graph, and delegated envelopes.');
+      setHeroSubtitle('Consulting operational intelligence, capabilities, and delegated authority.');
 
       try {
         const res = await soscApi.sendBciMessage({ text, threadId, inputMode });
@@ -232,8 +232,12 @@ export function CentralIntelligenceShell({
           setHeroHeadline('Your approval is required.');
           setHeroSubtitle(res.pendingEscalation.denialReason);
         } else {
-          setHeroHeadline(res.spawnedTask ? 'Objective coordinated.' : 'Response ready.');
-          setHeroSubtitle(res.assistantMessage.text.slice(0, 120));
+          setHeroHeadline(res.spawnedTask ? 'Objective coordinated.' : 'How can I help you today ?');
+          setHeroSubtitle(
+            res.spawnedTask
+              ? res.assistantMessage.text.slice(0, 118)
+              : 'Your devices. Your goals. My intelligence.'
+          );
           setFaceState(res.faceState || 'speaking');
           setActiveStage(res.cognitiveStage || 'observe');
         }
@@ -291,7 +295,7 @@ export function CentralIntelligenceShell({
       setPendingEscalations((prev) => prev.filter((e) => e.escalationId !== escalationId));
       const summary =
         decision === 'approve_once'
-          ? `Approved once. ${res.task?.summary ?? 'Step executed cleanly under URAL.'}`
+          ? `Approved once. ${res.task?.summary ?? 'Step executed cleanly under resource arbitration.'}`
           : 'Escalation rejected fail-closed. No privileged action was taken.';
       setMessages((prev) => [
         ...prev,
@@ -332,11 +336,64 @@ export function CentralIntelligenceShell({
   const currentLevelMeta = AUTONOMY_META[autonomyLevel] ?? AUTONOMY_META[4];
   const topEscalation = pendingEscalations[0];
 
+  const securityLabel =
+    pendingEscalations.length > 0 ? `${pendingEscalations.length} Pending` : 'Secure';
+  const intelligenceLabel =
+    faceState === 'alert'
+      ? 'Attention'
+      : sending || faceState === 'processing'
+        ? 'Coordinating'
+        : 'Optimal';
+
+  const displayedTasks: Array<{
+    id: string;
+    label: string;
+    statusText: string;
+    kind: 'progress' | 'complete' | 'alert';
+  }> =
+    activeTasks.length > 0
+      ? activeTasks.slice(0, 3).map((t, idx) => ({
+          id: String(t.taskId ?? idx),
+          label: String(t.objective ?? t.title ?? 'Coordinating task'),
+          statusText:
+            t.status === 'completed'
+              ? 'Complete'
+              : t.status === 'awaiting_approval'
+                ? 'Approval'
+                : 'In Progress',
+          kind:
+            t.status === 'completed'
+              ? 'complete'
+              : t.status === 'awaiting_approval'
+                ? 'alert'
+                : 'progress',
+        }))
+      : [
+          {
+            id: 'sup-connectivity',
+            label: 'Monitoring connectivity...',
+            statusText: 'In Progress',
+            kind: 'progress',
+          },
+          {
+            id: 'sup-resources',
+            label: 'Optimising resources...',
+            statusText: bciOverview?.intelligenceStatus === 'optimal_active' ? 'In Progress' : 'Active',
+            kind: 'progress',
+          },
+          {
+            id: 'sup-nominal',
+            label: pendingEscalations.length > 0 ? 'Escalation awaiting review' : 'All systems nominal',
+            statusText: pendingEscalations.length > 0 ? 'Pending' : 'Complete',
+            kind: pendingEscalations.length > 0 ? 'alert' : 'complete',
+          },
+        ];
+
   return (
     <div
       className="relative min-h-screen w-full text-sky-50 overflow-x-hidden select-none"
       style={{
-        background: 'radial-gradient(circle at 50% 42%, #071b3b 0%, #030b1c 42%, #01040c 100%)',
+        background: 'radial-gradient(circle at 50% 42%, #061b3e 0%, #020a1a 46%, #01040c 100%)',
       }}
     >
       <NeuralFaceCanvas
@@ -345,150 +402,188 @@ export function CentralIntelligenceShell({
         waveformCanvasRef={waveformRef}
       />
 
-      {/* Foreground HUD */}
-      <div className="relative z-10 min-h-screen flex flex-col justify-between p-3 sm:p-5 lg:p-6 pointer-events-none">
-        {/* TOP BAR */}
-        <header className="flex flex-wrap items-center justify-between gap-3 pointer-events-auto">
-          <div className="flex items-center gap-3">
-            <div
-              className="w-10 h-10 rounded-full flex items-center justify-center border border-sky-400/45"
-              style={{
-                background: 'radial-gradient(circle, rgba(34,211,238,0.22), rgba(2,10,28,0.85))',
-                boxShadow: '0 0 18px rgba(34,211,238,0.28)',
-              }}
+      {/* Foreground Cinematic HUD */}
+      <div className="relative z-10 min-h-screen flex flex-col justify-between px-4 sm:px-7 lg:px-9 py-4 sm:py-6 pointer-events-none">
+        {/* TOP HEADER */}
+        <header className="flex items-center justify-between gap-4 pointer-events-auto">
+          {/* Brand Lockup */}
+          <button
+            type="button"
+            onClick={() => setOpenBranch(null)}
+            className="flex items-center gap-3.5 text-left group cursor-pointer focus-visible:outline-cyan-400"
+          >
+            <svg
+              viewBox="0 0 64 52"
+              className="w-12 h-10 shrink-0 drop-shadow-[0_0_14px_rgba(56,189,248,0.65)]"
+              aria-hidden="true"
             >
-              <svg viewBox="0 0 40 40" className="w-8 h-8">
-                <ellipse cx="20" cy="20" rx="15" ry="7" fill="none" stroke="#38bdf8" strokeWidth="1.6" transform="rotate(-28 20 20)" />
-                <ellipse cx="20" cy="20" rx="13" ry="6" fill="none" stroke="#22d3ee" strokeWidth="1.2" opacity="0.7" transform="rotate(24 20 20)" />
-                <circle cx="20" cy="20" r="3.2" fill="#67e8f9" />
-              </svg>
-            </div>
+              <defs>
+                <linearGradient id="soscOrbitA" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stopColor="#67e8f9" />
+                  <stop offset="55%" stopColor="#38bdf8" />
+                  <stop offset="100%" stopColor="#2563eb" />
+                </linearGradient>
+                <linearGradient id="soscOrbitB" x1="100%" y1="0%" x2="0%" y2="100%">
+                  <stop offset="0%" stopColor="#e0f2fe" />
+                  <stop offset="60%" stopColor="#38bdf8" />
+                  <stop offset="100%" stopColor="#1d4ed8" />
+                </linearGradient>
+              </defs>
+              <ellipse
+                cx="32"
+                cy="26"
+                rx="25"
+                ry="11.5"
+                fill="none"
+                stroke="url(#soscOrbitA)"
+                strokeWidth="3.2"
+                transform="rotate(-28 32 26)"
+              />
+              <ellipse
+                cx="32"
+                cy="26"
+                rx="17"
+                ry="16.5"
+                fill="none"
+                stroke="url(#soscOrbitB)"
+                strokeWidth="2.4"
+                opacity="0.9"
+              />
+              <ellipse
+                cx="32"
+                cy="26"
+                rx="22"
+                ry="8.5"
+                fill="none"
+                stroke="#7dd3fc"
+                strokeWidth="1.2"
+                opacity="0.7"
+                transform="rotate(-28 32 26)"
+              />
+            </svg>
             <div>
-              <div className="text-xl font-bold tracking-wider text-sky-100">SoSC</div>
-              <p className="text-xs text-sky-300/75 leading-tight">Systems-of-Systems Coordination</p>
+              <div className="text-[26px] sm:text-[30px] leading-none font-bold tracking-[0.14em] bg-gradient-to-b from-[#bae6fd] via-[#5cc8ff] to-[#38bdf8] bg-clip-text text-transparent drop-shadow-[0_0_16px_rgba(56,189,248,0.4)]">
+                SoSC
+              </div>
+              <p className="text-[12px] sm:text-[13.5px] text-sky-100/85 tracking-[0.01em] mt-1 font-normal">
+                Systems-of-Systems Coordination
+              </p>
             </div>
-          </div>
+          </button>
 
-          <div className="flex flex-wrap items-center gap-2">
+          {/* Right Status & Clean Utility Icons */}
+          <div className="flex items-center gap-4 sm:gap-5">
             <button
               type="button"
               onClick={() => setOpenBranch('configuration')}
-              className="px-3 py-1.5 rounded-full bg-slate-950/75 border border-sky-400/30 backdrop-blur-md flex items-center gap-2 text-xs hover:border-cyan-400/70 transition cursor-pointer"
+              title={`Autonomy Level ${autonomyLevel}: ${currentLevelMeta.name}`}
+              className="flex items-center gap-2.5 text-sm font-medium text-sky-100/95 hover:text-cyan-200 transition cursor-pointer whitespace-nowrap shrink-0"
             >
-              <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_10px_#34d399]" />
-              <span className="text-emerald-300 font-medium">Intelligence Online</span>
-              <span className="text-sky-400/40">|</span>
-              <span className="text-cyan-300 font-semibold">
-                L{autonomyLevel} {currentLevelMeta.name}
-              </span>
+              <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_12px_#34d399]" />
+              <span className="hidden sm:inline">Intelligence Online</span>
             </button>
 
-            <button
-              type="button"
-              onClick={voice.toggleVoiceEnabled}
-              className="w-9 h-9 rounded-full bg-slate-950/75 border border-sky-400/30 flex items-center justify-center text-cyan-300 hover:border-cyan-400 transition cursor-pointer"
-              title={voice.voiceEnabled ? 'Mute spoken voice' : 'Enable spoken voice'}
-            >
-              {voice.voiceEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
-            </button>
+            <span className="h-5 w-px bg-sky-200/20 hidden sm:block" aria-hidden="true" />
 
-            <button
-              type="button"
-              onClick={() => setOpenBranch('security')}
-              className="w-9 h-9 rounded-full bg-slate-950/75 border border-sky-400/30 flex items-center justify-center text-sky-200 hover:border-cyan-400 transition relative cursor-pointer"
-              title="Security & Escalations"
-            >
-              <Bell className="w-4 h-4" />
-              {pendingEscalations.length > 0 ? (
-                <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-amber-500 text-[10px] font-bold text-slate-950 flex items-center justify-center">
-                  {pendingEscalations.length}
-                </span>
-              ) : null}
-            </button>
+            <div className="flex items-center gap-3.5 sm:gap-4 text-sky-100/85">
+              <button
+                type="button"
+                onClick={() => setOpenBranch('security')}
+                className="relative p-1.5 rounded-lg hover:text-cyan-300 hover:bg-sky-400/10 transition cursor-pointer"
+                title="Security & Escalations"
+                aria-label="Security and Escalations"
+              >
+                <Bell className="w-5 h-5 stroke-[1.75]" />
+                {pendingEscalations.length > 0 ? (
+                  <span className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-amber-400 text-[10px] font-bold text-slate-950 flex items-center justify-center tabular-nums">
+                    {pendingEscalations.length}
+                  </span>
+                ) : null}
+              </button>
 
-            <button
-              type="button"
-              onClick={() => setOpenBranch('configuration')}
-              className="w-9 h-9 rounded-full bg-slate-950/75 border border-sky-400/30 flex items-center justify-center text-sky-200 hover:border-cyan-400 transition cursor-pointer"
-              title="Settings & Autonomy Envelopes"
-            >
-              <Settings className="w-4 h-4" />
-            </button>
+              <button
+                type="button"
+                onClick={() => setOpenBranch('configuration')}
+                className="p-1.5 rounded-lg hover:text-cyan-300 hover:bg-sky-400/10 transition cursor-pointer"
+                title={`Settings & Autonomy (Level ${autonomyLevel} ${currentLevelMeta.name})`}
+                aria-label="Settings and Autonomy Envelopes"
+              >
+                <Settings className="w-5 h-5 stroke-[1.75]" />
+              </button>
 
-            <button
-              type="button"
-              onClick={() => setOpenBranch('connectivity')}
-              className="px-3 h-9 rounded-full bg-slate-950/75 border border-sky-400/30 flex items-center gap-1.5 text-xs text-cyan-200 hover:border-cyan-400 transition cursor-pointer"
-            >
-              <Grid className="w-4 h-4" />
-              <span className="hidden sm:inline font-medium">8 Domains</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={authStatus?.authenticated ? onLogout : onOpenAuth}
-              className="px-3 h-9 rounded-full bg-slate-950/75 border border-sky-400/30 flex items-center gap-1.5 text-xs text-sky-200 hover:border-cyan-400 transition cursor-pointer"
-            >
-              <Lock className="w-3.5 h-3.5 text-cyan-300" />
-              <span>{authStatus?.authenticated ? 'Operator Active' : 'Unlock'}</span>
-            </button>
+              <button
+                type="button"
+                onClick={authStatus?.authenticated ? onLogout : onOpenAuth}
+                className={`p-1.5 rounded-lg transition cursor-pointer ${
+                  authStatus?.authenticated
+                    ? 'text-cyan-300 hover:text-cyan-200 hover:bg-cyan-400/15 drop-shadow-[0_0_8px_rgba(34,211,238,0.6)]'
+                    : 'text-sky-100/85 hover:text-cyan-300 hover:bg-sky-400/10'
+                }`}
+                title={authStatus?.authenticated ? 'Operator Active — Click to Sign Out' : 'Unlock Operator Session'}
+                aria-label={authStatus?.authenticated ? 'Sign Out Operator Session' : 'Unlock Operator Session'}
+              >
+                <Power className="w-5 h-5 stroke-[1.75]" />
+              </button>
+            </div>
           </div>
         </header>
 
         {/* MIDDLE FLOATING HUD LAYER */}
-        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center my-4">
-          {/* LEFT: System Overview */}
-          <aside className="lg:col-span-3 pointer-events-auto order-2 lg:order-1">
-            <div className="rounded-2xl p-4 bg-slate-950/70 border border-sky-400/25 backdrop-blur-xl shadow-[0_0_28px_rgba(14,165,233,0.12)]">
-              <div className="flex items-center justify-between mb-3 pb-2 border-b border-sky-400/15">
-                <div className="flex items-center gap-2">
-                  <Activity className="w-4 h-4 text-cyan-400" />
-                  <h2 className="text-sm font-semibold text-sky-100">System Overview</h2>
-                </div>
-                <span className="text-xs text-cyan-400/75 font-mono">LIVE</span>
+        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-5 items-center my-4 lg:my-2">
+          {/* LEFT: System Overview Glass Panel */}
+          <aside className="lg:col-span-3 pointer-events-auto order-2 lg:order-1 flex justify-start">
+            <section
+              className="w-full lg:max-w-[288px] rounded-[20px] px-5 py-5 bg-[#04132d]/58 border border-sky-400/35 backdrop-blur-xl shadow-[0_0_32px_rgba(14,165,233,0.14),inset_0_1px_0_rgba(125,211,252,0.18)]"
+              aria-label="System Overview"
+            >
+              <div className="flex items-center gap-2.5 pb-3.5 border-b border-sky-400/18">
+                <Activity className="w-5 h-5 text-cyan-400 drop-shadow-[0_0_8px_rgba(34,211,238,0.65)] shrink-0" />
+                <h2 className="text-[16px] font-medium text-sky-50 tracking-tight">System Overview</h2>
               </div>
 
-              <div className="space-y-2.5">
+              <div className="divide-y divide-sky-400/14">
                 <button
                   type="button"
                   onClick={() => setOpenBranch('connectivity')}
-                  className="w-full flex items-center gap-3 text-left p-1.5 -mx-1.5 rounded-xl hover:bg-sky-400/10 transition cursor-pointer"
+                  className="w-full flex items-center gap-4 py-3.5 text-left hover:bg-sky-400/8 rounded-lg px-1.5 -mx-1.5 transition cursor-pointer"
                 >
-                  <div className="w-9 h-9 rounded-xl bg-cyan-500/10 border border-cyan-400/25 flex items-center justify-center text-cyan-300 shrink-0">
-                    <Radio className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <div className="text-xs text-sky-200/75">Connected Devices</div>
-                    <div className="text-sm font-semibold text-cyan-300">{effectiveDevices} Online</div>
+                  <Monitor className="w-7 h-7 text-cyan-400 drop-shadow-[0_0_10px_rgba(34,211,238,0.55)] shrink-0 stroke-[1.7]" />
+                  <div className="min-w-0">
+                    <div className="text-[13px] text-sky-100/80">Connected Devices</div>
+                    <div className="text-[15.5px] font-semibold text-cyan-300 tabular-nums mt-0.5">
+                      {effectiveDevices} Online
+                    </div>
                   </div>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setOpenBranch('connectivity')}
-                  className="w-full flex items-center gap-3 text-left p-1.5 -mx-1.5 rounded-xl hover:bg-sky-400/10 transition cursor-pointer"
+                  className="w-full flex items-center gap-4 py-3.5 text-left hover:bg-sky-400/8 rounded-lg px-1.5 -mx-1.5 transition cursor-pointer"
                 >
-                  <div className="w-9 h-9 rounded-xl bg-cyan-500/10 border border-cyan-400/25 flex items-center justify-center text-cyan-300 shrink-0">
-                    <Activity className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <div className="text-xs text-sky-200/75">Active Connections</div>
-                    <div className="text-sm font-semibold text-cyan-300">{effectiveConns} Active</div>
+                  <Radio className="w-7 h-7 text-cyan-400 drop-shadow-[0_0_10px_rgba(34,211,238,0.55)] shrink-0 stroke-[1.7]" />
+                  <div className="min-w-0">
+                    <div className="text-[13px] text-sky-100/80">Active Connections</div>
+                    <div className="text-[15.5px] font-semibold text-cyan-300 tabular-nums mt-0.5">
+                      {effectiveConns} Stable
+                    </div>
                   </div>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setOpenBranch('security')}
-                  className="w-full flex items-center gap-3 text-left p-1.5 -mx-1.5 rounded-xl hover:bg-sky-400/10 transition cursor-pointer"
+                  className="w-full flex items-center gap-4 py-3.5 text-left hover:bg-sky-400/8 rounded-lg px-1.5 -mx-1.5 transition cursor-pointer"
                 >
-                  <div className="w-9 h-9 rounded-xl bg-cyan-500/10 border border-cyan-400/25 flex items-center justify-center text-cyan-300 shrink-0">
-                    <Shield className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <div className="text-xs text-sky-200/75">Security &amp; URAL</div>
-                    <div className="text-sm font-semibold text-emerald-300">
-                      {pendingEscalations.length > 0 ? `${pendingEscalations.length} Pending L5` : 'Enforced'}
+                  <ShieldCheck className="w-7 h-7 text-cyan-400 drop-shadow-[0_0_10px_rgba(34,211,238,0.55)] shrink-0 stroke-[1.7]" />
+                  <div className="min-w-0">
+                    <div className="text-[13px] text-sky-100/80">Security Status</div>
+                    <div
+                      className={`text-[15.5px] font-semibold mt-0.5 ${
+                        pendingEscalations.length > 0 ? 'text-amber-300' : 'text-cyan-300'
+                      }`}
+                    >
+                      {securityLabel}
                     </div>
                   </div>
                 </button>
@@ -496,101 +591,103 @@ export function CentralIntelligenceShell({
                 <button
                   type="button"
                   onClick={() => setOpenBranch('intelligence')}
-                  className="w-full flex items-center gap-3 text-left p-1.5 -mx-1.5 rounded-xl hover:bg-sky-400/10 transition cursor-pointer"
+                  className="w-full flex items-center gap-4 pt-3.5 pb-1 text-left hover:bg-sky-400/8 rounded-lg px-1.5 -mx-1.5 transition cursor-pointer"
                 >
-                  <div className="w-9 h-9 rounded-xl bg-cyan-500/10 border border-cyan-400/25 flex items-center justify-center text-cyan-300 shrink-0">
-                    <Cpu className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <div className="text-xs text-sky-200/75">Intelligence Status</div>
-                    <div className="text-sm font-semibold text-cyan-300">Optimal · CAB Active</div>
+                  <Cpu className="w-7 h-7 text-cyan-400 drop-shadow-[0_0_10px_rgba(34,211,238,0.55)] shrink-0 stroke-[1.7]" />
+                  <div className="min-w-0">
+                    <div className="text-[13px] text-sky-100/80">Intelligence Status</div>
+                    <div className="text-[15.5px] font-semibold text-cyan-300 mt-0.5">
+                      {intelligenceLabel}
+                    </div>
                   </div>
                 </button>
               </div>
-            </div>
+            </section>
           </aside>
 
-          {/* CENTER: Open Canvas Space for 3D Neural Face */}
-          <div className="lg:col-span-6 min-h-[280px] sm:min-h-[360px] lg:min-h-[420px] flex flex-col items-center justify-end pointer-events-none order-1 lg:order-2">
-            <div className="pointer-events-auto mb-2 px-3.5 py-1 rounded-full bg-slate-950/75 border border-sky-400/30 backdrop-blur-md text-xs flex items-center gap-2">
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  faceState === 'alert'
-                    ? 'bg-amber-400 shadow-[0_0_10px_#fb923c]'
-                    : faceState === 'thinking' || faceState === 'processing'
-                    ? 'bg-sky-400 animate-pulse'
-                    : 'bg-cyan-400 shadow-[0_0_10px_#22d3ee]'
-                }`}
-              />
-              <span className="font-medium text-cyan-200">{stateDetail}</span>
-            </div>
-          </div>
+          {/* CENTER: Unobstructed Space for Holographic Neural Portrait */}
+          <div className="lg:col-span-6 min-h-[260px] sm:min-h-[340px] lg:min-h-[430px] pointer-events-none order-1 lg:order-2" />
 
-          {/* RIGHT: Active Tasks + Quick Actions */}
-          <aside className="lg:col-span-3 flex flex-col gap-3 pointer-events-auto order-3">
-            <div className="rounded-2xl p-4 bg-slate-950/70 border border-sky-400/25 backdrop-blur-xl shadow-[0_0_28px_rgba(14,165,233,0.12)]">
-              <div className="flex items-center justify-between mb-3 pb-2 border-b border-sky-400/15">
-                <h2 className="text-sm font-semibold text-sky-100">Active Tasks</h2>
+          {/* RIGHT: Active Tasks + Quick Actions Glass Panels */}
+          <aside className="lg:col-span-3 flex flex-col gap-4 pointer-events-auto order-3 items-end">
+            {/* Active Tasks Panel */}
+            <section
+              className="w-full lg:max-w-[306px] rounded-[20px] px-5 py-4 bg-[#04132d]/58 border border-sky-400/35 backdrop-blur-xl shadow-[0_0_32px_rgba(14,165,233,0.14),inset_0_1px_0_rgba(125,211,252,0.18)]"
+              aria-label="Active Tasks"
+            >
+              <div className="flex items-center justify-between gap-2 pb-3 border-b border-sky-400/18">
+                <div className="flex items-center gap-2.5">
+                  <svg viewBox="0 0 24 24" className="w-5 h-5 text-cyan-400 shrink-0" aria-hidden="true">
+                    <circle
+                      cx="12"
+                      cy="12"
+                      r="8"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.2"
+                      strokeDasharray="16 6 10 6"
+                    />
+                  </svg>
+                  <h2 className="text-[16px] font-medium text-sky-50 tracking-tight">Active Tasks</h2>
+                </div>
                 {activeTasks.some((t) => t.status === 'executing' || t.status === 'planning') ? (
                   <button
                     type="button"
                     onClick={handleInterrupt}
-                    className="text-xs px-2 py-0.5 rounded-full bg-rose-500/20 border border-rose-400/50 text-rose-200 hover:bg-rose-500/35 cursor-pointer"
+                    className="text-[11px] px-2.5 py-0.5 rounded-full bg-rose-500/20 border border-rose-400/50 text-rose-200 hover:bg-rose-500/35 transition cursor-pointer whitespace-nowrap"
                   >
                     Interrupt
                   </button>
                 ) : null}
               </div>
 
-              <div className="space-y-2 text-xs">
-                {activeTasks.length === 0 ? (
-                  <div className="flex items-center justify-between text-sky-200/80">
-                    <span className="flex items-center gap-2">
-                      <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                      All systems nominal
+              <div className="divide-y divide-sky-400/12 mt-1">
+                {displayedTasks.map((item) => (
+                  <div key={item.id} className="flex items-center justify-between gap-3 py-2.5 text-[13px]">
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      {item.kind === 'complete' ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400 drop-shadow-[0_0_8px_rgba(52,211,153,0.65)] shrink-0" />
+                      ) : item.kind === 'alert' ? (
+                        <span className="w-2.5 h-2.5 rounded-full bg-amber-400 shadow-[0_0_10px_#fbbf24] shrink-0 ml-0.5" />
+                      ) : (
+                        <span className="w-2.5 h-2.5 rounded-full bg-sky-400 shadow-[0_0_10px_#38bdf8] shrink-0 ml-0.5" />
+                      )}
+                      <span className="truncate text-sky-100/95">{item.label}</span>
                     </span>
-                    <span className="text-emerald-300">Ready</span>
+                    <span className="text-sky-200/80 shrink-0 text-[12.5px] whitespace-nowrap">
+                      {item.statusText}
+                    </span>
                   </div>
-                ) : (
-                  activeTasks.slice(0, 4).map((t, idx) => (
-                    <div key={t.taskId ?? idx} className="flex items-center justify-between gap-2">
-                      <span className="flex items-center gap-2 min-w-0 truncate">
-                        <span
-                          className={`w-2 h-2 rounded-full shrink-0 ${
-                            t.status === 'completed'
-                              ? 'bg-emerald-400'
-                              : t.status === 'awaiting_approval'
-                              ? 'bg-amber-400'
-                              : 'bg-cyan-400'
-                          }`}
-                        />
-                        <span className="truncate text-sky-100">{t.objective ?? t.title}</span>
-                      </span>
-                      <span className="text-sky-300/80 shrink-0 capitalize">{String(t.status).replace(/_/g, ' ')}</span>
-                    </div>
-                  ))
-                )}
+                ))}
               </div>
 
-              <button
-                type="button"
-                onClick={() => setOpenBranch('operations')}
-                className="mt-3 w-full py-1.5 rounded-full border border-cyan-400/30 bg-cyan-500/10 hover:bg-cyan-500/20 text-xs text-cyan-200 font-medium transition cursor-pointer"
-              >
-                View Details →
-              </button>
-            </div>
-
-            <div className="rounded-2xl p-4 bg-slate-950/70 border border-sky-400/25 backdrop-blur-xl shadow-[0_0_28px_rgba(14,165,233,0.12)]">
-              <div className="flex items-center gap-2 mb-3 pb-2 border-b border-sky-400/15">
-                <Zap className="w-4 h-4 text-cyan-400" />
-                <h2 className="text-sm font-semibold text-sky-100">Quick Actions</h2>
+              <div className="mt-3 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => setOpenBranch('operations')}
+                  className="px-6 py-1.5 rounded-full bg-[#092349]/70 border border-sky-400/35 hover:border-cyan-300/75 hover:bg-[#0e3468]/80 text-[12.5px] text-sky-100 font-medium flex items-center gap-2 transition cursor-pointer whitespace-nowrap"
+                >
+                  <span>View Details</span>
+                  <ArrowRight className="w-3.5 h-3.5 text-cyan-300" />
+                </button>
               </div>
-              <div className="grid grid-cols-3 gap-2">
+            </section>
+
+            {/* Quick Actions Panel */}
+            <section
+              className="w-full lg:max-w-[306px] rounded-[20px] px-5 py-4 bg-[#04132d]/58 border border-sky-400/35 backdrop-blur-xl shadow-[0_0_32px_rgba(14,165,233,0.14),inset_0_1px_0_rgba(125,211,252,0.18)]"
+              aria-label="Quick Actions"
+            >
+              <div className="flex items-center gap-2 pb-3">
+                <Zap className="w-4 h-4 text-cyan-400 fill-cyan-400/80 drop-shadow-[0_0_8px_rgba(34,211,238,0.65)] shrink-0" />
+                <h2 className="text-[16px] font-medium text-sky-50 tracking-tight">Quick Actions</h2>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5">
                 {[
                   { label: 'Connect Devices', branch: 'connectivity' as SecondaryBranchId, icon: Radio },
                   { label: 'Run Workflow', branch: 'operations' as SecondaryBranchId, icon: Workflow },
-                  { label: 'Check Status', branch: 'monitoring' as SecondaryBranchId, icon: Activity },
+                  { label: 'Check Status', branch: 'monitoring' as SecondaryBranchId, icon: BarChart3 },
                   { label: 'Security Centre', branch: 'security' as SecondaryBranchId, icon: Shield },
                   { label: 'Settings', branch: 'configuration' as SecondaryBranchId, icon: Settings },
                   { label: 'More Tools', branch: 'intelligence' as SecondaryBranchId, icon: MoreHorizontal },
@@ -601,104 +698,150 @@ export function CentralIntelligenceShell({
                       key={tile.label}
                       type="button"
                       onClick={() => setOpenBranch(tile.branch)}
-                      className="rounded-xl p-2.5 bg-sky-950/60 border border-sky-400/25 hover:border-cyan-400/65 hover:bg-sky-900/60 flex flex-col items-center gap-1.5 text-center transition cursor-pointer"
+                      className="rounded-xl px-2 py-3 bg-[#061e44]/72 border border-sky-400/32 hover:border-cyan-300/80 hover:bg-[#0a2d61]/80 hover:shadow-[0_0_16px_rgba(56,189,248,0.28)] flex flex-col items-center justify-center gap-2 text-center transition cursor-pointer min-h-[78px]"
                     >
-                      <Icon className="w-4 h-4 text-cyan-300" />
-                      <span className="text-xs text-sky-100 leading-tight">{tile.label}</span>
+                      <Icon className="w-5 h-5 text-cyan-300 drop-shadow-[0_0_8px_rgba(34,211,238,0.55)] shrink-0" />
+                      <span className="text-[11.5px] font-medium text-sky-100/95 leading-snug">
+                        {tile.label}
+                      </span>
                     </button>
                   );
                 })}
               </div>
-            </div>
+            </section>
           </aside>
         </div>
 
-        {/* BOTTOM: Cognitive Ring (Left) · Conversational Dock (Center) · Waveform (Right) */}
-        <footer className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end pointer-events-none">
-          {/* 5-Stage Cognitive Loop Ring */}
-          <div className="lg:col-span-3 hidden sm:flex items-center gap-4 pointer-events-auto">
-            <div className="relative w-20 h-20 shrink-0 flex items-center justify-center">
-              <div className="absolute inset-0 rounded-full border border-cyan-400/30 animate-pulse" />
-              <div className="absolute inset-2.5 rounded-full border border-dashed border-sky-400/40" />
-              <div className="w-6 h-6 rounded-full bg-cyan-400/80 shadow-[0_0_20px_#22d3ee]" />
-            </div>
-            <div className="space-y-1 text-xs">
-              {(['observe', 'understand', 'plan', 'coordinate', 'execute'] as CognitiveStage[]).map((stage) => {
-                const isActive = activeStage === stage;
-                return (
-                  <div key={stage} className="flex items-center gap-2">
-                    <span
-                      className={`w-2 h-2 rounded-full transition ${
-                        isActive
-                          ? 'bg-cyan-300 shadow-[0_0_10px_#22d3ee] scale-125'
-                          : 'bg-sky-400/25 border border-sky-400/40'
-                      }`}
-                    />
-                    <span className={`capitalize ${isActive ? 'text-cyan-200 font-semibold' : 'text-sky-200/70'}`}>
-                      {stage}
-                    </span>
-                  </div>
-                );
-              })}
+        {/* BOTTOM ROW: Concentric Cognitive Orb (Left) · Conversational Dock (Center) · Spectrum Waveform (Right) */}
+        <footer className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end pointer-events-none pt-1">
+          {/* Bottom-Left: Concentric Radar Orb + Curved 5-Stage Cognitive Loop */}
+          <div className="lg:col-span-3 hidden sm:flex items-center pointer-events-auto">
+            <div className="relative flex items-center">
+              <svg
+                viewBox="0 0 250 132"
+                className="w-[244px] h-[128px] overflow-visible"
+                aria-label="SoSC Cognitive Loop Stages"
+              >
+                <defs>
+                  <radialGradient id="soscRadarCore" cx="50%" cy="50%" r="50%">
+                    <stop offset="0%" stopColor="#e0f7ff" />
+                    <stop offset="35%" stopColor="#38bdf8" />
+                    <stop offset="70%" stopColor="#0284c7" stopOpacity="0.45" />
+                    <stop offset="100%" stopColor="#0284c7" stopOpacity="0" />
+                  </radialGradient>
+                </defs>
+
+                {/* Concentric radar rings */}
+                <circle cx="56" cy="66" r="50" fill="none" stroke="rgba(56,189,248,0.22)" strokeWidth="1" />
+                <circle cx="56" cy="66" r="38" fill="none" stroke="rgba(56,189,248,0.34)" strokeWidth="1.2" strokeDasharray="24 10" />
+                <circle cx="56" cy="66" r="26" fill="none" stroke="rgba(34,211,238,0.45)" strokeWidth="1.2" />
+                <circle cx="56" cy="66" r="24" fill="url(#soscRadarCore)" />
+                <circle cx="56" cy="66" r="7.5" fill="#7dd3fc" />
+
+                {/* Sweeping arc connecting the 5 stage nodes */}
+                <path
+                  d="M 96 15 A 66 66 0 0 1 96 117"
+                  fill="none"
+                  stroke="rgba(56,189,248,0.42)"
+                  strokeWidth="1.2"
+                />
+
+                {COGNITIVE_STAGES.map((stage) => {
+                  const rad = (stage.angleDeg * Math.PI) / 180;
+                  const nx = 56 + Math.cos(rad) * 66;
+                  const ny = 66 + Math.sin(rad) * 66;
+                  const isActive = activeStage === stage.id;
+                  return (
+                    <g key={stage.id}>
+                      {isActive ? (
+                        <circle cx={nx} cy={ny} r="6.5" fill="rgba(56, 189, 248, 0.32)" />
+                      ) : null}
+                      <circle
+                        cx={nx}
+                        cy={ny}
+                        r={isActive ? 3.4 : 2.3}
+                        fill={isActive ? '#67e8f9' : '#38bdf8'}
+                        opacity={isActive ? 1 : 0.7}
+                      />
+                      <text
+                        x="136"
+                        y={ny + 4}
+                        fill={isActive ? '#e0f7ff' : '#bae6fd'}
+                        opacity={isActive ? 1 : 0.78}
+                        fontSize="12.5"
+                        fontWeight={isActive ? 600 : 400}
+                        style={{ fontFamily: 'var(--font-sans)' }}
+                      >
+                        {stage.label}
+                      </text>
+                    </g>
+                  );
+                })}
+              </svg>
             </div>
           </div>
 
-          {/* Conversational Voice + Text Dock */}
-          <div className="lg:col-span-6 flex flex-col items-center gap-2.5 pointer-events-auto w-full max-w-2xl mx-auto">
+          {/* Bottom-Center: Hero Greeting + Glowing Conversational Capsule */}
+          <div className="lg:col-span-6 flex flex-col items-center gap-3 pointer-events-auto w-full max-w-[660px] mx-auto">
             {errorBanner ? (
-              <div className="w-full rounded-xl px-3 py-2 bg-rose-950/85 border border-rose-400/50 text-xs text-rose-200 flex items-center justify-between">
+              <div className="w-full rounded-xl px-3.5 py-2 bg-rose-950/88 border border-rose-400/55 text-xs text-rose-100 flex items-center justify-between gap-2 backdrop-blur-md">
                 <span>{errorBanner}</span>
-                <button type="button" onClick={() => setErrorBanner(null)} className="text-rose-200 cursor-pointer">
+                <button
+                  type="button"
+                  onClick={() => setErrorBanner(null)}
+                  className="text-rose-200 hover:text-white cursor-pointer"
+                  aria-label="Dismiss error"
+                >
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
             ) : null}
 
-            {/* Inline Level 5 Escalation Card */}
+            {/* Inline Level 5 Escalation Approval Card */}
             {topEscalation ? (
-              <div className="w-full rounded-2xl p-3.5 bg-slate-950/85 border border-amber-400/65 shadow-[0_0_28px_rgba(251,146,60,0.25)] text-xs">
+              <div className="w-full rounded-2xl p-3.5 bg-[#061329]/90 border border-amber-400/65 shadow-[0_0_28px_rgba(251,146,60,0.22)] backdrop-blur-xl text-xs">
                 <div className="flex items-center gap-2 text-amber-300 font-semibold mb-1">
-                  <ShieldAlert className="w-4 h-4" />
-                  <span>LEVEL 5 ESCALATION REQUIRED — {topEscalation.title}</span>
+                  <ShieldAlert className="w-4 h-4 shrink-0" />
+                  <span>Approval Required — {topEscalation.title}</span>
                 </div>
-                <p className="text-sky-100 leading-relaxed">{topEscalation.denialReason}</p>
+                <p className="text-sky-100/90 leading-relaxed">{topEscalation.denialReason}</p>
                 <div className="mt-2.5 flex flex-wrap gap-2">
                   <button
                     type="button"
                     onClick={() => void handleResolveEscalation(topEscalation.escalationId, 'approve_once')}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-500/25 border border-emerald-400/60 text-emerald-200 hover:bg-emerald-500/35 font-medium cursor-pointer"
+                    className="px-3.5 py-1.5 rounded-lg bg-emerald-500/25 border border-emerald-400/60 text-emerald-200 hover:bg-emerald-500/35 font-medium cursor-pointer"
                   >
                     Approve Once
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleResolveEscalation(topEscalation.escalationId, 'reject')}
-                    className="px-3 py-1.5 rounded-lg bg-rose-500/20 border border-rose-400/50 text-rose-200 hover:bg-rose-500/30 font-medium cursor-pointer"
+                    className="px-3.5 py-1.5 rounded-lg bg-rose-500/20 border border-rose-400/50 text-rose-200 hover:bg-rose-500/30 font-medium cursor-pointer"
                   >
-                    Reject (Fail-Closed)
+                    Reject
                   </button>
                 </div>
               </div>
             ) : null}
 
-            {/* Expandable Transcript Drawer */}
+            {/* Collapsible Conversation Transcript */}
             {transcriptOpen && messages.length > 0 ? (
-              <div className="w-full rounded-2xl p-3.5 max-h-52 overflow-y-auto bg-slate-950/80 border border-sky-400/30 backdrop-blur-xl space-y-2.5 text-xs">
+              <div className="w-full rounded-2xl p-3.5 max-h-48 overflow-y-auto bg-[#031026]/86 border border-sky-400/35 backdrop-blur-xl space-y-2.5 text-xs">
                 {messages.map((m) => (
                   <div
                     key={m.messageId}
                     className={
                       m.role === 'user'
-                        ? 'ml-8 p-2.5 rounded-xl bg-sky-500/15 border border-sky-400/30 text-sky-50'
-                        : 'mr-4 p-2.5 rounded-xl bg-slate-900/80 border border-cyan-400/25 text-sky-100'
+                        ? 'ml-8 p-2.5 rounded-xl bg-sky-500/16 border border-sky-400/30 text-sky-50'
+                        : 'mr-4 p-2.5 rounded-xl bg-[#071c3d]/82 border border-cyan-400/28 text-sky-100'
                     }
                   >
                     <div className="font-semibold text-[11px] mb-1 text-cyan-300">
-                      {m.role === 'user' ? 'You' : 'SoSC Central Intelligence'}
+                      {m.role === 'user' ? 'You' : 'SoSC Intelligence'}
                     </div>
                     <div className="leading-relaxed">{m.text}</div>
                     {Array.isArray(m.stepSummaries) && m.stepSummaries.length > 0 ? (
-                      <div className="mt-1.5 pl-2 border-l border-cyan-400/35 space-y-0.5 text-sky-200/85">
+                      <div className="mt-1.5 pl-2.5 border-l border-cyan-400/35 space-y-0.5 text-sky-200/85">
                         {m.stepSummaries.map((s: string, i: number) => (
                           <div key={i}>✓ {s}</div>
                         ))}
@@ -709,82 +852,111 @@ export function CentralIntelligenceShell({
               </div>
             ) : null}
 
-            <div className="text-center">
-              <h1 className="text-xl sm:text-2xl font-semibold text-cyan-200 tracking-tight">
+            {/* Centered Greeting */}
+            <div className="text-center px-2">
+              <h1 className="text-[24px] sm:text-[31px] leading-tight font-medium text-[#52e5ff] tracking-[-0.01em] drop-shadow-[0_0_20px_rgba(34,211,238,0.45)]">
                 {heroHeadline}
               </h1>
-              <p className="text-xs sm:text-sm text-sky-200/75 mt-0.5">{heroSubtitle}</p>
+              <p className="text-[13.5px] sm:text-[15.5px] text-sky-100/85 mt-1 font-normal">
+                {heroSubtitle}
+              </p>
             </div>
 
-            <form
-              onSubmit={handleSubmit}
-              className="w-full rounded-full p-1.5 pl-2.5 bg-slate-950/90 border border-sky-400/55 shadow-[0_0_32px_rgba(14,165,233,0.28)] flex items-center gap-2"
-            >
-              <button
-                type="button"
-                onClick={() => {
-                  if (voice.listening) voice.stopListening();
-                  else voice.startListening((spoken) => void sendMessageToBrain(spoken, 'voice'));
-                }}
-                className={`w-10 h-10 rounded-full border flex items-center justify-center transition shrink-0 cursor-pointer ${
-                  voice.listening
-                    ? 'bg-cyan-400/35 border-cyan-300 text-white'
-                    : 'bg-cyan-500/20 border-cyan-400/45 text-cyan-200 hover:bg-cyan-400/30'
-                }`}
-                title={voice.sttSupported ? 'Speak to SoSC' : 'Voice input not supported in this browser'}
+            {/* Signature Glowing Cyan Input Capsule */}
+            <div className="relative w-full">
+              <form
+                onSubmit={handleSubmit}
+                className="relative z-10 w-full rounded-full px-2 py-2 bg-[#020c1f]/88 border-[1.5px] border-[#38bdf8]/90 shadow-[0_0_28px_rgba(56,189,248,0.44),0_8px_24px_rgba(2,132,199,0.24),inset_0_0_16px_rgba(56,189,248,0.12)] flex items-center gap-2.5"
               >
-                {voice.listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (voice.listening) voice.stopListening();
+                    else voice.startListening((spoken) => void sendMessageToBrain(spoken, 'voice'));
+                  }}
+                  className={`w-11 h-11 rounded-full border flex items-center justify-center transition shrink-0 cursor-pointer ${
+                    voice.listening
+                      ? 'bg-cyan-400/35 border-cyan-200 text-white shadow-[0_0_18px_rgba(34,211,238,0.75)]'
+                      : 'bg-[#082b5c]/80 border-sky-400/55 text-cyan-200 hover:bg-[#0d3e80]/85 hover:border-cyan-300 shadow-[0_0_14px_rgba(56,189,248,0.3)]'
+                  }`}
+                  title={voice.sttSupported ? 'Speak to SoSC' : 'Voice input not supported in this browser'}
+                  aria-label={voice.listening ? 'Stop listening' : 'Speak request'}
+                >
+                  {voice.listening ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+                </button>
 
-              <input
-                type="text"
-                value={voice.listening && voice.interimTranscript ? voice.interimTranscript : inputText}
-                onChange={(e) => setInputText(e.target.value)}
-                onFocus={() => {
-                  if (faceState === 'idle') setFaceState('listening');
-                }}
-                onBlur={() => {
-                  if (faceState === 'listening' && !voice.listening) setFaceState('idle');
-                }}
-                placeholder="Speak or type your request..."
-                className="flex-1 bg-transparent text-sm text-sky-50 placeholder-sky-300/55 focus:outline-none px-1 min-w-0"
+                <input
+                  type="text"
+                  value={voice.listening && voice.interimTranscript ? voice.interimTranscript : inputText}
+                  onChange={(e) => setInputText(e.target.value)}
+                  onFocus={() => {
+                    if (faceState === 'idle') setFaceState('listening');
+                  }}
+                  onBlur={() => {
+                    if (faceState === 'listening' && !voice.listening) setFaceState('idle');
+                  }}
+                  placeholder="Speak or type your request..."
+                  className="flex-1 bg-transparent text-[15px] text-sky-50 placeholder-sky-200/55 focus:outline-none px-1.5 min-w-0"
+                />
+
+                {messages.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setTranscriptOpen((v) => !v)}
+                    className="px-2.5 py-1 rounded-full text-xs text-sky-200/80 hover:text-cyan-200 hover:bg-sky-400/12 shrink-0 cursor-pointer whitespace-nowrap"
+                  >
+                    Log ({messages.length})
+                  </button>
+                ) : null}
+
+                <button
+                  type="button"
+                  onClick={voice.toggleVoiceEnabled}
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-sky-200/70 hover:text-cyan-200 hover:bg-sky-400/12 transition shrink-0 cursor-pointer"
+                  title={voice.voiceEnabled ? 'Mute spoken voice' : 'Enable spoken voice'}
+                  aria-label={voice.voiceEnabled ? 'Mute spoken voice' : 'Enable spoken voice'}
+                >
+                  {voice.voiceEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+                </button>
+
+                {voice.speaking || sending ? (
+                  <button
+                    type="button"
+                    onClick={handleInterrupt}
+                    className="px-2.5 py-1.5 rounded-full bg-rose-500/25 border border-rose-400/60 text-xs text-rose-100 flex items-center gap-1 shrink-0 cursor-pointer whitespace-nowrap"
+                  >
+                    <Square className="w-3 h-3" />
+                    Stop
+                  </button>
+                ) : null}
+
+                <button
+                  type="submit"
+                  disabled={sending}
+                  className="w-11 h-11 rounded-full bg-[#072652]/85 border-[1.5px] border-[#38bdf8]/85 flex items-center justify-center text-cyan-100 hover:bg-[#0c3c7a]/90 hover:border-cyan-200 disabled:opacity-50 transition shrink-0 cursor-pointer shadow-[0_0_14px_rgba(56,189,248,0.35)]"
+                  title="Send request"
+                  aria-label="Send request"
+                >
+                  <ArrowRight className="w-5 h-5" />
+                </button>
+              </form>
+              {/* Luminous bottom edge flare matching the reference */}
+              <div
+                className="pointer-events-none mx-auto -mt-1 h-[3px] w-2/3 rounded-full bg-gradient-to-r from-transparent via-cyan-300/90 to-transparent blur-[2px]"
+                aria-hidden="true"
               />
-
-              {messages.length > 0 ? (
-                <button
-                  type="button"
-                  onClick={() => setTranscriptOpen((v) => !v)}
-                  className="px-2.5 py-1.5 rounded-full text-xs text-sky-300 hover:text-cyan-200 hover:bg-sky-400/10 shrink-0 cursor-pointer"
-                >
-                  Log ({messages.length})
-                </button>
-              ) : null}
-
-              {voice.speaking || sending ? (
-                <button
-                  type="button"
-                  onClick={handleInterrupt}
-                  className="px-2.5 py-1.5 rounded-full bg-rose-500/25 border border-rose-400/60 text-xs text-rose-200 flex items-center gap-1 shrink-0 cursor-pointer"
-                >
-                  <Square className="w-3 h-3" />
-                  Stop
-                </button>
-              ) : null}
-
-              <button
-                type="submit"
-                disabled={sending}
-                className="w-10 h-10 rounded-full bg-cyan-500/25 border border-cyan-400/60 flex items-center justify-center text-cyan-100 hover:bg-cyan-400/40 disabled:opacity-50 transition shrink-0 cursor-pointer"
-                title="Send to Central Application Brain"
-              >
-                <ArrowRight className="w-4 h-4" />
-              </button>
-            </form>
+            </div>
           </div>
 
-          {/* Live Synchronized Waveform */}
-          <div className="lg:col-span-3 hidden sm:flex justify-end pointer-events-none">
-            <canvas ref={waveformRef} width={260} height={64} className="w-full max-w-[260px] h-16" />
+          {/* Bottom-Right: Live Synchronized Cyan-to-Violet Spectrum Waveform */}
+          <div className="lg:col-span-3 hidden sm:flex justify-end items-center pointer-events-none pb-1">
+            <canvas
+              ref={waveformRef}
+              width={290}
+              height={84}
+              className="w-full max-w-[290px] h-[84px]"
+              aria-label="Live Intelligence Audio Spectrum"
+            />
           </div>
         </footer>
       </div>
@@ -792,38 +964,37 @@ export function CentralIntelligenceShell({
       {/* EXPANDABLE 8-DOMAIN BRANCH DRAWER */}
       {openBranch ? (
         <div
-          className="fixed inset-0 z-30 bg-slate-950/70 backdrop-blur-sm flex justify-end"
+          className="fixed inset-0 z-30 bg-slate-950/75 backdrop-blur-sm flex justify-end"
           onClick={(e) => {
             if (e.target === e.currentTarget) setOpenBranch(null);
           }}
         >
           <div className="w-full max-w-5xl h-full bg-[#F5F7FB] text-slate-900 flex flex-col shadow-2xl border-l border-cyan-400/40 overflow-hidden">
-            <div className="bg-[#050f24] text-sky-50 px-5 py-3.5 flex items-center justify-between border-b border-sky-400/25">
+            <div className="bg-[#041026] text-sky-50 px-5 py-3.5 flex items-center justify-between border-b border-sky-400/25">
               <div>
-                <div className="text-[11px] uppercase tracking-widest text-cyan-400 font-semibold">
-                  SoSC Secondary Domain Branch
-                </div>
+                <div className="text-xs text-cyan-300 font-medium">SoSC Operational Domain</div>
                 <div className="text-base font-bold capitalize">{openBranch}</div>
               </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => onSwitchMode('everyday')}
-                  className="px-2.5 py-1 rounded-full bg-sky-500/15 border border-sky-400/35 text-xs text-sky-200 hover:bg-sky-500/25 cursor-pointer"
+                  className="px-3 py-1 rounded-lg bg-sky-500/15 border border-sky-400/35 text-xs text-sky-100 hover:bg-sky-500/25 cursor-pointer whitespace-nowrap"
                 >
                   Classic Everyday
                 </button>
                 <button
                   type="button"
                   onClick={() => onSwitchMode('advanced')}
-                  className="px-2.5 py-1 rounded-full bg-sky-500/15 border border-sky-400/35 text-xs text-sky-200 hover:bg-sky-500/25 cursor-pointer"
+                  className="px-3 py-1 rounded-lg bg-sky-500/15 border border-sky-400/35 text-xs text-sky-100 hover:bg-sky-500/25 cursor-pointer whitespace-nowrap"
                 >
                   Classic Advanced
                 </button>
                 <button
                   type="button"
                   onClick={() => setOpenBranch(null)}
-                  className="w-8 h-8 rounded-full bg-sky-500/15 border border-sky-400/35 flex items-center justify-center text-sky-100 hover:bg-sky-500/30 cursor-pointer"
+                  className="w-8 h-8 rounded-lg bg-sky-500/15 border border-sky-400/35 flex items-center justify-center text-sky-100 hover:bg-sky-500/30 cursor-pointer"
+                  aria-label="Close panel"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -831,16 +1002,16 @@ export function CentralIntelligenceShell({
             </div>
 
             {/* 8-Domain Tab Strip */}
-            <div className="bg-[#081733] px-4 py-2 flex gap-1.5 overflow-x-auto border-b border-sky-400/20 shrink-0">
+            <div className="bg-[#071836] px-4 py-2 flex gap-1.5 overflow-x-auto border-b border-sky-400/20 shrink-0">
               {BRANCH_LABELS.map((b) => (
                 <button
                   key={b.id}
                   type="button"
                   onClick={() => setOpenBranch(b.id)}
-                  className={`px-3 py-1.5 rounded-full text-xs whitespace-nowrap transition cursor-pointer ${
+                  className={`px-3 py-1.5 rounded-lg text-xs whitespace-nowrap transition cursor-pointer ${
                     openBranch === b.id
-                      ? 'bg-cyan-500/30 border border-cyan-300 text-white font-semibold'
-                      : 'bg-slate-900/60 border border-sky-400/20 text-sky-200 hover:border-sky-400/50'
+                      ? 'bg-cyan-500/28 border border-cyan-300 text-white font-semibold'
+                      : 'bg-slate-900/55 border border-sky-400/20 text-sky-200 hover:border-sky-400/50'
                   }`}
                 >
                   {b.label}
@@ -859,8 +1030,8 @@ export function CentralIntelligenceShell({
                       </h3>
                       <p className="text-xs text-slate-600 mt-0.5">{currentLevelMeta.desc}</p>
                     </div>
-                    <span className="px-2.5 py-1 rounded-full bg-cyan-50 border border-cyan-200 text-xs font-semibold text-cyan-800">
-                      Active: L{autonomyLevel} {currentLevelMeta.name}
+                    <span className="text-xs font-semibold text-cyan-800">
+                      Active: Level {autonomyLevel} · {currentLevelMeta.name}
                     </span>
                   </div>
                   <div className="grid grid-cols-5 gap-2">
@@ -892,8 +1063,8 @@ export function CentralIntelligenceShell({
                             <span className="font-semibold text-slate-900">{env.label}</span>{' '}
                             <span className="text-slate-500 font-mono">({env.envelopeId})</span>
                           </div>
-                          <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 font-medium">
-                            {env.revokedAt ? 'Revoked' : `Max L${env.maxAutonomyLevel}`}
+                          <span className="text-xs font-medium text-emerald-700">
+                            {env.revokedAt ? 'Revoked' : `Max Level ${env.maxAutonomyLevel}`}
                           </span>
                         </div>
                       ))}
