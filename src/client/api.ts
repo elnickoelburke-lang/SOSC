@@ -1521,6 +1521,47 @@ export const soscApi = {
       method: 'PATCH',
       body: JSON.stringify({ lifecycleStatus, reviewerNote }),
     }),
+  // Verified Wave-1 Engines: Red-Team Gate, MDL Grammar, L* Mealy, CRDT+HLC, CSP Scheduler
+  getAdvancedIntelligenceOverview: () => apiRequest<any>('/advanced-intelligence/overview'),
+  getRedTeamOverview: () => apiRequest<any>('/redteam/overview'),
+  runRedTeamVerificationGate: (body?: { categories?: string[] }) =>
+    apiRequest<any>('/redteam/run', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  getMdlGrammarOverview: () => apiRequest<any>('/ubde/mdl/overview'),
+  runMdlGrammarInference: (body: { samplesHex: string[]; corpusLabel?: string }) =>
+    apiRequest<any>('/ubde/mdl/infer', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getLStarOverview: () => apiRequest<any>('/protocol/lstar/overview'),
+  runLStarMealyLearning: (body: {
+    preset?: 'auth_handshake_5state' | 'modbus_session_6state' | 'protocol_12state';
+    customModel?: any;
+    budget?: { maxQueries?: number; maxStates?: number; maxWallClockMs?: number };
+  }) =>
+    apiRequest<any>('/protocol/lstar/learn', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getCrdtHlcOverview: () => apiRequest<any>('/hybrid/crdt-hlc/overview'),
+  setCrdtHlcRegister: (body: { key: string; value: unknown; preserveConflicts?: boolean }) =>
+    apiRequest<any>('/hybrid/crdt-hlc/register', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  simulateCrdtHlcPartition: (body?: { nodeCount?: number; maxClockSkewMs?: number }) =>
+    apiRequest<any>('/hybrid/crdt-hlc/simulate-partition', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  getCspSchedulerOverview: () => apiRequest<any>('/coordination/csp-scheduler/overview'),
+  solveCspSchedule: (body: { tasks: any[]; softClauses?: any[]; options?: any }) =>
+    apiRequest<any>('/coordination/csp-scheduler/solve', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 };
 
 /**

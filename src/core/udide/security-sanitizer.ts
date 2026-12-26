@@ -37,55 +37,186 @@ const PROMPT_INJECTION_PATTERNS: Array<{ label: string; regex: RegExp }> = [
   { label: 'destructive_shell_sequence', regex: /\b(rm\s+-rf\s+\/|curl\s+[^|\n]+\|\s*(sh|bash)|powershell\s+-enc)\b/i },
 ];
 
+function isBlockedIpv4(ip4: string, originalRaw: string): { blocked: boolean; reason?: string } {
+  const parts = ip4.split('.').map((n) => Number.parseInt(n, 10));
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return { blocked: true, reason: `Malformed IPv4 address (${originalRaw}).` };
+  }
+  const [a, b] = parts as [number, number, number, number];
+  if (a === 0) return { blocked: true, reason: `Unspecified IPv4 range (${ip4}) is blocked.` };
+  if (a === 127) return { blocked: true, reason: `Loopback IPv4 address (${ip4}) is blocked.` };
+  if (a === 10) return { blocked: true, reason: `Private RFC1918 IPv4 address (${ip4}) is blocked.` };
+  if (a === 172 && b >= 16 && b <= 31) {
+    return { blocked: true, reason: `Private RFC1918 IPv4 address (${ip4}) is blocked.` };
+  }
+  if (a === 192 && b === 168) {
+    return { blocked: true, reason: `Private RFC1918 IPv4 address (${ip4}) is blocked.` };
+  }
+  if (a === 169 && b === 254) {
+    return { blocked: true, reason: `Link-local / cloud metadata IPv4 address (${ip4}) is strictly blocked.` };
+  }
+  if (a === 100 && b >= 64 && b <= 127) {
+    return { blocked: true, reason: `CGNAT shared address (${ip4}) is blocked.` };
+  }
+  if (a >= 224) {
+    return { blocked: true, reason: `Multicast/reserved IPv4 address (${ip4}) is blocked.` };
+  }
+  return { blocked: false };
+}
+
+/**
+ * Parses an IPv6 literal (compressed, uncompressed, or with embedded trailing dotted-quad IPv4)
+ * into its canonical 8 × 16-bit hextets (128 bits). Returns null on malformed syntax.
+ */
+function parseIpv6ToHextets(rawIpv6: string): number[] | null {
+  // Reject IPv6 zone identifiers (e.g., fe80::1%eth0) fail-closed
+  if (rawIpv6.includes('%')) return null;
+
+  let working = rawIpv6.trim().toLowerCase();
+  // Convert trailing embedded dotted-quad IPv4 (e.g., ::ffff:127.0.0.1, ::127.0.0.1, 64:ff9b::169.254.169.254)
+  const lastColon = working.lastIndexOf(':');
+  if (lastColon >= 0 && working.slice(lastColon + 1).includes('.')) {
+    const v4Part = working.slice(lastColon + 1);
+    if (!net.isIPv4(v4Part)) return null;
+    const octets = v4Part.split('.').map((o) => Number.parseInt(o, 10));
+    if (octets.length !== 4 || octets.some((o) => Number.isNaN(o) || o < 0 || o > 255)) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    working = `${working.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const doubleColonParts = working.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const segs = side.split(':');
+    const out: number[] = [];
+    for (const seg of segs) {
+      if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+      out.push(Number.parseInt(seg, 16));
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const full = parseSide(doubleColonParts[0]);
+    return full && full.length === 8 ? full : null;
+  }
+
+  const left = parseSide(doubleColonParts[0]);
+  const right = parseSide(doubleColonParts[1]);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
 export function isBlockedIpAddress(rawIp: string): { blocked: boolean; reason?: string } {
   const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!ip) return { blocked: true, reason: 'Empty IP address.' };
 
-  // Handle IPv4-mapped IPv6 (e.g., ::ffff:127.0.0.1)
-  const mappedV4 = ip.startsWith('::ffff:') ? ip.slice(7) : ip;
+  // Zone-scoped IPv6 addresses (e.g. fe80::1%eth0) are always link/interface-local -> block fail-closed
+  if (ip.includes('%')) {
+    return { blocked: true, reason: `Zone-scoped IPv6 address (${rawIp}) is blocked.` };
+  }
 
-  if (net.isIPv4(mappedV4)) {
-    const parts = mappedV4.split('.').map((n) => Number.parseInt(n, 10));
-    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
-      return { blocked: true, reason: `Malformed IPv4 address (${rawIp}).` };
-    }
-    const [a, b] = parts as [number, number, number, number];
-    if (a === 0) return { blocked: true, reason: `Unspecified IPv4 range (${mappedV4}) is blocked.` };
-    if (a === 127) return { blocked: true, reason: `Loopback IPv4 address (${mappedV4}) is blocked.` };
-    if (a === 10) return { blocked: true, reason: `Private RFC1918 IPv4 address (${mappedV4}) is blocked.` };
-    if (a === 172 && b >= 16 && b <= 31) {
-      return { blocked: true, reason: `Private RFC1918 IPv4 address (${mappedV4}) is blocked.` };
-    }
-    if (a === 192 && b === 168) {
-      return { blocked: true, reason: `Private RFC1918 IPv4 address (${mappedV4}) is blocked.` };
-    }
-    if (a === 169 && b === 254) {
-      return { blocked: true, reason: `Link-local / cloud metadata IPv4 address (${mappedV4}) is strictly blocked.` };
-    }
-    if (a === 100 && b >= 64 && b <= 127) {
-      return { blocked: true, reason: `CGNAT shared address (${mappedV4}) is blocked.` };
-    }
-    if (a >= 224) {
-      return { blocked: true, reason: `Multicast/reserved IPv4 address (${mappedV4}) is blocked.` };
-    }
-    return { blocked: false };
+  if (net.isIPv4(ip)) {
+    return isBlockedIpv4(ip, rawIp);
   }
 
   if (net.isIPv6(ip)) {
-    if (
-      ip === '::' ||
-      ip === '::1' ||
-      ip.startsWith('fe80:') ||
-      ip.startsWith('fe8') ||
-      ip.startsWith('fe9') ||
-      ip.startsWith('fea') ||
-      ip.startsWith('feb') ||
-      ip.startsWith('fc') ||
-      ip.startsWith('fd') ||
-      ip.startsWith('ff')
-    ) {
-      return { blocked: true, reason: `Non-public IPv6 address (${rawIp}) is blocked.` };
+    const h = parseIpv6ToHextets(ip);
+    if (!h) {
+      return { blocked: true, reason: `Malformed or ambiguous IPv6 address (${rawIp}) is blocked fail-closed.` };
     }
+
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = h as [
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+    ];
+
+    // ::/128 (unspecified) and ::1/128 (loopback)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0 && h6 === 0 && (h7 === 0 || h7 === 1)) {
+      return { blocked: true, reason: `Unspecified or loopback IPv6 address (${rawIp}) is blocked.` };
+    }
+
+    // ::ffff:0:0/96 (IPv4-mapped IPv6) -> inspect embedded IPv4 address strictly
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+      const embeddedV4 = `${(h6 >> 8) & 0xff}.${h6 & 0xff}.${(h7 >> 8) & 0xff}.${h7 & 0xff}`;
+      return isBlockedIpv4(embeddedV4, rawIp);
+    }
+
+    // ::/96 (deprecated IPv4-compatible IPv6, e.g. ::127.0.0.1 / ::7f00:1) -> block transitional encoding fail-closed
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+      return { blocked: true, reason: `Deprecated IPv4-compatible IPv6 address (${rawIp}) is blocked fail-closed.` };
+    }
+
+    // ::ffff:0:0:0/96 (RFC 2765 IPv4-translated IPv6) -> block transitional encoding fail-closed
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) {
+      return { blocked: true, reason: `IPv4-translated IPv6 address (${rawIp}) is blocked fail-closed.` };
+    }
+
+    // 64:ff9b::/96 (RFC 6052 well-known NAT64) and 64:ff9b:1::/48 (RFC 8215 local-use NAT64) -> block fail-closed
+    if (h0 === 0x0064 && h1 === 0xff9b && ((h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) || h2 === 0x0001)) {
+      return { blocked: true, reason: `NAT64 transitional IPv6 address (${rawIp}) is blocked fail-closed.` };
+    }
+
+    // 2002::/16 (RFC 3056 6to4 transitional IPv6) -> block fail-closed
+    if (h0 === 0x2002) {
+      return { blocked: true, reason: `6to4 transitional IPv6 address (${rawIp}) is blocked fail-closed.` };
+    }
+
+    // 2001:0000::/32 (RFC 4380 Teredo tunneling) -> block fail-closed
+    if (h0 === 0x2001 && h1 === 0x0000) {
+      return { blocked: true, reason: `Teredo transitional IPv6 address (${rawIp}) is blocked fail-closed.` };
+    }
+
+    // 0100::/64 (RFC 6666 discard-only prefix)
+    if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) {
+      return { blocked: true, reason: `Discard-only IPv6 prefix (${rawIp}) is blocked.` };
+    }
+
+    // 2001:db8::/32 (documentation), 2001:2::/48 (benchmarking),
+    // 2001:10::/28 (ORCHID), 2001:20::/28 (ORCHIDv2), 3fff::/20 (RFC 9637 documentation)
+    if (
+      (h0 === 0x2001 &&
+        (h1 === 0x0db8 || (h1 === 0x0002 && h2 === 0) || (h1 & 0xfff0) === 0x0010 || (h1 & 0xfff0) === 0x0020)) ||
+      (h0 === 0x3fff && (h1 & 0xf000) === 0x0000)
+    ) {
+      return { blocked: true, reason: `Non-routable reserved IPv6 prefix (${rawIp}) is blocked.` };
+    }
+
+    // fc00::/7 (Unique Local Addresses)
+    if ((h0 & 0xfe00) === 0xfc00) {
+      return { blocked: true, reason: `Unique local IPv6 address (${rawIp}) is blocked.` };
+    }
+
+    // fe80::/10 (Link-Local) and fec0::/10 (deprecated Site-Local)
+    if ((h0 & 0xffc0) === 0xfe80 || (h0 & 0xffc0) === 0xfec0) {
+      return { blocked: true, reason: `Link-local or site-local IPv6 address (${rawIp}) is blocked.` };
+    }
+
+    // ff00::/8 (Multicast)
+    if ((h0 & 0xff00) === 0xff00) {
+      return { blocked: true, reason: `Multicast IPv6 address (${rawIp}) is blocked.` };
+    }
+
+    // Fail-closed: only IANA Global Unicast IPv6 space (2000::/3) is publicly routable;
+    // block all other reserved/unallocated IPv6 prefixes (e.g., 0000::/3, 4000::/2, 8000::/1).
+    if ((h0 & 0xe000) !== 0x2000) {
+      return {
+        blocked: true,
+        reason: `Non-global-unicast / reserved IPv6 address (${rawIp}) outside 2000::/3 is blocked fail-closed.`,
+      };
+    }
+
     return { blocked: false };
   }
 

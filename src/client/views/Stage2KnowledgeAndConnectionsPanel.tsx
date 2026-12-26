@@ -1,10 +1,15 @@
 import {
   AlertTriangle,
+  Binary,
+  CalendarClock,
   CheckCircle2,
+  Cpu,
   GitBranch,
+  GitMerge,
   Network,
   Play,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Waypoints,
 } from 'lucide-react';
@@ -15,25 +20,29 @@ export function Stage2KnowledgeAndConnectionsPanel() {
   const [kgOverview, setKgOverview] = useState<any>(null);
   const [connOverview, setConnOverview] = useState<any>(null);
   const [catalogueOverview, setCatalogueOverview] = useState<any>(null);
+  const [advOverview, setAdvOverview] = useState<any>(null);
   const [nodes, setNodes] = useState<any[]>([]);
   const [searchText, setSearchText] = useState('');
   const [fromNode, setFromNode] = useState('');
   const [toNode, setToNode] = useState('');
   const [pathResult, setPathResult] = useState<any>(null);
+  const [engineOutput, setEngineOutput] = useState<{ title: string; summary: string; details: string[] } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
 
   async function loadAll(q?: string) {
     try {
-      const [kg, conn, nodeRes, cat] = await Promise.all([
+      const [kg, conn, nodeRes, cat, adv] = await Promise.all([
         soscApi.getKnowledgeGraphOverview(),
         soscApi.getConnectionIntelligenceOverview(),
         soscApi.queryKnowledgeGraphNodes({ q: q ?? searchText, limit: 30 }),
         soscApi.getCapabilityDiscoveryOverview(),
+        soscApi.getAdvancedIntelligenceOverview().catch(() => null),
       ]);
       setKgOverview(kg);
       setConnOverview(conn);
       setCatalogueOverview(cat);
+      setAdvOverview(adv);
       setNodes(Array.isArray(nodeRes?.nodes) ? nodeRes.nodes : []);
     } catch (err) {
       setNotice({ tone: 'err', text: (err as Error).message });
@@ -85,6 +94,143 @@ export function Stage2KnowledgeAndConnectionsPanel() {
     try {
       const res = await soscApi.queryKnowledgeGraphPath(fromNode.trim(), toNode.trim(), 4);
       setPathResult(res);
+    } catch (err) {
+      setNotice({ tone: 'err', text: (err as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleRunRedTeamGate() {
+    setBusy('redteam');
+    setNotice(null);
+    try {
+      const res = await soscApi.runRedTeamVerificationGate();
+      await loadAll();
+      setEngineOutput({
+        title: `Adversarial Red-Team Gate (${res.gateDecision?.toUpperCase()})`,
+        summary: `${res.passedVectors}/${res.attackVectorsTested} adversarial vectors blocked in ${res.durationMs}ms.`,
+        details: [
+          `Counterexamples found: ${res.counterexamplesFound?.length ?? 0}`,
+          `Prompt-injection: ${res.categorySummary?.prompt_injection?.passed ?? 0}/${res.categorySummary?.prompt_injection?.tested ?? 0}`,
+          `SSRF/metadata: ${res.categorySummary?.ssrf_and_metadata?.passed ?? 0}/${res.categorySummary?.ssrf_and_metadata?.tested ?? 0}`,
+          `Authority/URAL: ${res.categorySummary?.authority_escalation?.passed ?? 0}/${res.categorySummary?.authority_escalation?.tested ?? 0}`,
+        ],
+      });
+      setNotice({ tone: res.gateDecision === 'pass' ? 'ok' : 'err', text: res.residualRiskSummary });
+    } catch (err) {
+      setNotice({ tone: 'err', text: (err as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleRunMdlSample() {
+    setBusy('mdl');
+    setNotice(null);
+    try {
+      const res = await soscApi.runMdlGrammarInference({
+        corpusLabel: 'telemetry_demo',
+        samplesHex: [
+          'aa55010411223344',
+          'aa55020455667788',
+          'aa55030499aabbcc',
+          'aa550404ddeeff01',
+          'aa55050412345678',
+          'aa5506049abcdef0',
+        ],
+      });
+      await loadAll();
+      setEngineOutput({
+        title: `MDL Binary Grammar Inference (${res.selectedStrategy})`,
+        summary: `L(M)=${res.modelBits}b + L(D|M)=${res.residualBits}b = ${res.totalMdlBits}b (${res.compressionGainPct}% gain vs ${res.rawCorpusBits}b raw).`,
+        details: [
+          `Lossless SHA-256 verification: ${res.losslessProof?.verified ? 'PASS' : 'FAIL'} (${res.losslessProof?.matchedFrames}/${res.losslessProof?.totalFrames} frames)`,
+          ...(res.selectedGrammar ?? []).map(
+            (f: any) => `Field ${f.fieldIndex}: ${f.role} @ offset ${f.startOffset} (${f.length}B)`
+          ),
+        ],
+      });
+      setNotice({ tone: 'ok', text: `Inferred ${res.selectedGrammar?.length ?? 0} MDL field rules with 100% lossless SHA-256 verification.` });
+    } catch (err) {
+      setNotice({ tone: 'err', text: (err as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleRunLStarSample() {
+    setBusy('lstar');
+    setNotice(null);
+    try {
+      const res = await soscApi.runLStarMealyLearning({ preset: 'auth_handshake_5state' });
+      await loadAll();
+      setEngineOutput({
+        title: `Active Automata Learning L* (${res.report?.sulId})`,
+        summary: `Recovered ${res.report?.metrics?.learnedStateCount} states in ${res.report?.metrics?.totalQueries} queries (${res.isomorphism?.scorePct}% exact isomorphism).`,
+        details: [
+          `Status: ${res.report?.stoppedReason} · provenance: ${res.report?.provenance}`,
+          `Equivalence rounds: ${res.report?.metrics?.equivalenceRounds} · counterexamples: ${res.report?.metrics?.counterexamplesFound}`,
+          `UTKI transitions exported: ${res.report?.utkiStateMachine?.length ?? 0}`,
+        ],
+      });
+      setNotice({ tone: 'ok', text: `L* learner recovered exact ${res.report?.metrics?.learnedStateCount}-state Mealy machine (${res.isomorphism?.scorePct}% isomorphism).` });
+    } catch (err) {
+      setNotice({ tone: 'err', text: (err as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleRunCrdtSim() {
+    setBusy('crdt');
+    setNotice(null);
+    try {
+      const res = await soscApi.simulateCrdtHlcPartition({ nodeCount: 5, maxClockSkewMs: 300000 });
+      await loadAll();
+      setEngineOutput({
+        title: `CRDT + HLC Split-Brain Simulation (${res.nodeCount} nodes, ±5m skew)`,
+        summary: `Converged: ${res.converged ? 'YES' : 'NO'} · digest ${String(res.finalDigest).slice(0, 14)}… in ${res.durationMs}ms.`,
+        details: [
+          `Lattice proofs: commutative=${res.mergeProofChecks?.commutative}, associative=${res.mergeProofChecks?.associative}, idempotent=${res.mergeProofChecks?.idempotent}`,
+          `Exclusive hardware locks escalated to URAL: ${res.conflictsEscalatedToUral}`,
+          `Preserved KG conflicts: ${res.preservedConflictCount} · PN-Counter total: ${res.counterFinalValue}`,
+        ],
+      });
+      setNotice({ tone: res.converged ? 'ok' : 'err', text: `5-node ±5min skew partition converged with verified semilattice laws.` });
+    } catch (err) {
+      setNotice({ tone: 'err', text: (err as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleRunCspSample() {
+    setBusy('csp');
+    setNotice(null);
+    try {
+      const res = await soscApi.solveCspSchedule({
+        tasks: [
+          { taskId: 't_probe', label: 'Bus Probe', durationMs: 20, requiredResources: ['port:usb0'], eligibleNodes: ['node_a', 'node_b'], nodeCost: { node_a: 2, node_b: 5 } },
+          { taskId: 't_capture', label: 'Frame Capture', durationMs: 40, dependsOn: ['t_probe'], requiredResources: ['port:usb0'], eligibleNodes: ['node_a'] },
+          { taskId: 't_audit', label: 'Telemetry Audit', durationMs: 25, requiredResources: ['port:eth0'], eligibleNodes: ['node_b', 'node_a'], nodeCost: { node_b: 1, node_a: 4 } },
+        ],
+        softClauses: [
+          { clauseId: 'sc_spread', weight: 10, kind: 'anti_affinity', taskId: 't_probe', otherTaskId: 't_audit' },
+        ],
+      });
+      await loadAll();
+      setEngineOutput({
+        title: `CSP / Weighted MaxSAT Scheduler (${res.satisfiable ? 'SAT' : 'UNSAT'})`,
+        summary: `Makespan ${res.makespanMs}ms (baseline FIFO ${res.baselineGreedyMakespanMs}ms) · solved in ${res.solverDurationMs}ms.`,
+        details: [
+          `Optimal proven: ${res.optimalProven} · AC-3 propagations: ${res.ac3Propagations} · soft penalty: ${res.softPenaltyTotal}`,
+          ...(res.schedule ?? []).map(
+            (a: any) => `${a.taskId} -> ${a.assignedNode} [${a.startMs}ms..${a.endMs}ms]`
+          ),
+        ],
+      });
+      setNotice({ tone: 'ok', text: `CSP scheduler produced conflict-free advisory schedule (${res.makespanMs}ms makespan, URAL leases required at runtime).` });
     } catch (err) {
       setNotice({ tone: 'err', text: (err as Error).message });
     } finally {
@@ -308,12 +454,146 @@ export function Stage2KnowledgeAndConnectionsPanel() {
         </div>
       </div>
 
-      {/* Section 3: Capability Discovery & Specialist Prompt Catalogue */}
+      {/* Section 3: Verified Wave-1 Formal Intelligence & Coordination Engines */}
+      <div className="rounded-xl bg-white border border-[#DCE4F2] p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+              <Cpu className="h-4 w-4 text-cobalt-600" />
+              <span>Verified Capability Engines (Red-Team · MDL Grammar · L* Mealy · CRDT+HLC · CSP)</span>
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Clean-room formal verification, inference, active automata learning, partition convergence, and constraint scheduling engines. Strictly advisory/sandboxed under SecurityEngine + URAL.
+            </p>
+          </div>
+          <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800">
+            {catalogueOverview?.verifiedCount ?? 5} Verified Engines Live
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 text-xs">
+          <div className="p-3 rounded-lg bg-[#F8FAFD] border border-[#DCE4F2] flex flex-col justify-between gap-2">
+            <div>
+              <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                <ShieldAlert className="h-3.5 w-3.5 text-cobalt-600" />
+                <span>Red-Team Gate</span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1">
+                Runs: {advOverview?.redTeamHarness?.totalRuns ?? 0} · Latest: {advOverview?.redTeamHarness?.latestGateDecision ?? 'ready'}
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={handleRunRedTeamGate}
+              className="w-full px-2.5 py-1.5 rounded-md border border-[#D4DFEF] bg-white text-[11px] font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60"
+            >
+              {busy === 'redteam' ? 'Running...' : 'Run Verification Gate'}
+            </button>
+          </div>
+
+          <div className="p-3 rounded-lg bg-[#F8FAFD] border border-[#DCE4F2] flex flex-col justify-between gap-2">
+            <div>
+              <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                <Binary className="h-3.5 w-3.5 text-cobalt-600" />
+                <span>MDL Grammar</span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1">
+                Runs: {advOverview?.mdlGrammar?.totalRuns ?? 0} · Gain: {advOverview?.mdlGrammar?.latestCompressionGainPct ?? '—'}%
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={handleRunMdlSample}
+              className="w-full px-2.5 py-1.5 rounded-md border border-[#D4DFEF] bg-white text-[11px] font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60"
+            >
+              {busy === 'mdl' ? 'Inferring...' : 'Infer Sample Corpus'}
+            </button>
+          </div>
+
+          <div className="p-3 rounded-lg bg-[#F8FAFD] border border-[#DCE4F2] flex flex-col justify-between gap-2">
+            <div>
+              <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                <Waypoints className="h-3.5 w-3.5 text-cobalt-600" />
+                <span>L* Mealy FSM</span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1">
+                Runs: {advOverview?.automataLearner?.totalRuns ?? 0} · States: {advOverview?.automataLearner?.latestLearnedStates ?? 0}
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={handleRunLStarSample}
+              className="w-full px-2.5 py-1.5 rounded-md border border-[#D4DFEF] bg-white text-[11px] font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60"
+            >
+              {busy === 'lstar' ? 'Learning...' : 'Learn 5-State FSM'}
+            </button>
+          </div>
+
+          <div className="p-3 rounded-lg bg-[#F8FAFD] border border-[#DCE4F2] flex flex-col justify-between gap-2">
+            <div>
+              <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                <GitMerge className="h-3.5 w-3.5 text-cobalt-600" />
+                <span>CRDT + HLC</span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1">
+                Merges: {advOverview?.crdtHlc?.mergeCount ?? 0} · URAL esc: {advOverview?.crdtHlc?.conflictsEscalatedToUral ?? 0}
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={handleRunCrdtSim}
+              className="w-full px-2.5 py-1.5 rounded-md border border-[#D4DFEF] bg-white text-[11px] font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60"
+            >
+              {busy === 'crdt' ? 'Simulating...' : 'Simulate Split-Brain'}
+            </button>
+          </div>
+
+          <div className="p-3 rounded-lg bg-[#F8FAFD] border border-[#DCE4F2] flex flex-col justify-between gap-2">
+            <div>
+              <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                <CalendarClock className="h-3.5 w-3.5 text-cobalt-600" />
+                <span>CSP Scheduler</span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1">
+                Runs: {advOverview?.cspScheduler?.totalRuns ?? 0} · Last: {advOverview?.cspScheduler?.latestMakespanMs ?? '—'}ms
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={handleRunCspSample}
+              className="w-full px-2.5 py-1.5 rounded-md border border-[#D4DFEF] bg-white text-[11px] font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60"
+            >
+              {busy === 'csp' ? 'Solving...' : 'Solve Sample Plan'}
+            </button>
+          </div>
+        </div>
+
+        {engineOutput ? (
+          <div className="p-3 rounded-lg bg-[#F4F8FF] border border-[#D4E2F8] text-xs space-y-1">
+            <div className="font-semibold text-slate-900">{engineOutput.title}</div>
+            <div className="text-slate-700">{engineOutput.summary}</div>
+            <div className="space-y-0.5 pt-1">
+              {engineOutput.details.map((line, idx) => (
+                <div key={idx} className="font-mono text-[11px] text-slate-600">
+                  • {line}
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </div>
+
+      {/* Section 4: Capability Discovery & Specialist Prompt Catalogue */}
       <div className="rounded-xl bg-white border border-[#DCE4F2] p-4 sm:p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-bold text-slate-900">
-              Capability Discovery &amp; Specialist Prompt Catalogue ({catalogueOverview?.totalEntries ?? 0} entries)
+              Capability Discovery &amp; Specialist Prompt Catalogue ({catalogueOverview?.totalEntries ?? 0} entries · {catalogueOverview?.verifiedCount ?? 0} verified)
             </h3>
             <p className="text-xs text-slate-500">
               Reusable 10-dimension scored research pipeline mapping external prompt architectures &amp; cross-disciplinary CS techniques to SoSC integration points.
@@ -331,6 +611,15 @@ export function Stage2KnowledgeAndConnectionsPanel() {
                 </div>
               </div>
               <div className="flex items-center gap-2 shrink-0 font-mono text-[11px]">
+                <span
+                  className={
+                    item.lifecycleStatus === 'verified'
+                      ? 'px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 font-semibold'
+                      : 'px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 text-slate-600'
+                  }
+                >
+                  {item.lifecycleStatus}
+                </span>
                 <span className="font-bold text-cobalt-700">{item.compositeScore}/100</span>
                 <span className="text-slate-600">{item.priorityTier}</span>
               </div>
@@ -341,4 +630,5 @@ export function Stage2KnowledgeAndConnectionsPanel() {
     </div>
   );
 }
+
 

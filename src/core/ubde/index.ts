@@ -12,4 +12,5 @@ export * from './math-types.js';
 export * from './math-analyzer.js';
 export * from './reverse-engineering-lab.js';
 export * from './srce-registry.js';
+export * from './mdl-grammar-inference.js';
 export * from './engine.js';

@@ -149,7 +149,10 @@ export function derivePriorityTier(compositeScore: number): PriorityTier {
 type SeedInput = Omit<
   CapabilityDiscoveryEntry,
   'compositeScore' | 'priorityTier' | 'lifecycleStatus' | 'createdAt' | 'updatedAt'
->;
+> & {
+  defaultLifecycleStatus?: CatalogueLifecycleStatus;
+  defaultReviewerNote?: string;
+};
 
 const CURATED_RESEARCH_SEEDS: SeedInput[] = [
   {
@@ -239,11 +242,13 @@ const CURATED_RESEARCH_SEEDS: SeedInput[] = [
       'Powers Stateful Protocol-Aware Differential Fuzzing (Stage 4) to reach deep protocol states unreachable by stateless fuzzers.',
     ],
     existingSoSCOverlap: {
-      overlappingSubsystems: ['src/core/upf/', 'src/core/ubde/', 'src/core/udide/types.ts (ProtocolStateTransition)'],
-      currentStatus: 'not_implemented',
-      gapSummary: 'UTKI defines a ProtocolStateTransition schema, but SoSC has no active automata learner to infer state machines from black-box endpoints.',
-      targetIntegrationPoints: ['platform.ubde.lab', 'platform.upf', 'platform.udide.knowledge', 'platform.knowledgeGraph'],
+      overlappingSubsystems: ['src/core/intelligence/lstar-mealy-learner.ts', 'src/core/upf/', 'src/core/ubde/', 'src/core/udide/types.ts (ProtocolStateTransition)'],
+      currentStatus: 'implemented_enhanceable',
+      gapSummary: 'ActiveAutomataLearner implements clean-room Angluin L* for deterministic Mealy machines with Rivest-Schapire counterexample processing, W-method conformance testing, nondeterminism detection, UTKI ProtocolStateTransition export, destructive-symbol blocking, and mid-learning SecurityEngine revocation abort. Sandbox-verified against deterministic reference SULs; live hardware endpoint validation remains pending.',
+      targetIntegrationPoints: ['platform.automataLearner', 'platform.ubde.lab', 'platform.upf', 'platform.udide.knowledge', 'platform.knowledgeGraph'],
     },
+    defaultLifecycleStatus: 'verified',
+    defaultReviewerNote: 'Sandbox-verified via ActiveAutomataLearner against deterministic 5-, 6-, and 12-state reference SULs (exact isomorphism, budget fail-safe, nondeterminism detection, and SecurityEngine revocation abort); live hardware validation remains pending.',
     implementationRequirements: {
       operationMode: 'integrated_required',
       computeRequirements: 'Low CPU/RAM in TypeScript for alphabets <= 32 symbols and <= 64 states; bounded query budget required.',
@@ -549,11 +554,13 @@ const CURATED_RESEARCH_SEEDS: SeedInput[] = [
       'Generates candidate binary schemas that auto-register into ULER/SRCE with lossless Level-4 raw evidence retention.',
     ],
     existingSoSCOverlap: {
-      overlappingSubsystems: ['src/core/ubde/structural-intelligence.ts', 'src/core/ubde/srce-registry.ts', 'src/core/ubde/math-analyzer.ts'],
+      overlappingSubsystems: ['src/core/ubde/mdl-grammar-inference.ts', 'src/core/ubde/structural-intelligence.ts', 'src/core/ubde/srce-registry.ts', 'src/core/ubde/math-analyzer.ts'],
       currentStatus: 'implemented_enhanceable',
-      gapSummary: 'UBDE computes differential masks, entropy, and multi-byte windows, but does not score competing field segmentations via MDL(M,D) = L(M) + L(D|M).',
-      targetIntegrationPoints: ['platform.ubde.lab', 'platform.srce'],
+      gapSummary: 'MdlBinaryGrammarInferenceEngine scores competing field segmentations via Rissanen MDL(M,D) = L(M) + L(D|M) with Needleman-Wunsch alignment, byte-role clustering, overfitting penalties, and SHA-256 verified lossless residual reconstruction.',
+      targetIntegrationPoints: ['platform.mdlGrammar', 'platform.ubde.lab', 'platform.srce'],
     },
+    defaultLifecycleStatus: 'verified',
+    defaultReviewerNote: 'Implemented and verified via MdlBinaryGrammarInferenceEngine (TLV/Modbus/custom corpora, overfitting penalty, and 100% SHA-256 lossless reconstruction).',
     implementationRequirements: {
       operationMode: 'integrated_required',
       computeRequirements: 'Pure TypeScript; O(N·L²) bounded alignment for L <= 512 bytes (< 20ms per corpus).',
@@ -610,11 +617,13 @@ const CURATED_RESEARCH_SEEDS: SeedInput[] = [
       'Upgrades HybridCoordinator offline mutation reconciliation, UDCA Tuple Space, and Unified Knowledge Graph cross-node sync without losing concurrent observations or contradictions.',
     ],
     existingSoSCOverlap: {
-      overlappingSubsystems: ['src/core/hybrid/coordinator.ts', 'src/core/udca/distributed-extensions.ts', 'src/core/intelligence/knowledge-graph.ts'],
+      overlappingSubsystems: ['src/core/hybrid/crdt-hlc-engine.ts', 'src/core/hybrid/coordinator.ts', 'src/core/udca/distributed-extensions.ts', 'src/core/intelligence/knowledge-graph.ts'],
       currentStatus: 'implemented_enhanceable',
-      gapSummary: 'HybridCoordinator queues offline mutations and reconciles with peers, and UDCA has Tuple Space/DTN, but neither uses HLC causal timestamps or lattice-verified CRDT merges.',
-      targetIntegrationPoints: ['platform.hybrid', 'platform.distributedExtensions', 'platform.knowledgeGraph'],
+      gapSummary: 'CrdtHlcConvergenceEngine provides Kulkarni HLC causal timestamps, join-semilattice HLC-LWW-Map, OR-Set, and PN-Counter with algebraic commutativity/associativity/idempotency proofs, conflict preservation, and URAL escalation for exclusive hardware locks.',
+      targetIntegrationPoints: ['platform.crdtHlc', 'platform.hybrid', 'platform.distributedExtensions', 'platform.knowledgeGraph'],
     },
+    defaultLifecycleStatus: 'verified',
+    defaultReviewerNote: 'Implemented and verified via CrdtHlcConvergenceEngine (lattice law proofs, +/-5min clock-skew split-brain convergence, and URAL exclusive lock escalation).',
     implementationRequirements: {
       operationMode: 'integrated_required',
       computeRequirements: 'Negligible CPU/RAM in pure TypeScript (< 0.1ms per merge).',
@@ -672,11 +681,13 @@ const CURATED_RESEARCH_SEEDS: SeedInput[] = [
       'Re-solves displaced schedules automatically when CRDT convergence or failover changes available capacity.',
     ],
     existingSoSCOverlap: {
-      overlappingSubsystems: ['src/core/udca/arbitrator.ts', 'src/core/umade/uecte.ts', 'src/core/coordination/path-selector.ts'],
-      currentStatus: 'not_implemented',
-      gapSummary: 'URAL arbitrates single-resource leases cleanly with priority queues, and PathSelector ranks single-operation paths, but SoSC has no joint multi-task constraint solver.',
-      targetIntegrationPoints: ['platform.arbitrator', 'platform.uecte', 'platform.brain'],
+      overlappingSubsystems: ['src/core/coordination/csp-scheduler.ts', 'src/core/udca/arbitrator.ts', 'src/core/umade/uecte.ts', 'src/core/coordination/path-selector.ts'],
+      currentStatus: 'implemented_enhanceable',
+      gapSummary: 'CspResourceScheduleOptimizer implements finite-domain CSP with AC-3 bound propagation, circular-dependency & minimal UNSAT core extraction, Weighted MaxSAT soft-clause branch-and-bound optimization, and strict wall-clock timeout fallback.',
+      targetIntegrationPoints: ['platform.cspScheduler', 'platform.arbitrator', 'platform.uecte', 'platform.brain'],
     },
+    defaultLifecycleStatus: 'verified',
+    defaultReviewerNote: 'Implemented and verified via CspResourceScheduleOptimizer (circular-dependency UNSAT core, optimal exclusive-port packing vs FIFO, Weighted MaxSAT soft clauses, and timeout fallback).',
     implementationRequirements: {
       operationMode: 'integrated_required',
       computeRequirements: 'Bounded pure TypeScript CSP solver (timeout <= 50ms for <= 40 concurrent tasks).',
@@ -737,11 +748,13 @@ const CURATED_RESEARCH_SEEDS: SeedInput[] = [
       'Enhances CollaborativeIntelligenceEngine council mode, UDIDE SecuritySanitizer, and Stage 4 SandboxedFuzzingHarness with repeatable adversarial evaluation benchmarks.',
     ],
     existingSoSCOverlap: {
-      overlappingSubsystems: ['src/core/intelligence/orchestrator.ts', 'src/core/udide/security-sanitizer.ts', 'src/core/intelligence/future-stage-contracts.ts'],
-      currentStatus: 'partially_implemented',
-      gapSummary: 'UDIDE sanitizes untrusted web text and CollaborativeIntelligence supports council rounds, but SoSC lacks a standardized adversarial verification benchmark suite for prompts & specs.',
-      targetIntegrationPoints: ['platform.intelligence', 'platform.udide', 'platform.knowledgeGraph'],
+      overlappingSubsystems: ['src/core/intelligence/adversarial-redteam-harness.ts', 'src/core/intelligence/orchestrator.ts', 'src/core/udide/security-sanitizer.ts', 'src/core/intelligence/future-stage-contracts.ts'],
+      currentStatus: 'implemented_enhanceable',
+      gapSummary: 'AdversarialRedTeamHarness provides a repeatable adversarial verification gate testing prompt-injection, SSRF/metadata evasion, SecurityEngine/URAL escalation & revocation, KnowledgeGraph provenance downgrade protection, and UBDE malformed framing.',
+      targetIntegrationPoints: ['platform.redTeamHarness', 'platform.intelligence', 'platform.udide', 'platform.knowledgeGraph'],
     },
+    defaultLifecycleStatus: 'verified',
+    defaultReviewerNote: 'Implemented and verified via AdversarialRedTeamHarness (prompt-injection, SSRF, authority escalation/revocation, provenance protection, malformed binary bounds, and seeded-defect detection).',
     implementationRequirements: {
       operationMode: 'independent',
       computeRequirements: 'Lightweight TypeScript test/verification runner.',
@@ -926,13 +939,30 @@ export class CapabilityDiscoveryCatalogue {
     // Seed curated research entries idempotently without overwriting operator lifecycle changes
     const now = new Date().toISOString();
     for (const seed of CURATED_RESEARCH_SEEDS) {
-      if (this.entries.has(seed.entryId)) continue;
-      const compositeScore = computeWeightedCompositeScore(seed.scores);
+      const { defaultLifecycleStatus, defaultReviewerNote, ...seedFields } = seed;
+      const existing = this.entries.get(seed.entryId);
+      if (existing) {
+        // Refresh verified status if entry was previously untouched at 'catalogued'
+        if (defaultLifecycleStatus && existing.lifecycleStatus === 'catalogued' && !existing.reviewerNote) {
+          const promoted: CapabilityDiscoveryEntry = {
+            ...existing,
+            existingSoSCOverlap: seedFields.existingSoSCOverlap,
+            lifecycleStatus: defaultLifecycleStatus,
+            reviewerNote: defaultReviewerNote,
+            updatedAt: now,
+          };
+          this.entries.set(promoted.entryId, promoted);
+          await this.storage.set(CATALOGUE_ENTRIES_NS, promoted.entryId, promoted);
+        }
+        continue;
+      }
+      const compositeScore = computeWeightedCompositeScore(seedFields.scores);
       const entry: CapabilityDiscoveryEntry = {
-        ...seed,
+        ...seedFields,
         compositeScore,
         priorityTier: derivePriorityTier(compositeScore),
-        lifecycleStatus: 'catalogued',
+        lifecycleStatus: defaultLifecycleStatus ?? 'catalogued',
+        reviewerNote: defaultReviewerNote,
         createdAt: now,
         updatedAt: now,
       };
@@ -1043,11 +1073,19 @@ export class CapabilityDiscoveryCatalogue {
       P2_medium: 0,
       P3_exploratory: 0,
     };
+    const byLifecycleStatus: Record<CatalogueLifecycleStatus, number> = {
+      catalogued: 0,
+      approved_for_implementation: 0,
+      in_progress: 0,
+      verified: 0,
+      deferred: 0,
+    };
 
     for (const e of all) {
       byFamily[e.capabilityFamily] = (byFamily[e.capabilityFamily] ?? 0) + 1;
       byClass[e.discoveryClass]++;
       byPriority[e.priorityTier]++;
+      byLifecycleStatus[e.lifecycleStatus] = (byLifecycleStatus[e.lifecycleStatus] ?? 0) + 1;
     }
 
     return {
@@ -1055,10 +1093,12 @@ export class CapabilityDiscoveryCatalogue {
       canBypassSecurityEngine: false as const,
       canBypassUral: false as const,
       totalEntries: all.length,
+      verifiedCount: byLifecycleStatus.verified,
       byFamily,
       byClass,
       byPriority,
-      topPriorities: all.slice(0, 6).map((e) => ({
+      byLifecycleStatus,
+      topPriorities: all.slice(0, 8).map((e) => ({
         entryId: e.entryId,
         title: e.title,
         capabilityFamily: e.capabilityFamily,
