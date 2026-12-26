@@ -1562,6 +1562,64 @@ export const soscApi = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  // Brain Communication Interface (BCI) & Graduated Autonomy (Levels 0-5)
+  getBciOverview: () => apiRequest<any>('/brain/bci/overview'),
+  listBciThreads: (limit = 20) => apiRequest<{ threads: any[] }>(`/brain/bci/threads?limit=${limit}`),
+  getBciThread: (threadId: string) =>
+    apiRequest<{ thread: any; messages: any[] }>(`/brain/bci/threads/${encodeURIComponent(threadId)}`),
+  sendBciMessage: (body: {
+    text: string;
+    threadId?: string;
+    inputMode?: 'text' | 'voice';
+    targetSystemId?: string;
+  }) =>
+    apiRequest<any>('/brain/bci/message', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  interruptBci: (body: {
+    threadId?: string;
+    taskId?: string;
+    action?: 'stop_speaking' | 'pause_task' | 'cancel_task' | 'redirect';
+    newInstruction?: string;
+  }) =>
+    apiRequest<any>('/brain/bci/interrupt', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  listBciTasks: (limit = 30) => apiRequest<{ tasks: any[] }>(`/brain/bci/tasks?limit=${limit}`),
+  controlBciTask: (taskId: string, action: 'pause' | 'resume' | 'cancel', reason?: string) =>
+    apiRequest<any>(`/brain/bci/tasks/${encodeURIComponent(taskId)}/control`, {
+      method: 'POST',
+      body: JSON.stringify({ action, reason }),
+    }),
+  listBciEscalations: (pendingOnly = false) =>
+    apiRequest<{ escalations: any[] }>(`/brain/bci/escalations${pendingOnly ? '?pending=true' : ''}`),
+  resolveBciEscalation: (
+    escalationId: string,
+    decision: 'approve_once' | 'approve_envelope' | 'reject',
+    note?: string
+  ) =>
+    apiRequest<any>(`/brain/bci/escalations/${encodeURIComponent(escalationId)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, note }),
+    }),
+  getAutonomyEnvelopes: () => apiRequest<any>('/brain/autonomy/envelopes'),
+  setGlobalAutonomyLevel: (level: 0 | 1 | 2 | 3 | 4) =>
+    apiRequest<{ globalAutonomyLevel: number }>('/brain/autonomy/level', {
+      method: 'PUT',
+      body: JSON.stringify({ level }),
+    }),
+  upsertAutonomyEnvelope: (envelopeId: string, body: Record<string, unknown>) =>
+    apiRequest<any>(`/brain/autonomy/envelopes/${encodeURIComponent(envelopeId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  revokeAutonomyEnvelope: (envelopeId: string, reason?: string) =>
+    apiRequest<any>(`/brain/autonomy/envelopes/${encodeURIComponent(envelopeId)}/revoke`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
 };
 
 /**

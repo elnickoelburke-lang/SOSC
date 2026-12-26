@@ -6322,6 +6322,197 @@ export function createApiRouter(
     }
   });
 
+  // =========================================================================
+  // BRAIN COMMUNICATION INTERFACE (BCI) & GRADUATED AUTONOMY (LEVELS 0-5)
+  // =========================================================================
+
+  // Public non-sensitive HUD summary (omits raw transcripts and secrets)
+  router.get('/brain/bci/overview', (_req, res) => {
+    res.json(platform.bci.getPublicOverview());
+  });
+
+  router.get('/brain/bci/threads', sessionGuard.requireOperatorSession, (req, res) => {
+    const limit = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 20;
+    res.json({ threads: platform.bci.listThreads(Number.isFinite(limit) ? limit : 20) });
+  });
+
+  router.get('/brain/bci/threads/:threadId', sessionGuard.requireOperatorSession, (req, res) => {
+    const found = platform.bci.getThread(req.params.threadId);
+    if (!found) {
+      sendError(res, 404, 'BCI_THREAD_NOT_FOUND', `Thread "${req.params.threadId}" not found.`);
+      return;
+    }
+    res.json(found);
+  });
+
+  router.post('/brain/bci/message', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (typeof body.text !== 'string' || !body.text.trim()) {
+        sendError(res, 400, 'BCI_TEXT_REQUIRED', 'text is required.');
+        return;
+      }
+      const session = (req as any).operatorSession;
+      const response = await platform.bci.sendMessage({
+        text: body.text,
+        operatorId: session?.operatorId ?? 'operator',
+        threadId: typeof body.threadId === 'string' ? body.threadId : undefined,
+        inputMode: body.inputMode === 'voice' ? 'voice' : 'text',
+        targetSystemId: typeof body.targetSystemId === 'string' ? body.targetSystemId : undefined,
+      });
+      res.json(response);
+    } catch (err) {
+      sendError(res, 400, 'BCI_MESSAGE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/brain/bci/interrupt', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const session = (req as any).operatorSession;
+      const result = await platform.bci.interrupt({
+        operatorId: session?.operatorId ?? 'operator',
+        threadId: typeof body.threadId === 'string' ? body.threadId : undefined,
+        taskId: typeof body.taskId === 'string' ? body.taskId : undefined,
+        action:
+          body.action === 'stop_speaking' ||
+          body.action === 'pause_task' ||
+          body.action === 'cancel_task' ||
+          body.action === 'redirect'
+            ? body.action
+            : 'pause_task',
+        newInstruction: typeof body.newInstruction === 'string' ? body.newInstruction : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      sendError(res, 400, 'BCI_INTERRUPT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/brain/bci/tasks', sessionGuard.requireOperatorSession, (req, res) => {
+    const limit = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 30;
+    res.json({ tasks: platform.autonomousTasks.listTasks(Number.isFinite(limit) ? limit : 30) });
+  });
+
+  router.get('/brain/bci/tasks/:taskId', sessionGuard.requireOperatorSession, (req, res) => {
+    const task = platform.autonomousTasks.getTask(req.params.taskId);
+    if (!task) {
+      sendError(res, 404, 'BCI_TASK_NOT_FOUND', `Autonomous task "${req.params.taskId}" not found.`);
+      return;
+    }
+    res.json(task);
+  });
+
+  router.post('/brain/bci/tasks/:taskId/control', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const action = body.action;
+      if (action !== 'pause' && action !== 'resume' && action !== 'cancel') {
+        sendError(res, 400, 'BCI_TASK_ACTION_INVALID', 'action must be pause, resume, or cancel.');
+        return;
+      }
+      const session = (req as any).operatorSession;
+      const task = await platform.autonomousTasks.controlTask(
+        req.params.taskId,
+        action,
+        session?.operatorId ?? 'operator',
+        typeof body.reason === 'string' ? body.reason : undefined
+      );
+      res.json(task);
+    } catch (err) {
+      sendError(res, 400, 'BCI_TASK_CONTROL_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/brain/bci/escalations', sessionGuard.requireOperatorSession, (req, res) => {
+    const onlyPending = req.query.pending === 'true';
+    res.json({ escalations: platform.autonomousTasks.listEscalations(onlyPending) });
+  });
+
+  router.post('/brain/bci/escalations/:escalationId/resolve', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const decision = body.decision;
+      if (decision !== 'approve_once' && decision !== 'approve_envelope' && decision !== 'reject') {
+        sendError(res, 400, 'BCI_ESCALATION_DECISION_INVALID', 'decision must be approve_once, approve_envelope, or reject.');
+        return;
+      }
+      const session = (req as any).operatorSession;
+      const result = await platform.autonomousTasks.resolveEscalation(
+        req.params.escalationId,
+        decision,
+        session?.operatorId ?? 'operator',
+        typeof body.note === 'string' ? body.note : undefined
+      );
+      res.json(result);
+    } catch (err) {
+      sendError(res, 400, 'BCI_ESCALATION_RESOLVE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/brain/autonomy/envelopes', sessionGuard.requireOperatorSession, (_req, res) => {
+    res.json({
+      globalAutonomyLevel: platform.supervisor.getGlobalAutonomyLevel(),
+      envelopes: platform.supervisor.listAutonomyEnvelopes(),
+      proactiveNotifications: platform.supervisor.listProactiveNotifications(false),
+    });
+  });
+
+  router.put('/brain/autonomy/level', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const session = (req as any).operatorSession;
+      const out = await platform.supervisor.setGlobalAutonomyLevel(
+        Number(body.level),
+        session?.operatorId ?? 'operator'
+      );
+      res.json(out);
+    } catch (err) {
+      sendError(res, 400, 'AUTONOMY_LEVEL_ERROR', (err as Error).message);
+    }
+  });
+
+  router.put('/brain/autonomy/envelopes/:envelopeId', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const session = (req as any).operatorSession;
+      const env = await platform.supervisor.upsertAutonomyEnvelope(
+        req.params.envelopeId,
+        {
+          label: typeof body.label === 'string' ? body.label : req.params.envelopeId,
+          maxAutonomyLevel: Number(body.maxAutonomyLevel),
+          allowedDomains: Array.isArray(body.allowedDomains) ? (body.allowedDomains as any[]) : [],
+          allowedActionKinds: Array.isArray(body.allowedActionKinds) ? (body.allowedActionKinds as string[]) : [],
+          allowedTargetSystemIds: Array.isArray(body.allowedTargetSystemIds)
+            ? (body.allowedTargetSystemIds as string[])
+            : undefined,
+          allowedScopes: Array.isArray(body.allowedScopes) ? (body.allowedScopes as string[]) : [],
+          expiresAt: typeof body.expiresAt === 'string' ? body.expiresAt : null,
+          limits: body.limits && typeof body.limits === 'object' ? (body.limits as any) : undefined,
+        },
+        session?.operatorId ?? 'operator'
+      );
+      res.json(env);
+    } catch (err) {
+      sendError(res, 400, 'AUTONOMY_ENVELOPE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/brain/autonomy/envelopes/:envelopeId/revoke', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const session = (req as any).operatorSession;
+      const env = await platform.supervisor.revokeAutonomyEnvelope(
+        req.params.envelopeId,
+        session?.operatorId ?? 'operator',
+        typeof body.reason === 'string' ? body.reason : 'Revoked by operator'
+      );
+      res.json(env);
+    } catch (err) {
+      sendError(res, 400, 'AUTONOMY_REVOKE_ERROR', (err as Error).message);
+    }
+  });
+
   return { router, sessionGuard };
 }
 
