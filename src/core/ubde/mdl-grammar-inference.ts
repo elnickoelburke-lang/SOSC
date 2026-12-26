@@ -5,6 +5,8 @@ import { ChecksumValidator } from './integrity.js';
 const MDL_RUNS_NS = 'sosc_ubde_mdl_grammar_runs';
 const MAX_STORED_MDL_RUNS = 30;
 const MAX_ALIGNMENT_LENGTH = 512;
+const MAX_MDL_FRAMES = 128;
+const MAX_MDL_FRAME_BYTES = 4096;
 
 // ============================================================================
 // MINIMUM DESCRIPTION LENGTH (MDL) & FIELD-CLUSTERING BINARY GRAMMAR INFERENCE
@@ -211,7 +213,11 @@ function needlemanWunschAlign(ref: number[], target: number[]): { alignedRef: nu
  * Progressive star alignment across N frames using the median-length frame as anchor.
  * Returns a matrix of `N × W` where `-1` denotes a gap.
  */
-function alignCorpus(frames: Buffer[], maxLen: number): {
+function alignCorpus(
+  frames: Buffer[],
+  maxLen: number,
+  suffixAnchorLen = 0
+): {
   mode: 'fixed_length_direct' | 'needleman_wunsch_aligned';
   matrix: number[][];
 } {
@@ -223,6 +229,7 @@ function alignCorpus(frames: Buffer[], maxLen: number): {
     };
   }
 
+  const allWithinMaxLen = frames.every((f) => f.length <= maxLen);
   const truncated = frames.map((f) => Array.from(f.subarray(0, Math.min(f.length, maxLen)).values()));
 
   // Preserve fixed-offset framing headers (constant magic/type bytes + deterministic 1-byte length field)
@@ -243,7 +250,18 @@ function alignCorpus(frames: Buffer[], maxLen: number): {
     }
   }
 
-  const tails = truncated.map((a) => a.slice(headerAnchorLen));
+  // Anchor verified trailing checksum bytes outside the variable-length middle payload
+  // whenever all frames fit inside maxLen and leave at least 1 interior byte.
+  const effectiveSuffixAnchor =
+    allWithinMaxLen && suffixAnchorLen > 0 && minLen > headerAnchorLen + suffixAnchorLen
+      ? suffixAnchorLen
+      : 0;
+
+  const tails = truncated.map((a) =>
+    effectiveSuffixAnchor > 0
+      ? a.slice(headerAnchorLen, a.length - effectiveSuffixAnchor)
+      : a.slice(headerAnchorLen)
+  );
 
   // Pick the median-length tail as star alignment anchor
   const sortedIdx = tails
@@ -298,6 +316,10 @@ function alignCorpus(frames: Buffer[], maxLen: number): {
       if (slot < anchorLen) {
         row.push(perFrameAnchorCol[k][slot]);
       }
+    }
+    if (effectiveSuffixAnchor > 0) {
+      const suffixBytes = truncated[k].slice(truncated[k].length - effectiveSuffixAnchor);
+      for (const b of suffixBytes) row.push(b);
     }
     matrix.push(row);
   }
@@ -579,20 +601,54 @@ function scoreFieldSpan(
   };
 }
 
+function parseSampleFrame(sample: Buffer | string, index: number): Buffer {
+  if (Buffer.isBuffer(sample)) {
+    if (sample.length === 0) {
+      throw new Error(`MDL sample at index ${index} is empty.`);
+    }
+    if (sample.length > MAX_MDL_FRAME_BYTES) {
+      throw new Error(
+        `MDL sample at index ${index} (${sample.length} bytes) exceeds maximum frame limit of ${MAX_MDL_FRAME_BYTES} bytes.`
+      );
+    }
+    return sample;
+  }
+  if (typeof sample !== 'string') {
+    throw new Error(`MDL sample at index ${index} must be a Buffer or hexadecimal string.`);
+  }
+  const clean = sample.replace(/\s+/g, '');
+  if (clean.length === 0) {
+    throw new Error(`MDL hex sample at index ${index} is empty.`);
+  }
+  if (clean.length % 2 !== 0) {
+    throw new Error(
+      `Invalid hex sample at index ${index}: hexadecimal frame must have an even number of hex digits (got ${clean.length}).`
+    );
+  }
+  if (!/^[0-9a-fA-F]+$/.test(clean)) {
+    throw new Error(
+      `Invalid hex sample at index ${index}: contains non-hexadecimal characters.`
+    );
+  }
+  if (clean.length / 2 > MAX_MDL_FRAME_BYTES) {
+    throw new Error(
+      `MDL sample at index ${index} (${clean.length / 2} bytes) exceeds maximum frame limit of ${MAX_MDL_FRAME_BYTES} bytes.`
+    );
+  }
+  return Buffer.from(clean, 'hex');
+}
+
 function detectTrailingChecksum(
   frames: Buffer[],
-  alignedWidth: number,
   sameLength: boolean
 ): { length: number; algorithm: 'crc16_modbus' | 'crc16_ccitt' | 'sum8' | 'xor8' } | null {
-  if (frames.length < 2 || alignedWidth < 3) return null;
+  if (frames.length < 2) return null;
   if (frames.some((f) => f.length < 3)) return null;
 
-  // Test CRC-16 Modbus (2 trailing bytes, LE or BE)
+  // Test CRC-16 Modbus (little-endian per Modbus RTU) and CRC-16 CCITT (big-endian)
   if (frames.every((f) => f.length >= 4)) {
     const crc16ModbusLE = frames.every((f) => ChecksumValidator.verifyTrailingChecksum(f, 'crc16_modbus', 'LE').valid);
     if (crc16ModbusLE) return { length: 2, algorithm: 'crc16_modbus' };
-    const crc16ModbusBE = frames.every((f) => ChecksumValidator.verifyTrailingChecksum(f, 'crc16_modbus', 'BE').valid);
-    if (crc16ModbusBE) return { length: 2, algorithm: 'crc16_modbus' };
     const crc16CcittBE = frames.every((f) => ChecksumValidator.verifyTrailingChecksum(f, 'crc16_ccitt', 'BE').valid);
     if (crc16CcittBE) return { length: 2, algorithm: 'crc16_ccitt' };
   }
@@ -722,24 +778,35 @@ export class MdlBinaryGrammarInferenceEngine {
     options: MdlInferenceOptions = {}
   ): Promise<MdlGrammarInferenceReport> {
     const started = performance.now();
-    const frames = samples
-      .map((s) => (Buffer.isBuffer(s) ? s : Buffer.from(String(s).replace(/\s+/g, ''), 'hex')))
-      .filter((b) => b.length > 0);
-
-    if (frames.length < 2) {
+    if (!Array.isArray(samples) || samples.length < 2) {
       throw new Error('MDL Binary Grammar Inference requires at least 2 non-empty binary frames.');
     }
+    if (samples.length > MAX_MDL_FRAMES) {
+      throw new Error(
+        `MDL corpus size (${samples.length} frames) exceeds maximum limit of ${MAX_MDL_FRAMES} frames.`
+      );
+    }
+
+    const frames = samples.map((s, idx) => parseSampleFrame(s, idx));
 
     const maxAlignLen = Math.min(MAX_ALIGNMENT_LENGTH, Math.max(32, options.maxAlignmentLength ?? MAX_ALIGNMENT_LENGTH));
     const rawCorpusBits = frames.reduce((acc, f) => acc + f.length * 8, 0);
     const sameLength = frames.every((f) => f.length === frames[0].length);
 
-    const aligned = alignCorpus(frames, maxAlignLen);
+    // Detect trailing checksum BEFORE variable-length alignment so checksum bytes can be
+    // anchored gap-free at the right edge of every aligned row.
+    const trailingChecksum = detectTrailingChecksum(frames, sameLength);
+    const aligned = alignCorpus(frames, maxAlignLen, trailingChecksum?.length ?? 0);
     const width = aligned.matrix[0]?.length ?? 0;
     const profiles = profileColumns(aligned.matrix, frames);
 
-    const trailingChecksum = detectTrailingChecksum(frames, width, sameLength);
-    const bodyWidth = trailingChecksum ? Math.max(1, width - trailingChecksum.length) : width;
+    const canAnchorChecksum =
+      Boolean(trailingChecksum) &&
+      width >= 3 &&
+      frames.every((f) => f.length <= maxAlignLen) &&
+      width > trailingChecksum!.length;
+    const effectiveChecksum = canAnchorChecksum ? trailingChecksum : null;
+    const bodyWidth = effectiveChecksum ? Math.max(1, width - effectiveChecksum.length) : width;
 
     // Candidate 1: Raw unsegmented baseline (1 single variable field covering whole frame)
     const candRaw = buildCandidate(
@@ -837,12 +904,12 @@ export class MdlBinaryGrammarInferenceEngine {
 
     // Candidate 5: Length + checksum aware role-merged model
     const checksumSpans = buildRoleMergedSpans(bodyWidth);
-    if (trailingChecksum) {
+    if (effectiveChecksum) {
       checksumSpans.push({
         start: bodyWidth,
         end: width,
         forceRole: 'checksum_candidate',
-        checksumAlg: trailingChecksum.algorithm,
+        checksumAlg: effectiveChecksum.algorithm,
       });
     }
     const candChecksumAware = buildCandidate(
@@ -977,11 +1044,15 @@ export class MdlBinaryGrammarInferenceEngine {
     if (options.persist !== false) {
       const { residuals: _omit, ...summary } = report;
       this.history.push(summary);
+      const evicted: Array<Omit<MdlGrammarInferenceReport, 'residuals'>> = [];
       if (this.history.length > MAX_STORED_MDL_RUNS) {
-        this.history.splice(0, this.history.length - MAX_STORED_MDL_RUNS);
+        evicted.push(...this.history.splice(0, this.history.length - MAX_STORED_MDL_RUNS));
       }
       if (this.storage) {
         await this.storage.set(MDL_RUNS_NS, report.runId, summary);
+        for (const old of evicted) {
+          await this.storage.delete(MDL_RUNS_NS, old.runId);
+        }
       }
     }
 

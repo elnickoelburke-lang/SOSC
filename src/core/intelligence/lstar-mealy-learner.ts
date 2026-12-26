@@ -92,7 +92,7 @@ export interface LStarLearningReport {
   canBypassSecurityEngine: false;
   canBypassUral: false;
   provenance: 'inferred' | 'conformance_verified';
-  stoppedReason: 'converged' | 'budget_exhausted' | 'revoked' | 'max_states_reached' | 'aborted';
+  stoppedReason: 'converged' | 'budget_exhausted' | 'revoked' | 'max_states_reached' | 'aborted' | 'nondeterministic_sul';
   revocationReason?: string;
   alphabet: string[];
   hypothesis: MealyMachineModel;
@@ -403,7 +403,12 @@ export function buildReferenceMealyMachine(
 
 class LearningAbortSignal extends Error {
   constructor(
-    public readonly reason: 'budget_exhausted' | 'revoked' | 'max_states_reached' | 'aborted',
+    public readonly reason:
+      | 'budget_exhausted'
+      | 'revoked'
+      | 'max_states_reached'
+      | 'aborted'
+      | 'nondeterministic_sul',
     message: string
   ) {
     super(message);
@@ -568,15 +573,26 @@ export class ActiveAutomataLearner {
       for (const sym of word) {
         outputs.push(await sul.step(sym));
       }
-      queryCache.set(key, outputs);
 
-      // Populate prefix cache entries for free (deterministic Mealy property!)
-      for (let len = 1; len < word.length; len++) {
+      // Verify deterministic prefix consistency against all previously observed prefixes.
+      // Any divergence on an identical prefix proves the SUL is nondeterministic (or failed to reset).
+      for (let len = 1; len <= word.length; len++) {
         const pKey = wordKey(word.slice(0, len));
-        if (!queryCache.has(pKey)) {
+        const existingPrefix = queryCache.get(pKey);
+        if (existingPrefix) {
+          for (let i = 0; i < len; i++) {
+            if (existingPrefix[i] !== outputs[i]) {
+              throw new LearningAbortSignal(
+                'nondeterministic_sul',
+                `Nondeterministic SUL behavior detected on prefix [${word.slice(0, len).join(', ')}]: previously observed "${existingPrefix[i]}" at step ${i}, now observed "${outputs[i]}".`
+              );
+            }
+          }
+        } else if (len < word.length) {
           queryCache.set(pKey, outputs.slice(0, len));
         }
       }
+      queryCache.set(key, outputs);
       return outputs;
     };
 
@@ -643,7 +659,13 @@ export class ActiveAutomataLearner {
         const rep = stateAccess.get(stateName)!;
         for (const a of alphabet) {
           const nextSig = await getRowSignature([...rep, a]);
-          const toState = rowToState.get(nextSig) ?? states[0];
+          const toState = rowToState.get(nextSig);
+          if (!toState) {
+            throw new LearningAbortSignal(
+              'nondeterministic_sul',
+              `Observation table closure violated during hypothesis construction for (${stateName}, ${a}) — SUL behaved nondeterministically.`
+            );
+          }
           const output = await lastOutput(rep, [a]);
           transitions.push({
             fromState: stateName,
@@ -911,25 +933,73 @@ export class ActiveAutomataLearner {
       stoppedReason === 'converged' ? 'conformance_verified' : 'inferred';
 
     // RFC / vendor spec deviation detection (optional)
+    // MEDIUM-3: Map spec domain state names (e.g. IDLE, GREETED, AUTHED) onto
+    // learned canonical state names (q0, q1, q2...) via BFS from the initial state
+    // before evaluating expected outputs and target states.
     const rfcDeviations: string[] = [];
     if (input.expectedSpec && input.expectedSpec.length > 0) {
       const learnedByKey = new Map(
         latestHypothesis.transitions.map((t) => [`${t.fromState}\u0000${t.input}`, t])
       );
+      const learnedStatesSet = new Set(latestHypothesis.states);
+      const specToLearned = new Map<string, string>();
+      const rulesByFrom = new Map<string, LStarExpectedSpecRule[]>();
+
       for (const rule of input.expectedSpec) {
-        const tr = learnedByKey.get(`${rule.fromState}\u0000${rule.input}`);
+        const list = rulesByFrom.get(rule.fromState) ?? [];
+        list.push(rule);
+        rulesByFrom.set(rule.fromState, list);
+        if (learnedStatesSet.has(rule.fromState)) {
+          specToLearned.set(rule.fromState, rule.fromState);
+        }
+      }
+
+      const specInit = input.expectedSpec[0].fromState;
+      if (!specToLearned.has(specInit)) {
+        specToLearned.set(specInit, latestHypothesis.initialState);
+      }
+
+      const bfsQueue: string[] = Array.from(specToLearned.keys());
+      const visitedSpec = new Set<string>(bfsQueue);
+      while (bfsQueue.length > 0) {
+        const sState = bfsQueue.shift()!;
+        const lState = specToLearned.get(sState)!;
+        for (const rule of rulesByFrom.get(sState) ?? []) {
+          const tr = learnedByKey.get(`${lState}\u0000${rule.input}`);
+          if (tr && rule.expectedToState && !specToLearned.has(rule.expectedToState)) {
+            specToLearned.set(rule.expectedToState, tr.toState);
+            if (!visitedSpec.has(rule.expectedToState)) {
+              visitedSpec.add(rule.expectedToState);
+              bfsQueue.push(rule.expectedToState);
+            }
+          }
+        }
+      }
+
+      for (const rule of input.expectedSpec) {
+        const mappedFrom = specToLearned.get(rule.fromState);
+        if (!mappedFrom) {
+          rfcDeviations.push(
+            `Unmapped expected state "${rule.fromState}" for transition (${rule.fromState}, ${rule.input}) -> ${rule.expectedOutput}`
+          );
+          continue;
+        }
+        const tr = learnedByKey.get(`${mappedFrom}\u0000${rule.input}`);
         if (!tr) {
           rfcDeviations.push(
-            `Missing expected transition (${rule.fromState}, ${rule.input}) -> ${rule.expectedOutput}`
+            `Missing expected transition (${rule.fromState}[${mappedFrom}], ${rule.input}) -> ${rule.expectedOutput}`
           );
         } else if (tr.output !== rule.expectedOutput) {
           rfcDeviations.push(
-            `Output deviation at (${rule.fromState}, ${rule.input}): spec="${rule.expectedOutput}", learned="${tr.output}"`
+            `Output deviation at (${rule.fromState}[${mappedFrom}], ${rule.input}): spec="${rule.expectedOutput}", learned="${tr.output}"`
           );
-        } else if (rule.expectedToState && tr.toState !== rule.expectedToState) {
-          rfcDeviations.push(
-            `Target state deviation at (${rule.fromState}, ${rule.input}): spec="${rule.expectedToState}", learned="${tr.toState}"`
-          );
+        } else if (rule.expectedToState) {
+          const mappedTo = specToLearned.get(rule.expectedToState);
+          if (mappedTo && tr.toState !== mappedTo) {
+            rfcDeviations.push(
+              `Target state deviation at (${rule.fromState}[${mappedFrom}], ${rule.input}): spec="${rule.expectedToState}"[${mappedTo}], learned="${tr.toState}"`
+            );
+          }
         }
       }
     }
@@ -970,11 +1040,15 @@ export class ActiveAutomataLearner {
 
     if (input.persist !== false) {
       this.history.push(report);
+      const evicted: LStarLearningReport[] = [];
       if (this.history.length > MAX_STORED_LSTAR_RUNS) {
-        this.history.splice(0, this.history.length - MAX_STORED_LSTAR_RUNS);
+        evicted.push(...this.history.splice(0, this.history.length - MAX_STORED_LSTAR_RUNS));
       }
       if (this.storage) {
         await this.storage.set(LSTAR_RUNS_NS, runId, report);
+        for (const old of evicted) {
+          await this.storage.delete(LSTAR_RUNS_NS, old.runId);
+        }
       }
     }
 

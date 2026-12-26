@@ -244,11 +244,11 @@ const CURATED_RESEARCH_SEEDS: SeedInput[] = [
     existingSoSCOverlap: {
       overlappingSubsystems: ['src/core/intelligence/lstar-mealy-learner.ts', 'src/core/upf/', 'src/core/ubde/', 'src/core/udide/types.ts (ProtocolStateTransition)'],
       currentStatus: 'implemented_enhanceable',
-      gapSummary: 'ActiveAutomataLearner implements clean-room Angluin L* for deterministic Mealy machines with Rivest-Schapire counterexample processing, W-method conformance testing, UTKI ProtocolStateTransition export, destructive-symbol blocking, and mid-learning SecurityEngine revocation abort.',
+      gapSummary: 'ActiveAutomataLearner implements clean-room Angluin L* for deterministic Mealy machines with Rivest-Schapire counterexample processing, W-method conformance testing, nondeterminism detection, UTKI ProtocolStateTransition export, destructive-symbol blocking, and mid-learning SecurityEngine revocation abort. Sandbox-verified against deterministic reference SULs; live hardware endpoint validation remains pending.',
       targetIntegrationPoints: ['platform.automataLearner', 'platform.ubde.lab', 'platform.upf', 'platform.udide.knowledge', 'platform.knowledgeGraph'],
     },
     defaultLifecycleStatus: 'verified',
-    defaultReviewerNote: 'Implemented and verified via ActiveAutomataLearner (5-state & 12-state exact isomorphism, budget fail-safe, and SecurityEngine revocation abort).',
+    defaultReviewerNote: 'Sandbox-verified via ActiveAutomataLearner against deterministic 5-, 6-, and 12-state reference SULs (exact isomorphism, budget fail-safe, nondeterminism detection, and SecurityEngine revocation abort); live hardware validation remains pending.',
     implementationRequirements: {
       operationMode: 'integrated_required',
       computeRequirements: 'Low CPU/RAM in TypeScript for alphabets <= 32 symbols and <= 64 states; bounded query budget required.',

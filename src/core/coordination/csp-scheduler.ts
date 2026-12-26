@@ -4,6 +4,9 @@ import type { ResourceArbitrator } from '../udca/arbitrator.js';
 
 const CSP_RUNS_NS = 'sosc_csp_schedule_runs';
 const MAX_STORED_CSP_RUNS = 30;
+const MAX_CSP_TASKS = 64;
+const MAX_CSP_SOFT_CLAUSES = 128;
+const MAX_CSP_BUSY_WINDOWS = 256;
 
 // ============================================================================
 // CONSTRAINT SATISFACTION (CSP / WEIGHTED MAXSAT) MULTI-DEVICE SCHEDULE OPTIMIZER
@@ -123,6 +126,24 @@ interface NormalizedTask {
 
 function intervalsOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
   return aStart < bEnd && bStart < aEnd;
+}
+
+function mergeIntervals(
+  intervals: Array<{ start: number; end: number }>
+): Array<{ start: number; end: number }> {
+  if (intervals.length <= 1) return intervals;
+  const sorted = [...intervals].sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: Array<{ start: number; end: number }> = [{ ...sorted[0] }];
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = merged[merged.length - 1];
+    const curr = sorted[i];
+    if (curr.start <= prev.end) {
+      prev.end = Math.max(prev.end, curr.end);
+    } else {
+      merged.push({ ...curr });
+    }
+  }
+  return merged;
 }
 
 /**
@@ -407,16 +428,68 @@ export class CspResourceScheduleOptimizer {
     const maxWallClockMs = Math.max(2, Math.min(500, options.maxWallClockMs ?? 50));
     const maxSearchNodes = Math.max(1, Math.min(200_000, options.maxSearchNodes ?? 40_000));
     const makespanWeight = options.makespanWeight ?? 1;
+    if (typeof makespanWeight !== 'number' || !Number.isFinite(makespanWeight) || makespanWeight < 0) {
+      throw new Error('Invalid makespanWeight: must be a finite non-negative number.');
+    }
     const softClauses = input.softClauses ?? [];
+    if (!Array.isArray(softClauses)) {
+      throw new Error('softClauses must be an array when provided.');
+    }
+    if (softClauses.length > MAX_CSP_SOFT_CLAUSES) {
+      throw new Error(
+        `Soft clause count (${softClauses.length}) exceeds maximum limit of ${MAX_CSP_SOFT_CLAUSES}.`
+      );
+    }
+    for (const cl of softClauses) {
+      if (typeof cl.weight !== 'number' || !Number.isFinite(cl.weight) || cl.weight < 0) {
+        throw new Error(
+          `Invalid soft clause weight for "${cl.clauseId ?? 'unknown'}": weight must be a finite non-negative number.`
+        );
+      }
+      if (
+        cl.softDeadlineMs !== undefined &&
+        (typeof cl.softDeadlineMs !== 'number' || !Number.isFinite(cl.softDeadlineMs) || cl.softDeadlineMs < 0)
+      ) {
+        throw new Error(
+          `Invalid softDeadlineMs for soft clause "${cl.clauseId ?? 'unknown'}": must be a finite non-negative number.`
+        );
+      }
+    }
+
+    if (options.busyWindows && options.busyWindows.length > MAX_CSP_BUSY_WINDOWS) {
+      throw new Error(
+        `Busy window count (${options.busyWindows.length}) exceeds maximum limit of ${MAX_CSP_BUSY_WINDOWS}.`
+      );
+    }
+    for (const bw of options.busyWindows ?? []) {
+      if (
+        typeof bw.resourceKey !== 'string' ||
+        !bw.resourceKey.trim() ||
+        typeof bw.startMs !== 'number' ||
+        !Number.isFinite(bw.startMs) ||
+        bw.startMs < 0 ||
+        typeof bw.endMs !== 'number' ||
+        !Number.isFinite(bw.endMs) ||
+        bw.endMs < bw.startMs
+      ) {
+        throw new Error(
+          `Invalid busyWindow for resource "${String(bw?.resourceKey ?? '')}": startMs/endMs must be finite non-negative numbers with endMs >= startMs.`
+        );
+      }
+    }
 
     const saveAndReturn = async (res: CspScheduleResult): Promise<CspScheduleResult> => {
       if (options.persist !== false) {
         this.history.push(res);
+        const evicted: CspScheduleResult[] = [];
         if (this.history.length > MAX_STORED_CSP_RUNS) {
-          this.history.splice(0, this.history.length - MAX_STORED_CSP_RUNS);
+          evicted.push(...this.history.splice(0, this.history.length - MAX_STORED_CSP_RUNS));
         }
         if (this.storage) {
           await this.storage.set(CSP_RUNS_NS, res.runId, res);
+          for (const old of evicted) {
+            await this.storage.delete(CSP_RUNS_NS, old.runId);
+          }
         }
       }
       return res;
@@ -446,6 +519,55 @@ export class CspResourceScheduleOptimizer {
         searchNodesVisited: 0,
         solverDurationMs: Number((performance.now() - started).toFixed(3)),
       });
+    }
+
+    if (input.tasks.length > MAX_CSP_TASKS) {
+      throw new Error(
+        `Task count (${input.tasks.length}) exceeds maximum limit of ${MAX_CSP_TASKS} tasks.`
+      );
+    }
+
+    // Strict input validation for every task before normalization
+    const seenTaskIds = new Set<string>();
+    for (const raw of input.tasks) {
+      if (!raw || typeof raw.taskId !== 'string' || !raw.taskId.trim()) {
+        throw new Error('Every CSP task must provide a non-empty taskId.');
+      }
+      if (seenTaskIds.has(raw.taskId)) {
+        throw new Error(`Duplicate taskId "${raw.taskId}" in CSP task list.`);
+      }
+      seenTaskIds.add(raw.taskId);
+
+      if (typeof raw.durationMs !== 'number' || !Number.isFinite(raw.durationMs) || raw.durationMs <= 0) {
+        throw new Error(
+          `Invalid durationMs for task "${raw.taskId}": must be a finite positive number.`
+        );
+      }
+      if (
+        raw.earliestStartMs !== undefined &&
+        (typeof raw.earliestStartMs !== 'number' || !Number.isFinite(raw.earliestStartMs) || raw.earliestStartMs < 0)
+      ) {
+        throw new Error(
+          `Invalid earliestStartMs for task "${raw.taskId}": must be a finite non-negative number.`
+        );
+      }
+      if (
+        raw.deadlineMs !== undefined &&
+        (typeof raw.deadlineMs !== 'number' || !Number.isFinite(raw.deadlineMs) || raw.deadlineMs < 0)
+      ) {
+        throw new Error(
+          `Invalid deadlineMs for task "${raw.taskId}": must be a finite non-negative number.`
+        );
+      }
+      if (raw.nodeCost && typeof raw.nodeCost === 'object') {
+        for (const [nodeName, cost] of Object.entries(raw.nodeCost)) {
+          if (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0) {
+            throw new Error(
+              `Invalid nodeCost for task "${raw.taskId}" on node "${nodeName}": must be a finite non-negative number.`
+            );
+          }
+        }
+      }
     }
 
     // Collect busy windows (including live exclusive URAL leases if requested)
@@ -589,6 +711,34 @@ export class CspResourceScheduleOptimizer {
       });
     }
 
+    // Hard check 2b: Isolated task deadline infeasibility (works even when there are no precedence arcs)
+    for (const t of taskMap.values()) {
+      if (t.earliestStartMs > t.latestStartMs) {
+        return saveAndReturn({
+          runId,
+          executedAt: new Date().toISOString(),
+          advisoryOnly: true,
+          canBypassSecurityEngine: false,
+          canBypassUral: false,
+          requiresRuntimeUralLeases: true,
+          satisfiable: false,
+          optimalProven: true,
+          timedOut: false,
+          fallbackUsed: false,
+          schedule: [],
+          unsatKind: 'deadline_infeasible',
+          unsatCore: [
+            `Task "${t.taskId}" is individually deadline-infeasible: earliestStartMs (${t.earliestStartMs}ms) + durationMs (${t.durationMs}ms) exceeds deadlineMs (${t.deadlineMs}ms).`,
+          ],
+          violatedSoftClauses: [],
+          softPenaltyTotal: 0,
+          ac3Propagations: 0,
+          searchNodesVisited: 0,
+          solverDurationMs: Number((performance.now() - started).toFixed(3)),
+        });
+      }
+    }
+
     // Hard check 3: AC-3 Arc Consistency bound propagation across precedence arcs
     let ac3Propagations = 0;
     const arcQueue: Array<[string, string]> = [];
@@ -646,6 +796,8 @@ export class CspResourceScheduleOptimizer {
     }
 
     // Hard check 4: Single-resource cumulative capacity UNSAT check (Energetic Reasoning)
+    // Merge overlapping busy windows per resource before summing blocked capacity so
+    // overlapping windows are never double-counted.
     const tasksByResource = new Map<string, NormalizedTask[]>();
     for (const t of taskMap.values()) {
       for (const r of t.requiredResources) {
@@ -659,12 +811,15 @@ export class CspResourceScheduleOptimizer {
       const minEarliest = resTasks.reduce((m, t) => Math.min(m, t.earliestStartMs), Number.POSITIVE_INFINITY);
       const maxDeadline = resTasks.reduce((m, t) => Math.max(m, t.deadlineMs), 0);
       const requiredWork = resTasks.reduce((s, t) => s + t.durationMs, 0);
-      const busyOverlap = busyWindows
+      const clippedBusy = busyWindows
         .filter((bw) => bw.resourceKey === resKey)
-        .reduce((s, bw) => {
-          const ov = Math.max(0, Math.min(bw.endMs, maxDeadline) - Math.max(bw.startMs, minEarliest));
-          return s + ov;
-        }, 0);
+        .map((bw) => ({
+          start: Math.max(bw.startMs, minEarliest),
+          end: Math.min(bw.endMs, maxDeadline),
+        }))
+        .filter((iv) => iv.end > iv.start);
+      const mergedBusy = mergeIntervals(clippedBusy);
+      const busyOverlap = mergedBusy.reduce((s, iv) => s + (iv.end - iv.start), 0);
       if (requiredWork + busyOverlap > maxDeadline - minEarliest) {
         return saveAndReturn({
           runId,
@@ -842,9 +997,16 @@ export class CspResourceScheduleOptimizer {
 
     backtrack(0, 0);
 
-    // Handle timeout with safe fallback if no incumbent was found yet
+    // HIGH-5 Soundness Guarantee: ONLY accept the greedy fallback on timeout when it
+    // genuinely satisfies EVERY hard constraint (`priorityGreedy.feasible === true`).
+    // Never return `satisfiable: true` for a deadline-violating fallback schedule!
     let fallbackUsed = false;
-    if (!bestAssignments && timedOut && priorityGreedy.schedule.length === taskList.length) {
+    if (
+      !bestAssignments &&
+      timedOut &&
+      priorityGreedy.feasible &&
+      priorityGreedy.schedule.length === taskList.length
+    ) {
       fallbackUsed = true;
       const gMap = new Map(priorityGreedy.schedule.map((s) => [s.taskId, s]));
       const softEval = evaluateSoftClauses(gMap, softClauses, false);
@@ -871,7 +1033,9 @@ export class CspResourceScheduleOptimizer {
         schedule: [],
         unsatKind: 'no_valid_assignment',
         unsatCore: [
-          'No conflict-free assignment satisfies all simultaneous resource exclusivity, dependency, and deadline constraints.',
+          timedOut
+            ? 'Solver budget exhausted before finding any feasible assignment satisfying all hard constraints.'
+            : 'No conflict-free assignment satisfies all simultaneous resource exclusivity, dependency, and deadline constraints.',
         ],
         violatedSoftClauses: [],
         softPenaltyTotal: 0,

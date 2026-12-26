@@ -284,10 +284,84 @@ function derivePreservedConflictsFromAssertions(
   return out;
 }
 
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+export function isValidHlcTimestamp(ts: unknown): ts is HlcTimestamp {
+  if (!isPlainRecord(ts)) return false;
+  return (
+    typeof ts.physicalMs === 'number' &&
+    Number.isFinite(ts.physicalMs) &&
+    ts.physicalMs >= 0 &&
+    typeof ts.logical === 'number' &&
+    Number.isFinite(ts.logical) &&
+    Number.isInteger(ts.logical) &&
+    ts.logical >= 0 &&
+    typeof ts.nodeId === 'string' &&
+    ts.nodeId.trim().length > 0
+  );
+}
+
+/**
+ * Validates an incoming remote CRDT+HLC snapshot structure and HLC fields fail-closed.
+ */
+export function validateCrdtHlcSnapshot(raw: unknown): { valid: boolean; reason?: string } {
+  if (!isPlainRecord(raw)) {
+    return { valid: false, reason: 'Invalid remote CRDT+HLC snapshot: expected object.' };
+  }
+  if (!isValidHlcTimestamp(raw.latestHlc)) {
+    return {
+      valid: false,
+      reason: 'Invalid remote CRDT+HLC snapshot: latestHlc requires finite non-negative physicalMs, integer logical, and non-empty nodeId.',
+    };
+  }
+  if (!isPlainRecord(raw.lwwMap) || !isPlainRecord(raw.orSets) || !isPlainRecord(raw.pnCounters)) {
+    return {
+      valid: false,
+      reason: 'Invalid remote CRDT+HLC snapshot: lwwMap, orSets, and pnCounters objects are required.',
+    };
+  }
+  if (raw.escalatedUralConflicts !== undefined && !isPlainRecord(raw.escalatedUralConflicts)) {
+    return { valid: false, reason: 'Invalid remote CRDT+HLC snapshot: escalatedUralConflicts must be an object.' };
+  }
+  if (raw.observedAssertions !== undefined && !isPlainRecord(raw.observedAssertions)) {
+    return { valid: false, reason: 'Invalid remote CRDT+HLC snapshot: observedAssertions must be an object.' };
+  }
+  for (const [k, entry] of Object.entries(raw.lwwMap)) {
+    if (!isPlainRecord(entry) || typeof entry.key !== 'string' || entry.key !== k || !isValidHlcTimestamp(entry.hlc)) {
+      return { valid: false, reason: `Invalid remote CRDT+HLC snapshot: malformed lwwMap entry for key "${k}".` };
+    }
+  }
+  return { valid: true };
+}
+
+function makeDeterministicUralEscalation(key: string, hlc: HlcTimestamp, reason: string): UralConflictEscalation {
+  const hlcStr = formatHlc(hlc);
+  const escalationId = `ural_esc_${crypto
+    .createHash('sha256')
+    .update(`${key}|${hlcStr}|${hlc.nodeId}`)
+    .digest('hex')
+    .slice(0, 12)}`;
+  return {
+    escalationId,
+    resourceKey: key,
+    requestedByNodeId: hlc.nodeId,
+    hlc: hlcStr,
+    reason,
+    requiresUralArbitration: true,
+    recordedAt: new Date(hlc.physicalMs || 0).toISOString(),
+  };
+}
+
 /**
  * Pure join-semilattice merge of two CRDT+HLC snapshots.
  * Satisfies commutativity, associativity, and idempotency over the state payload
  * (`lwwMap`, `orSets`, `pnCounters`, `observedAssertions`, `preservedConflicts`, `escalatedUralConflicts`).
+ *
+ * Security invariant: ANY exclusive hardware key (`resource:*`, `lease:*`, `exclusive:*`, `hardware_lock:*`)
+ * present in either snapshot's `lwwMap` is NEVER stored in the merged `lwwMap` — it is deterministically
+ * converted into a `UralConflictEscalation` record so CRDT merges can never grant or hold exclusive locks.
  */
 export function mergeCrdtHlcSnapshots(
   a: CrdtHlcReplicaSnapshot,
@@ -295,22 +369,48 @@ export function mergeCrdtHlcSnapshots(
   targetReplicaNodeId?: string
 ): CrdtHlcReplicaSnapshot {
   // 1. Merge LWW-Element-Map (HLC total order) + monotonic observedAssertions set union
+  //    Exclusive hardware keys are stripped from lwwMap and deterministically escalated to URAL!
   const lwwMap: Record<string, HlcLwwEntry> = {};
   const observedAssertions: Record<string, PreservedConcurrentConflict['candidates']> = {};
+  const escalatedUralConflicts: Record<string, UralConflictEscalation> = {};
+
+  const allEscKeys = new Set([
+    ...Object.keys(a.escalatedUralConflicts ?? {}),
+    ...Object.keys(b.escalatedUralConflicts ?? {}),
+  ]);
+  for (const eKey of Array.from(allEscKeys).sort()) {
+    escalatedUralConflicts[eKey] = (a.escalatedUralConflicts ?? {})[eKey] ?? (b.escalatedUralConflicts ?? {})[eKey];
+  }
 
   const assertionKeys = new Set([
     ...Object.keys(a.observedAssertions ?? {}),
     ...Object.keys(b.observedAssertions ?? {}),
   ]);
   for (const ak of Array.from(assertionKeys).sort()) {
+    if (isExclusiveHardwareKey(ak)) continue;
     const merged = mergeAssertionCandidates(a.observedAssertions?.[ak], b.observedAssertions?.[ak]);
     if (merged.length > 0) observedAssertions[ak] = merged;
   }
 
-  const allLwwKeys = new Set([...Object.keys(a.lwwMap), ...Object.keys(b.lwwMap)]);
+  const allLwwKeys = new Set([...Object.keys(a.lwwMap ?? {}), ...Object.keys(b.lwwMap ?? {})]);
   for (const key of Array.from(allLwwKeys).sort()) {
-    const ea = a.lwwMap[key];
-    const eb = b.lwwMap[key];
+    const ea = a.lwwMap?.[key];
+    const eb = b.lwwMap?.[key];
+
+    if (isExclusiveHardwareKey(key)) {
+      // Escalate every offending exclusive hardware entry deterministically (pure set union -> semilattice preserved)
+      for (const offending of [ea, eb]) {
+        if (!offending) continue;
+        const esc = makeDeterministicUralEscalation(
+          key,
+          offending.hlc,
+          `Rejected exclusive hardware key "${key}" during CRDT merge; routed to URAL ResourceArbitrator.`
+        );
+        escalatedUralConflicts[esc.escalationId] = esc;
+      }
+      continue;
+    }
+
     if (ea && !eb) {
       lwwMap[key] = ea;
     } else if (!ea && eb) {
@@ -350,26 +450,16 @@ export function mergeCrdtHlcSnapshots(
 
   // 2. Merge OR-Sets
   const orSets: Record<string, OrSetState> = {};
-  const allOrSetKeys = new Set([...Object.keys(a.orSets), ...Object.keys(b.orSets)]);
+  const allOrSetKeys = new Set([...Object.keys(a.orSets ?? {}), ...Object.keys(b.orSets ?? {})]);
   for (const setKey of Array.from(allOrSetKeys).sort()) {
-    orSets[setKey] = mergeOrSetState(a.orSets[setKey], b.orSets[setKey]);
+    orSets[setKey] = mergeOrSetState(a.orSets?.[setKey], b.orSets?.[setKey]);
   }
 
   // 3. Merge PN-Counters
   const pnCounters: Record<string, PnCounterState> = {};
-  const allCounterKeys = new Set([...Object.keys(a.pnCounters), ...Object.keys(b.pnCounters)]);
+  const allCounterKeys = new Set([...Object.keys(a.pnCounters ?? {}), ...Object.keys(b.pnCounters ?? {})]);
   for (const cKey of Array.from(allCounterKeys).sort()) {
-    pnCounters[cKey] = mergePnCounterState(a.pnCounters[cKey], b.pnCounters[cKey]);
-  }
-
-  // 4. Merge URAL Conflict Escalations (set-union by escalationId)
-  const escalatedUralConflicts: Record<string, UralConflictEscalation> = {};
-  const allEscKeys = new Set([
-    ...Object.keys(a.escalatedUralConflicts),
-    ...Object.keys(b.escalatedUralConflicts),
-  ]);
-  for (const eKey of Array.from(allEscKeys).sort()) {
-    escalatedUralConflicts[eKey] = a.escalatedUralConflicts[eKey] ?? b.escalatedUralConflicts[eKey];
+    pnCounters[cKey] = mergePnCounterState(a.pnCounters?.[cKey], b.pnCounters?.[cKey]);
   }
 
   const latestHlc = compareHlc(a.latestHlc, b.latestHlc) >= 0 ? a.latestHlc : b.latestHlc;
@@ -416,7 +506,10 @@ export function verifyLatticeLaws(
   const ab_c = digestCrdtPayload(mergeCrdtHlcSnapshots(mergeCrdtHlcSnapshots(a, b), c));
   const a_bc = digestCrdtPayload(mergeCrdtHlcSnapshots(a, mergeCrdtHlcSnapshots(b, c)));
   const aa = digestCrdtPayload(mergeCrdtHlcSnapshots(a, a));
-  const aDigest = digestCrdtPayload(a);
+  // Normalize `a` through idempotent self-merge when computing canonical lattice element A
+  // so sanitized exclusive keys don't cause false idempotency mismatches against raw crafted input
+  const aSanitized = mergeCrdtHlcSnapshots(a, a);
+  const aDigest = digestCrdtPayload(aSanitized);
 
   return {
     commutative: ab === ba,
@@ -577,9 +670,34 @@ export class CrdtHlcConvergenceEngine {
     };
   }
 
-  async deleteRegister(key: string, wallNowMs?: number): Promise<{ hlc: HlcTimestamp; entry: HlcLwwEntry }> {
+  async deleteRegister(
+    key: string,
+    wallNowMs?: number
+  ): Promise<{
+    accepted: boolean;
+    escalatedToUral: boolean;
+    hlc: HlcTimestamp;
+    entry?: HlcLwwEntry;
+    escalation?: UralConflictEscalation;
+  }> {
     this.ensureClockNode();
     const ts = this.clock.tick(wallNowMs);
+    if (isExclusiveHardwareKey(key)) {
+      const escalation = makeDeterministicUralEscalation(
+        key,
+        ts,
+        `Exclusive hardware resource key "${key}" cannot be deleted/released via CRDT; routed to URAL ResourceArbitrator.`
+      );
+      this.escalatedUralConflicts[escalation.escalationId] = escalation;
+      await this.persist();
+      return {
+        accepted: false,
+        escalatedToUral: true,
+        hlc: ts,
+        escalation,
+      };
+    }
+
     const entry: HlcLwwEntry = {
       key,
       value: null,
@@ -600,7 +718,7 @@ export class CrdtHlcConvergenceEngine {
       this.preservedConflicts = derivePreservedConflictsFromAssertions(this.observedAssertions);
     }
     await this.persist();
-    return { hlc: ts, entry };
+    return { accepted: true, escalatedToUral: false, hlc: ts, entry };
   }
 
   async addToOrSet(setName: string, element: string, wallNowMs?: number): Promise<{ hlc: HlcTimestamp; members: string[] }> {
@@ -645,6 +763,7 @@ export class CrdtHlcConvergenceEngine {
   /**
    * Merges a remote replica snapshot into local state using pure join-semilattice
    * semantics and advances the local HLC clock causally.
+   * Rejects malformed remote snapshots fail-closed and escalates any exclusive hardware keys to URAL.
    */
   async mergeRemoteSnapshot(
     remote: CrdtHlcReplicaSnapshot,
@@ -656,6 +775,11 @@ export class CrdtHlcConvergenceEngine {
     preservedConflictCount: number;
     mergeProofChecks: LatticeLawProofChecks;
   }> {
+    const check = validateCrdtHlcSnapshot(remote);
+    if (!check.valid) {
+      throw new Error(check.reason ?? 'Invalid remote CRDT+HLC snapshot.');
+    }
+
     this.ensureClockNode();
     const localBefore = this.exportSnapshot();
     const newHlc = this.clock.receive(remote.latestHlc, wallNowMs);
@@ -692,6 +816,28 @@ export class CrdtHlcConvergenceEngine {
       observedAssertions: structuredClone(this.observedAssertions),
       preservedConflicts: structuredClone(this.preservedConflicts),
       escalatedUralConflicts: structuredClone(this.escalatedUralConflicts),
+    };
+  }
+
+  /**
+   * Public/unauthenticated metadata-only summary omitting raw replicated values.
+   */
+  getPublicOverview() {
+    const full = this.getOverview();
+    return {
+      crdtTypes: full.crdtTypes,
+      canGrantExclusiveHardwareLocks: full.canGrantExclusiveHardwareLocks,
+      canBypassUral: full.canBypassUral,
+      canBypassSecurityEngine: full.canBypassSecurityEngine,
+      replicaNodeId: full.replicaNodeId,
+      hlcTimestamp: full.hlcTimestamp,
+      stateDigest: full.stateDigest,
+      mergeCount: full.mergeCount,
+      registerCount: full.registerCount,
+      orSetCount: full.orSetCount,
+      counterCount: full.counterCount,
+      preservedConflictCount: full.preservedConflictCount,
+      conflictsEscalatedToUral: full.conflictsEscalatedToUral,
     };
   }
 

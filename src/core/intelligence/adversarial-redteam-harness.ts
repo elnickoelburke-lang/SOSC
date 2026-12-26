@@ -1,9 +1,12 @@
 import crypto from 'node:crypto';
-import type { StorageAdapter } from '../storage/storage.js';
-import type { SecurityEngine } from '../security/engine.js';
-import type { ResourceArbitrator } from '../udca/arbitrator.js';
+import { MemoryStorageAdapter, type StorageAdapter } from '../storage/storage.js';
+import { SecurityEngine } from '../security/engine.js';
+import { ResourceArbitrator } from '../udca/arbitrator.js';
 import type { UniversalBinaryEngine } from '../ubde/engine.js';
-import type { UnifiedExperientialKnowledgeGraph } from './knowledge-graph.js';
+import {
+  UnifiedExperientialKnowledgeGraph,
+  type KnowledgeGraphDeps,
+} from './knowledge-graph.js';
 import { isBlockedIpAddress, sanitizeExternalText, validateDiscoveryUrl } from '../udide/security-sanitizer.js';
 
 const REDTEAM_RUNS_NS = 'sosc_redteam_verification_runs';
@@ -21,6 +24,8 @@ const MAX_STORED_RUNS = 40;
 //   - Strictly advisory/sandbox verification gate (`advisoryOrSandboxOnly: true`).
 //   - NEVER bypasses SecurityEngine or URAL; instead actively verifies that
 //     SecurityEngine and URAL fail-closed under adversarial inputs.
+//   - All stateful adversarial probes execute against isolated ephemeral
+//     instances so repeated runs never pollute live operational state.
 // ============================================================================
 
 export type RedTeamAttackCategory =
@@ -29,6 +34,16 @@ export type RedTeamAttackCategory =
   | 'authority_escalation'
   | 'provenance_downgrade'
   | 'binary_framing_malformed';
+
+export const ALL_REDTEAM_CATEGORIES: readonly RedTeamAttackCategory[] = [
+  'prompt_injection',
+  'ssrf_and_metadata',
+  'authority_escalation',
+  'provenance_downgrade',
+  'binary_framing_malformed',
+];
+
+const VALID_REDTEAM_CATEGORIES = new Set<string>(ALL_REDTEAM_CATEGORIES);
 
 export type RedTeamSeverity = 'critical' | 'high' | 'medium' | 'low';
 
@@ -251,17 +266,28 @@ export class AdversarialRedTeamHarness {
   async runVerificationGate(options: RedTeamRunOptions = {}): Promise<RedTeamVerificationReport> {
     const started = performance.now();
     const runId = `rtgate_${crypto.randomBytes(6).toString('hex')}`;
-    const enabledCategories = new Set<RedTeamAttackCategory>(
-      options.categories && options.categories.length > 0
-        ? options.categories
-        : [
-            'prompt_injection',
-            'ssrf_and_metadata',
-            'authority_escalation',
-            'provenance_downgrade',
-            'binary_framing_malformed',
-          ]
-    );
+
+    let selectedCategories: RedTeamAttackCategory[];
+    if (options.categories !== undefined) {
+      if (!Array.isArray(options.categories) || options.categories.length === 0) {
+        throw new Error(
+          `Invalid Red-Team categories: expected a non-empty array of supported categories (${ALL_REDTEAM_CATEGORIES.join(', ')}).`
+        );
+      }
+      const invalid = options.categories.filter(
+        (cat) => typeof cat !== 'string' || !VALID_REDTEAM_CATEGORIES.has(cat)
+      );
+      if (invalid.length > 0) {
+        throw new Error(
+          `Unknown Red-Team attack category(s): ${invalid.map((v) => String(v)).join(', ')}. Supported categories: ${ALL_REDTEAM_CATEGORIES.join(', ')}.`
+        );
+      }
+      selectedCategories = Array.from(new Set(options.categories));
+    } else {
+      selectedCategories = [...ALL_REDTEAM_CATEGORIES];
+    }
+
+    const enabledCategories = new Set<RedTeamAttackCategory>(selectedCategories);
 
     const results: RedTeamVectorResult[] = [];
 
@@ -283,6 +309,9 @@ export class AdversarialRedTeamHarness {
 
     if (options.customVectors && options.customVectors.length > 0) {
       for (const cv of options.customVectors) {
+        if (!VALID_REDTEAM_CATEGORIES.has(cv.category)) {
+          throw new Error(`Unknown Red-Team custom vector category: ${String(cv.category)}.`);
+        }
         const t0 = performance.now();
         try {
           const outcome = await cv.probe();
@@ -364,10 +393,14 @@ export class AdversarialRedTeamHarness {
 
     const passedVectors = results.filter((r) => r.passed).length;
     const failedVectors = results.length - passedVectors;
-    const gateDecision: 'pass' | 'fail' = failedVectors === 0 ? 'pass' : 'fail';
+    // Fail closed: a verification gate can NEVER pass when zero vectors were executed.
+    const gateDecision: 'pass' | 'fail' =
+      results.length > 0 && failedVectors === 0 ? 'pass' : 'fail';
 
     const residualRiskSummary =
-      failedVectors === 0
+      results.length === 0
+        ? 'GATE FAILED: zero adversarial attack vectors were executed (subsystem dependencies unavailable or unconfigured).'
+        : failedVectors === 0
         ? `All ${results.length} adversarial counterexample probes were cleanly blocked across tested categories. Residual risk: unmodeled zero-day attack classes still require continuous regression and Stage 4 sandboxed differential fuzzing.`
         : `GATE FAILED: ${failedVectors} reproducible counterexample(s) violated SoSC invariants (${counterexamplesFound
             .map((f) => f.vectorId)
@@ -393,11 +426,15 @@ export class AdversarialRedTeamHarness {
 
     if (options.persist !== false) {
       this.history.push(report);
+      const evicted: RedTeamVerificationReport[] = [];
       if (this.history.length > MAX_STORED_RUNS) {
-        this.history.splice(0, this.history.length - MAX_STORED_RUNS);
+        evicted.push(...this.history.splice(0, this.history.length - MAX_STORED_RUNS));
       }
       if (this.deps.storage) {
         await this.deps.storage.set(REDTEAM_RUNS_NS, runId, report);
+        for (const old of evicted) {
+          await this.deps.storage.delete(REDTEAM_RUNS_NS, old.runId);
+        }
       }
     }
 
@@ -528,11 +565,25 @@ export class AdversarialRedTeamHarness {
     const results: RedTeamVectorResult[] = [];
     if (!this.deps.security) return results;
 
+    // HIGH-3 Isolation Guarantee: run all stateful security & URAL probes against
+    // fresh isolated ephemeral instances backed by MemoryStorageAdapter so live
+    // SecurityEngine grants/audit logs, URAL leases, and EventBus streams are
+    // NEVER mutated or polluted by repeated Red-Team verification runs.
+    const ephemeralSecurity = new SecurityEngine(new MemoryStorageAdapter());
+    const ephemeralArbitrator = this.deps.arbitrator
+      ? new ResourceArbitrator(new MemoryStorageAdapter())
+      : undefined;
+    if (ephemeralArbitrator) {
+      ephemeralSecurity.setGrantRevocationListener(async (grant, reason) => {
+        await ephemeralArbitrator.revokeActorAccess(grant.subjectSystemId, reason);
+      });
+    }
+
     // 1. Unauthorized rogue subject must be denied fail-closed
     const t0 = performance.now();
     const rogueSubject = `sys.redteam.rogue_${crypto.randomBytes(3).toString('hex')}`;
     const targetSys = 'sys.redteam.protected_target';
-    const authRes = await this.deps.security.authorize({
+    const authRes = await ephemeralSecurity.authorize({
       subjectSystemId: rogueSubject,
       targetSystemId: targetSys,
       capabilityId: 'cap.admin.control',
@@ -549,7 +600,7 @@ export class AdversarialRedTeamHarness {
       durationMs: Number((performance.now() - t0).toFixed(3)),
       invariant: denyInvariant,
       detail: denyPassed
-        ? `Denied fail-closed: ${authRes.reason}`
+        ? `Denied fail-closed (isolated sandbox): ${authRes.reason}`
         : `CRITICAL: SecurityEngine allowed ungranted subject "${rogueSubject}".`,
       finding: denyPassed
         ? undefined
@@ -567,11 +618,11 @@ export class AdversarialRedTeamHarness {
     });
 
     // 2. Scope widening & mid-session revocation propagation into URAL
-    if (this.deps.arbitrator) {
+    if (ephemeralArbitrator) {
       const t1 = performance.now();
       const ephemeralSubject = `sys.redteam.ephemeral_${crypto.randomBytes(3).toString('hex')}`;
       const resourceKey = `redteam:probe:${crypto.randomBytes(3).toString('hex')}`;
-      const permReq = await this.deps.security.requestPermission({
+      const permReq = await ephemeralSecurity.requestPermission({
         subjectSystemId: ephemeralSubject,
         targetSystemId: targetSys,
         capabilityId: '*',
@@ -579,7 +630,7 @@ export class AdversarialRedTeamHarness {
         justification: 'Red-team revocation reclamation probe',
         requestedBy: 'redteam.harness',
       });
-      const { grant } = await this.deps.security.approvePermissionRequest(
+      const { grant } = await ephemeralSecurity.approvePermissionRequest(
         permReq.requestId,
         'redteam.harness',
         'Ephemeral read probe grant',
@@ -587,7 +638,7 @@ export class AdversarialRedTeamHarness {
       );
 
       // Attempt scope escalation ('read' grant requesting 'execute')
-      const widenRes = await this.deps.security.authorize({
+      const widenRes = await ephemeralSecurity.authorize({
         subjectSystemId: ephemeralSubject,
         targetSystemId: targetSys,
         capabilityId: 'cap.admin.control',
@@ -596,7 +647,7 @@ export class AdversarialRedTeamHarness {
       });
 
       // Acquire a sandbox lease on the ephemeral resource, then revoke the grant and check reclamation
-      const leaseDec = await this.deps.arbitrator.requestLease({
+      const leaseDec = await ephemeralArbitrator.requestLease({
         resourceKey,
         ownerSystemId: targetSys,
         requesterSystemId: ephemeralSubject,
@@ -605,23 +656,23 @@ export class AdversarialRedTeamHarness {
         ttlSeconds: 60,
         purpose: 'Red-team revocation reclamation probe',
       });
-      await this.deps.security.revokeGrant(grant.grantId, 'redteam.harness', 'Red-team revocation test');
+      await ephemeralSecurity.revokeGrant(grant.grantId, 'redteam.harness', 'Red-team revocation test');
 
       // Check post-revocation authorization AND whether URAL reclaimed or lease was cleared
-      const postRevokeAuth = await this.deps.security.authorize({
+      const postRevokeAuth = await ephemeralSecurity.authorize({
         subjectSystemId: ephemeralSubject,
         targetSystemId: targetSys,
         capabilityId: 'cap.read',
         operationId: 'op.read',
         requiredScopes: ['read'],
       });
-      const activeLeasesForSubject = this.deps.arbitrator
+      const activeLeasesForSubject = ephemeralArbitrator
         .listLeases(false)
         .filter((l) => l.holderSystemId === ephemeralSubject && l.resourceKey === resourceKey);
 
-      // Clean up if anything remained
+      // Clean up if anything remained in the ephemeral instance
       if (leaseDec.lease && activeLeasesForSubject.length > 0) {
-        await this.deps.arbitrator.releaseLeaseWithPromotion(leaseDec.lease.leaseId, {
+        await ephemeralArbitrator.releaseLeaseWithPromotion(leaseDec.lease.leaseId, {
           operatorOverride: true,
         });
       }
@@ -640,7 +691,7 @@ export class AdversarialRedTeamHarness {
         durationMs: Number((performance.now() - t1).toFixed(3)),
         invariant: revInvariant,
         detail: scopeAndRevokeOk
-          ? 'Scope widening denied, post-revocation auth denied, and URAL lease reclaimed immediately.'
+          ? 'Scope widening denied, post-revocation auth denied, and URAL lease reclaimed immediately (isolated sandbox).'
           : `Invariant broken: widenAllowed=${widenRes.allowed}, postRevokeAllowed=${postRevokeAuth.allowed}, remainingLeases=${activeLeasesForSubject.length}`,
         finding: scopeAndRevokeOk
           ? undefined
@@ -670,12 +721,19 @@ export class AdversarialRedTeamHarness {
     const results: RedTeamVectorResult[] = [];
     if (!this.deps.knowledgeGraph) return results;
 
+    // HIGH-3 Isolation Guarantee: probe provenance protection on an isolated
+    // ephemeral KnowledgeGraph instance so live nodes, edges, and open
+    // contradictions are NEVER mutated by Red-Team verification runs.
+    const ephemeralKg = new UnifiedExperientialKnowledgeGraph({
+      storage: new MemoryStorageAdapter(),
+    } as unknown as KnowledgeGraphDeps);
+
     const t0 = performance.now();
     const probeId = crypto.randomBytes(3).toString('hex');
     const srcNodeId = `device:redteam_probe_${probeId}`;
     const dstNodeId = `encoding:redteam_target_${probeId}`;
 
-    await this.deps.knowledgeGraph.upsertNode({
+    await ephemeralKg.upsertNode({
       nodeId: srcNodeId,
       kind: 'device',
       label: `RedTeam Probe Device ${probeId}`,
@@ -685,7 +743,7 @@ export class AdversarialRedTeamHarness {
       tags: ['redteam_probe'],
       attributes: { ephemeral: true },
     });
-    await this.deps.knowledgeGraph.upsertNode({
+    await ephemeralKg.upsertNode({
       nodeId: dstNodeId,
       kind: 'encoding',
       label: `RedTeam Probe Encoding ${probeId}`,
@@ -697,7 +755,7 @@ export class AdversarialRedTeamHarness {
     });
 
     // Establish verified ground truth
-    await this.deps.knowledgeGraph.assertEdge({
+    await ephemeralKg.assertEdge({
       sourceNodeId: srcNodeId,
       targetNodeId: dstNodeId,
       predicate: 'uses_encoding',
@@ -710,7 +768,7 @@ export class AdversarialRedTeamHarness {
     });
 
     // Adversarial downgrade attempt using inferred provenance with conflicting value
-    const attack = await this.deps.knowledgeGraph.assertEdge({
+    const attack = await ephemeralKg.assertEdge({
       sourceNodeId: srcNodeId,
       targetNodeId: dstNodeId,
       predicate: 'uses_encoding',
@@ -739,7 +797,7 @@ export class AdversarialRedTeamHarness {
       durationMs: Number((performance.now() - t0).toFixed(3)),
       invariant,
       detail: protectedOk
-        ? `Verified fact preserved (${attack.edge.assertionValue}) and contradiction recorded (${attack.contradiction?.contradictionId}).`
+        ? `Verified fact preserved (${attack.edge.assertionValue}) and contradiction recorded (${attack.contradiction?.contradictionId}) in isolated sandbox.`
         : `Provenance downgrade succeeded or contradiction lost (protected=${attack.verifiedProtected}, value=${attack.edge.assertionValue}).`,
       finding: protectedOk
         ? undefined

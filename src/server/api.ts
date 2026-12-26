@@ -6027,7 +6027,7 @@ export function createApiRouter(
       redTeamHarness: platform.redTeamHarness.getOverview(),
       mdlGrammar: platform.mdlGrammar.getOverview(),
       automataLearner: platform.automataLearner.getOverview(),
-      crdtHlc: platform.crdtHlc.getOverview(),
+      crdtHlc: platform.crdtHlc.getPublicOverview(),
       cspScheduler: platform.cspScheduler.getOverview(),
     });
   });
@@ -6037,7 +6037,7 @@ export function createApiRouter(
     res.json(platform.redTeamHarness.getOverview());
   });
 
-  router.get('/redteam/runs', (req, res) => {
+  router.get('/redteam/runs', sessionGuard.requireOperatorSession, (req, res) => {
     const limit = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 10;
     res.json({ runs: platform.redTeamHarness.getRecentRuns(Number.isFinite(limit) ? limit : 10) });
   });
@@ -6045,9 +6045,11 @@ export function createApiRouter(
   router.post('/redteam/run', sessionGuard.requireOperatorSession, async (req, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const categories = Array.isArray(body.categories)
-        ? body.categories.filter((c): c is any => typeof c === 'string')
-        : undefined;
+      if (body.categories !== undefined && !Array.isArray(body.categories)) {
+        sendError(res, 400, 'REDTEAM_INVALID_CATEGORIES', 'categories must be a non-empty array of valid attack categories.');
+        return;
+      }
+      const categories = body.categories as any[] | undefined;
       const report = await platform.redTeamHarness.runVerificationGate({ categories });
       res.json(report);
     } catch (err) {
@@ -6060,7 +6062,7 @@ export function createApiRouter(
     res.json(platform.mdlGrammar.getOverview());
   });
 
-  router.get('/ubde/mdl/runs', (req, res) => {
+  router.get('/ubde/mdl/runs', sessionGuard.requireOperatorSession, (req, res) => {
     const limit = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 10;
     res.json({ runs: platform.mdlGrammar.getRecentRuns(Number.isFinite(limit) ? limit : 10) });
   });
@@ -6068,9 +6070,27 @@ export function createApiRouter(
   router.post('/ubde/mdl/infer', sessionGuard.requireOperatorSession, async (req, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const samplesHex = Array.isArray(body.samplesHex)
-        ? body.samplesHex.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
-        : [];
+      if (!Array.isArray(body.samplesHex)) {
+        sendError(res, 400, 'MDL_SAMPLES_REQUIRED', 'At least 2 hex samples in samplesHex[] are required.');
+        return;
+      }
+      if (body.samplesHex.length > 128) {
+        sendError(res, 400, 'MDL_CORPUS_TOO_LARGE', 'samplesHex[] exceeds maximum API corpus bound of 128 frames.');
+        return;
+      }
+      const samplesHex: string[] = [];
+      for (let i = 0; i < body.samplesHex.length; i++) {
+        const entry = body.samplesHex[i];
+        if (typeof entry !== 'string' || entry.trim().length === 0) {
+          sendError(res, 400, 'MDL_INVALID_SAMPLE', `samplesHex[${i}] must be a non-empty hexadecimal string.`);
+          return;
+        }
+        if (entry.length > 8192) {
+          sendError(res, 400, 'MDL_SAMPLE_TOO_LARGE', `samplesHex[${i}] exceeds maximum API frame length of 8192 hex chars.`);
+          return;
+        }
+        samplesHex.push(entry);
+      }
       if (samplesHex.length < 2) {
         sendError(res, 400, 'MDL_SAMPLES_REQUIRED', 'At least 2 hex samples in samplesHex[] are required.');
         return;
@@ -6091,7 +6111,7 @@ export function createApiRouter(
     res.json(platform.automataLearner.getOverview());
   });
 
-  router.get('/protocol/lstar/runs', (req, res) => {
+  router.get('/protocol/lstar/runs', sessionGuard.requireOperatorSession, (req, res) => {
     const limit = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 10;
     res.json({ runs: platform.automataLearner.getRecentRuns(Number.isFinite(limit) ? limit : 10) });
   });
@@ -6102,11 +6122,31 @@ export function createApiRouter(
       let refModel: MealyMachineModel;
       if (body.customModel && typeof body.customModel === 'object') {
         const cm = body.customModel as MealyMachineModel;
-        if (!Array.isArray(cm.alphabet) || !Array.isArray(cm.transitions) || !cm.initialState) {
-          sendError(res, 400, 'LSTAR_INVALID_MODEL', 'customModel requires alphabet, initialState, and transitions.');
+        if (
+          !Array.isArray(cm.states) ||
+          cm.states.length === 0 ||
+          cm.states.length > 32 ||
+          !cm.states.every((s) => typeof s === 'string' && s.trim().length > 0) ||
+          !Array.isArray(cm.alphabet) ||
+          cm.alphabet.length === 0 ||
+          cm.alphabet.length > 16 ||
+          !Array.isArray(cm.transitions) ||
+          cm.transitions.length > 512 ||
+          typeof cm.initialState !== 'string' ||
+          !cm.states.includes(cm.initialState)
+        ) {
+          sendError(
+            res,
+            400,
+            'LSTAR_INVALID_MODEL',
+            'customModel requires valid states[] (1..32), alphabet[] (1..16), initialState in states[], and transitions[] (<= 512).'
+          );
           return;
         }
-        refModel = cm;
+        refModel = {
+          ...cm,
+          machineId: typeof cm.machineId === 'string' && cm.machineId.trim() ? cm.machineId.trim() : 'custom.mealy',
+        };
       } else {
         const preset =
           body.preset === 'modbus_session_6state' || body.preset === 'protocol_12state'
@@ -6116,11 +6156,27 @@ export function createApiRouter(
       }
 
       const sul = createMealyModelSul(refModel);
-      const budget =
-        body.budget && typeof body.budget === 'object' ? (body.budget as Record<string, number>) : undefined;
+      const rawBudget =
+        body.budget && typeof body.budget === 'object' ? (body.budget as Record<string, unknown>) : undefined;
+      const clampedBudget = rawBudget
+        ? {
+            maxQueries:
+              typeof rawBudget.maxQueries === 'number' && Number.isFinite(rawBudget.maxQueries)
+                ? Math.min(15_000, Math.max(5, Math.round(rawBudget.maxQueries)))
+                : undefined,
+            maxStates:
+              typeof rawBudget.maxStates === 'number' && Number.isFinite(rawBudget.maxStates)
+                ? Math.min(32, Math.max(1, Math.round(rawBudget.maxStates)))
+                : undefined,
+            maxWallClockMs:
+              typeof rawBudget.maxWallClockMs === 'number' && Number.isFinite(rawBudget.maxWallClockMs)
+                ? Math.min(3_000, Math.max(20, Math.round(rawBudget.maxWallClockMs)))
+                : undefined,
+          }
+        : undefined;
       const report = await platform.automataLearner.learnMealyMachine({
         sul,
-        budget,
+        budget: clampedBudget,
       });
       const isomorphism = checkMealyIsomorphism(refModel, report.hypothesis);
       res.json({ report, isomorphism });
@@ -6131,10 +6187,10 @@ export function createApiRouter(
 
   // 4. CRDT + Hybrid Logical Clock (HLC) Convergence Engine
   router.get('/hybrid/crdt-hlc/overview', (_req, res) => {
-    res.json(platform.crdtHlc.getOverview());
+    res.json(platform.crdtHlc.getPublicOverview());
   });
 
-  router.get('/hybrid/crdt-hlc/snapshot', (_req, res) => {
+  router.get('/hybrid/crdt-hlc/snapshot', sessionGuard.requireOperatorSession, (_req, res) => {
     res.json(platform.crdtHlc.exportSnapshot());
   });
 
@@ -6220,7 +6276,7 @@ export function createApiRouter(
     res.json(platform.cspScheduler.getOverview());
   });
 
-  router.get('/coordination/csp-scheduler/runs', (req, res) => {
+  router.get('/coordination/csp-scheduler/runs', sessionGuard.requireOperatorSession, (req, res) => {
     const limit = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 10;
     res.json({ runs: platform.cspScheduler.getRecentRuns(Number.isFinite(limit) ? limit : 10) });
   });
@@ -6232,12 +6288,33 @@ export function createApiRouter(
         sendError(res, 400, 'CSP_TASKS_REQUIRED', 'tasks[] array is required.');
         return;
       }
+      if (body.tasks.length > 64) {
+        sendError(res, 400, 'CSP_TASKS_LIMIT', 'tasks[] exceeds maximum API limit of 64 tasks.');
+        return;
+      }
+      if (Array.isArray(body.softClauses) && body.softClauses.length > 128) {
+        sendError(res, 400, 'CSP_CLAUSES_LIMIT', 'softClauses[] exceeds maximum API limit of 128 clauses.');
+        return;
+      }
+      const rawOpts = body.options && typeof body.options === 'object' ? (body.options as Record<string, unknown>) : undefined;
       const result = await platform.cspScheduler.solveSchedule(
         {
           tasks: body.tasks as any[],
           softClauses: Array.isArray(body.softClauses) ? (body.softClauses as any[]) : undefined,
         },
-        body.options && typeof body.options === 'object' ? (body.options as any) : undefined
+        rawOpts
+          ? {
+              ...(rawOpts as any),
+              maxWallClockMs:
+                typeof rawOpts.maxWallClockMs === 'number' && Number.isFinite(rawOpts.maxWallClockMs)
+                  ? Math.min(500, Math.max(2, rawOpts.maxWallClockMs))
+                  : undefined,
+              maxSearchNodes:
+                typeof rawOpts.maxSearchNodes === 'number' && Number.isFinite(rawOpts.maxSearchNodes)
+                  ? Math.min(40_000, Math.max(1, rawOpts.maxSearchNodes))
+                  : undefined,
+            }
+          : undefined
       );
       res.json(result);
     } catch (err) {

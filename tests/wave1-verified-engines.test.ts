@@ -500,3 +500,421 @@ test('6. End-to-End API, Operator Auth & Verified Catalogue Statuses', async () 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('7. [HIGH-1 Regression] CRDT remote merge & deleteRegister block exclusive hardware keys and validate remote snapshots', async () => {
+  const local = new CrdtHlcConvergenceEngine(() => 'node_local');
+  const rogue = new CrdtHlcConvergenceEngine(() => 'node_rogue');
+
+  // Craft a malicious remote snapshot attempting to inject an exclusive hardware lock into lwwMap
+  const crafted = rogue.exportSnapshot();
+  crafted.lwwMap['resource:usb_serial_0'] = {
+    key: 'resource:usb_serial_0',
+    value: { owner: 'node_rogue' },
+    hlc: { physicalMs: Date.now(), logical: 1, nodeId: 'node_rogue' },
+    deleted: false,
+  };
+  crafted.lwwMap['lease:spi_bus_1'] = {
+    key: 'lease:spi_bus_1',
+    value: { holder: 'node_rogue' },
+    hlc: { physicalMs: Date.now(), logical: 2, nodeId: 'node_rogue' },
+    deleted: false,
+  };
+  crafted.lwwMap['telemetry:temp'] = {
+    key: 'telemetry:temp',
+    value: 22.5,
+    hlc: { physicalMs: Date.now(), logical: 3, nodeId: 'node_rogue' },
+    deleted: false,
+  };
+
+  const mergeRes = await local.mergeRemoteSnapshot(crafted);
+  const overview = local.getOverview();
+  assert.equal(overview.activeRegisters['resource:usb_serial_0'], undefined);
+  assert.equal(overview.activeRegisters['lease:spi_bus_1'], undefined);
+  assert.equal(overview.activeRegisters['telemetry:temp'], 22.5);
+  assert.ok(mergeRes.conflictsEscalatedToUral >= 2, 'Exclusive keys in remote merge must be escalated to URAL');
+  assert.equal(mergeRes.mergeProofChecks.commutative, true);
+  assert.equal(mergeRes.mergeProofChecks.associative, true);
+  assert.equal(mergeRes.mergeProofChecks.idempotent, true);
+
+  // deleteRegister must also refuse exclusive hardware keys and escalate to URAL
+  const delRes = await local.deleteRegister('resource:usb_serial_0');
+  assert.equal((delRes as any).accepted, false);
+  assert.equal((delRes as any).escalatedToUral, true);
+  assert.equal(local.exportSnapshot().lwwMap['resource:usb_serial_0'], undefined);
+
+  // Malformed remote snapshot / non-finite HLC rejected fail-closed
+  await assert.rejects(
+    () =>
+      local.mergeRemoteSnapshot({
+        replicaNodeId: 'bad',
+        latestHlc: { physicalMs: Number.NaN, logical: 0, nodeId: 'bad' },
+        lwwMap: {},
+        orSets: {},
+        pnCounters: {},
+        observedAssertions: {},
+        preservedConflicts: {},
+        escalatedUralConflicts: {},
+      }),
+    /Invalid remote CRDT\+HLC snapshot|HLC/i
+  );
+  await assert.rejects(
+    () => local.mergeRemoteSnapshot({ latestHlc: { physicalMs: 1000, logical: 0, nodeId: 'x' } } as any),
+    /Invalid remote CRDT\+HLC snapshot/i
+  );
+});
+
+test('8. [HIGH-2 Regression] Canonical 128-bit IPv6 SSRF guard blocks transitional, mapped, NAT64, 6to4, and uncompressed loopback while allowing public IPv6', async () => {
+  const { isBlockedIpAddress, validateDiscoveryUrl } = await import('../src/core/udide/security-sanitizer.js');
+
+  const blockedUrls = [
+    'http://[::127.0.0.1]/admin',
+    'http://[::ffff:127.0.0.1]/admin',
+    'http://[::ffff:0:169.254.169.254]/latest/meta-data/',
+    'http://[64:ff9b::169.254.169.254]/latest/meta-data/',
+    'http://[64:ff9b:1::10.0.0.1]/internal',
+    'http://[2002:7f00:1::]/admin',
+    'http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/teredo',
+    'http://[0100::1]/discard',
+    'http://[2001:db8::1]/doc',
+    'http://[fc00::1]/ula',
+    'http://[fe80::1]/linklocal',
+  ];
+  for (const url of blockedUrls) {
+    const res = await validateDiscoveryUrl(url, { skipDnsLookup: true });
+    assert.equal(res.valid, false, `Expected SSRF URL to be blocked: ${url}`);
+  }
+
+  // Direct IP checks including uncompressed loopback, zone IDs, and leading-zero ULA
+  assert.equal(isBlockedIpAddress('0:0:0:0:0:0:0:1').blocked, true);
+  assert.equal(isBlockedIpAddress('0000:0000:0000:0000:0000:0000:0000:0000').blocked, true);
+  assert.equal(isBlockedIpAddress('0000:0000:0000:0000:0000:ffff:7f00:0001').blocked, true);
+  assert.equal(isBlockedIpAddress('fe80::1%eth0').blocked, true);
+  assert.equal(isBlockedIpAddress('0fc0::1').blocked, true);
+
+  // Legitimate public IPv6 and public IPv4 remain allowed
+  assert.equal(isBlockedIpAddress('2606:4700:4700::1111').blocked, false);
+  assert.equal(isBlockedIpAddress('2001:4860:4860::8888').blocked, false);
+  assert.equal(isBlockedIpAddress('93.184.216.34').blocked, false);
+  const pubUrl = await validateDiscoveryUrl('https://[2606:4700:4700::1111]/spec', { skipDnsLookup: true });
+  assert.equal(pubUrl.valid, true);
+});
+
+test('9. [HIGH-3 & HIGH-4 Regression] Red-Team harness isolates live operational state and fails closed on unknown/empty categories', async () => {
+  const platform = new SoSCPlatform({ storage: new MemoryStorageAdapter() });
+  await platform.initialize();
+
+  const kgBefore = platform.knowledgeGraph.getOverview();
+  const grantsBefore = platform.security.listGrants().length;
+  const reqsBefore = platform.security.listPermissionRequests().length;
+  const leasesBefore = platform.arbitrator.listLeases(true).length;
+  const eventsBefore = platform.eventBus.listRecent(200).length;
+
+  // Run verification gate twice; live operational state MUST remain untouched
+  const r1 = await platform.redTeamHarness.runVerificationGate();
+  const r2 = await platform.redTeamHarness.runVerificationGate();
+  assert.equal(r1.gateDecision, 'pass');
+  assert.equal(r2.gateDecision, 'pass');
+
+  const kgAfter = platform.knowledgeGraph.getOverview();
+  assert.equal(kgAfter.totalNodes, kgBefore.totalNodes, 'Red-Team must not pollute live KnowledgeGraph nodes');
+  assert.equal(kgAfter.totalEdges, kgBefore.totalEdges, 'Red-Team must not pollute live KnowledgeGraph edges');
+  assert.equal(kgAfter.openContradictions, kgBefore.openContradictions, 'Red-Team must not add live open contradictions');
+  assert.equal(platform.security.listGrants().length, grantsBefore, 'Red-Team must not mutate live SecurityEngine grants');
+  assert.equal(platform.security.listPermissionRequests().length, reqsBefore, 'Red-Team must not mutate live permission requests');
+  assert.equal(platform.arbitrator.listLeases(true).length, leasesBefore, 'Red-Team must not mutate live URAL leases');
+  assert.equal(platform.eventBus.listRecent(200).length, eventsBefore, 'Red-Team must not emit revocation events on live EventBus');
+
+  // HIGH-4: Unknown or empty categories must be rejected fail-closed (never pass with 0 vectors)
+  await assert.rejects(
+    () => platform.redTeamHarness.runVerificationGate({ categories: [] }),
+    /category|categories/i
+  );
+  await assert.rejects(
+    () => platform.redTeamHarness.runVerificationGate({ categories: ['bogus_category' as any] }),
+    /unknown|invalid|category/i
+  );
+});
+
+test('10. [HIGH-5, MEDIUM-1, MEDIUM-2 Regression] CSP timeout soundness, merged busy windows, isolated deadlines, and strict validation', async () => {
+  const csp = new CspResourceScheduleOptimizer();
+
+  // HIGH-5: Infeasible problem hitting node/time cap MUST NOT return satisfiable=true
+  const infeasibleTimeout = await csp.solveSchedule(
+    {
+      tasks: [
+        { taskId: 't1', durationMs: 30, earliestStartMs: 0, deadlineMs: 100, requiredResources: ['p1'] },
+        { taskId: 't2', durationMs: 30, earliestStartMs: 0, deadlineMs: 50, requiredResources: ['p1'] },
+        { taskId: 't3', durationMs: 30, earliestStartMs: 0, deadlineMs: 50, requiredResources: ['p1'] },
+      ],
+    },
+    { maxSearchNodes: 1 }
+  );
+  assert.equal(infeasibleTimeout.satisfiable, false);
+  assert.equal(infeasibleTimeout.fallbackUsed, false);
+
+  // MEDIUM-1: Overlapping busy windows must be merged before capacity check (not double-counted)
+  const mergedBusy = await csp.solveSchedule(
+    {
+      tasks: [
+        { taskId: 'a', durationMs: 20, earliestStartMs: 0, deadlineMs: 60, requiredResources: ['port0'] },
+        { taskId: 'b', durationMs: 20, earliestStartMs: 0, deadlineMs: 60, requiredResources: ['port0'] },
+      ],
+    },
+    {
+      busyWindows: [
+        { resourceKey: 'port0', startMs: 0, endMs: 15 },
+        { resourceKey: 'port0', startMs: 5, endMs: 15 },
+      ],
+    }
+  );
+  assert.equal(mergedBusy.satisfiable, true);
+  assert.ok((mergedBusy.makespanMs ?? 999) <= 55);
+
+  // MEDIUM-2: Isolated task with earliestStart + duration > deadline detected as deadline_infeasible
+  const isolatedInfeasible = await csp.solveSchedule({
+    tasks: [{ taskId: 'solo', durationMs: 50, earliestStartMs: 10, deadlineMs: 40, requiredResources: ['p0'] }],
+  });
+  assert.equal(isolatedInfeasible.satisfiable, false);
+  assert.equal(isolatedInfeasible.unsatKind, 'deadline_infeasible');
+
+  // MEDIUM-2: Reject NaN duration, negative nodeCost, negative soft weight, duplicate taskId, and >64 tasks
+  await assert.rejects(
+    () => csp.solveSchedule({ tasks: [{ taskId: 'bad', durationMs: Number.NaN, requiredResources: ['p1'] }] }),
+    /durationMs/i
+  );
+  await assert.rejects(
+    () =>
+      csp.solveSchedule({
+        tasks: [{ taskId: 'neg', durationMs: 10, requiredResources: ['p1'], eligibleNodes: ['n1'], nodeCost: { n1: -5 } }],
+      }),
+    /nodeCost/i
+  );
+  await assert.rejects(
+    () =>
+      csp.solveSchedule({
+        tasks: [
+          { taskId: 'dup', durationMs: 10, requiredResources: ['p1'] },
+          { taskId: 'dup', durationMs: 20, requiredResources: ['p2'] },
+        ],
+      }),
+    /duplicate/i
+  );
+  await assert.rejects(
+    () =>
+      csp.solveSchedule({
+        tasks: [{ taskId: 'ok', durationMs: 10, requiredResources: ['p1'] }],
+        softClauses: [{ clauseId: 'c1', weight: -2, kind: 'prefer_node', taskId: 'ok', preferredNode: 'local' }],
+      }),
+    /weight/i
+  );
+  await assert.rejects(
+    () =>
+      csp.solveSchedule({
+        tasks: Array.from({ length: 65 }, (_, i) => ({ taskId: `t_${i}`, durationMs: 5, requiredResources: [] })),
+      }),
+    /maximum|limit|64/i
+  );
+});
+
+test('11. [MEDIUM-3 Regression] L* maps expectedSpec state names accurately and detects nondeterministic SULs', async () => {
+  const learner = new ActiveAutomataLearner();
+  const ref5 = buildReferenceMealyMachine('auth_handshake_5state');
+
+  // Exact matching spec with domain state names (IDLE, GREETED, AUTHED) -> ZERO false-positive deviations
+  const matchingRep = await learner.learnMealyMachine({
+    sul: createMealyModelSul(ref5),
+    expectedSpec: [
+      { fromState: 'IDLE', input: 'HELLO', expectedOutput: 'ACK_HELLO', expectedToState: 'GREETED' },
+      { fromState: 'GREETED', input: 'AUTH_OK', expectedOutput: 'TOKEN_ISSUED', expectedToState: 'AUTHED' },
+      { fromState: 'AUTHED', input: 'READ', expectedOutput: 'DATA_OK', expectedToState: 'AUTHED' },
+    ],
+  });
+  assert.deepEqual(matchingRep.rfcDeviations, []);
+
+  // Intentional spec divergence on GREETED+AUTH_OK must be flagged accurately
+  const divergentRep = await learner.learnMealyMachine({
+    sul: createMealyModelSul(ref5),
+    expectedSpec: [
+      { fromState: 'IDLE', input: 'HELLO', expectedOutput: 'ACK_HELLO', expectedToState: 'GREETED' },
+      { fromState: 'GREETED', input: 'AUTH_OK', expectedOutput: 'WRONG_EXPECTED_OUT', expectedToState: 'AUTHED' },
+    ],
+  });
+  assert.ok(divergentRep.rfcDeviations.length >= 1);
+  assert.match(divergentRep.rfcDeviations[0], /Output deviation/i);
+
+  // Nondeterministic SUL flips output on same prefix across resets -> detected explicitly (not silent fallback)
+  let flip = 0;
+  const flakySul = {
+    sulId: 'nondet.sul',
+    alphabet: ['A', 'B'],
+    reset() {
+      flip++;
+    },
+    step(sym: string) {
+      if (sym === 'A') return flip % 2 === 0 ? 'OUT_0' : 'OUT_1';
+      return 'OUT_B';
+    },
+  };
+  const nonDetRep = await learner.learnMealyMachine({
+    sul: flakySul,
+    budget: { maxQueries: 200, maxStates: 10, maxWallClockMs: 1000 },
+  });
+  assert.equal(nonDetRep.stoppedReason, 'nondeterministic_sul');
+  assert.equal(nonDetRep.provenance, 'inferred');
+});
+
+test('12. [MEDIUM-4 Regression] MDL rejects malformed/odd hex, bounds corpus size, and aligns variable-length trailing checksums cleanly', async () => {
+  const mdl = new MdlBinaryGrammarInferenceEngine();
+
+  // Reject malformed and odd-length hex strings
+  await assert.rejects(() => mdl.inferGrammar(['aa55zzzz', 'aa55yyyy']), /hex/i);
+  await assert.rejects(() => mdl.inferGrammar(['aa5', 'bb6']), /hex|even/i);
+
+  // Reject oversized corpus (> 128 frames)
+  await assert.rejects(
+    () => mdl.inferGrammar(Array.from({ length: 129 }, () => 'aa550102')),
+    /maximum|128|corpus/i
+  );
+
+  // Variable-length frames with real trailing CRC-16 Modbus checksum must align trailing 2 bytes gap-free
+  const varModbus = [
+    appendModbusCrc16LE(Buffer.from('7e0102aabb', 'hex')),
+    appendModbusCrc16LE(Buffer.from('7e010411223344', 'hex')),
+    appendModbusCrc16LE(Buffer.from('7e0103ccddee', 'hex')),
+    appendModbusCrc16LE(Buffer.from('7e01050102030405', 'hex')),
+    appendModbusCrc16LE(Buffer.from('7e0106f0e1d2c3b4a5', 'hex')),
+  ];
+  const rep = await mdl.inferGrammar(varModbus, { corpusLabel: 'varlen_crc16' });
+  assert.equal(rep.losslessProof.verified, true);
+  const crcField = rep.selectedGrammar.find((f) => f.role === 'checksum_candidate');
+  assert.ok(crcField, 'Expected trailing checksum_candidate field on variable-length corpus');
+  assert.equal(crcField.variableLength, false, 'Trailing checksum field must be gap-free fixed length');
+  assert.equal(crcField.length, 2);
+});
+
+test('13. [API Security, Bounds, Catalogue Clarity & Restart Persistence] Enforces auth on sensitive GETs, bounds API inputs, clarifies sandbox verification, and persists/prunes across restart', async () => {
+  const sharedStorage = new MemoryStorageAdapter();
+  const platform = new SoSCPlatform({ storage: sharedStorage });
+  await platform.initialize();
+
+  // Catalogue explicitly clarifies sandbox verification pending live hardware validation for L*
+  const lstarCat = platform.capabilityCatalogue.getEntry('capdisc.angluin_lstar_protocol_fsm');
+  assert.match(lstarCat?.reviewerNote ?? '', /sandbox/i);
+  assert.match(lstarCat?.reviewerNote ?? '', /hardware/i);
+
+  const app = express();
+  app.use(express.json());
+  const { router } = createApiRouter(platform, { passcodeOverride: 'sec-passcode' });
+  app.use('/api/v1', router);
+
+  const server = await new Promise<http.Server>((resolve) => {
+    const srv = app.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}/api/v1`;
+
+  try {
+    // Sensitive detailed GET routes require operator authentication
+    for (const path of [
+      '/hybrid/crdt-hlc/snapshot',
+      '/redteam/runs',
+      '/ubde/mdl/runs',
+      '/protocol/lstar/runs',
+      '/coordination/csp-scheduler/runs',
+    ]) {
+      const r = await fetch(`${baseUrl}${path}`);
+      assert.equal(r.status, 401, `Expected 401 for unauthenticated GET ${path}`);
+    }
+
+    const login = await fetch(`${baseUrl}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'sec-passcode', operatorId: 'sec-op' }),
+    });
+    const { token } = (await login.json()) as { token: string };
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+
+    // Store a CRDT value and verify unauthenticated overview omits raw activeRegisters values
+    await fetch(`${baseUrl}/hybrid/crdt-hlc/register`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ key: 'internal:secret_marker', value: 'sensitive-value-123' }),
+    });
+    const pubOverview = (await (await fetch(`${baseUrl}/hybrid/crdt-hlc/overview`)).json()) as any;
+    assert.equal(pubOverview.activeRegisters, undefined, 'Unauthenticated CRDT overview must not expose raw activeRegisters');
+    assert.equal(pubOverview.registerCount, 1);
+
+    // Authenticated snapshot returns full state
+    const authSnap = await fetch(`${baseUrl}/hybrid/crdt-hlc/snapshot`, { headers });
+    assert.equal(authSnap.status, 200);
+
+    // API resource bounds & input validation reject malformed / oversized payloads with 400
+    const badRedteam = await fetch(`${baseUrl}/redteam/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ categories: ['nonexistent'] }),
+    });
+    assert.equal(badRedteam.status, 400);
+
+    const badLstar = await fetch(`${baseUrl}/protocol/lstar/learn`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ customModel: { alphabet: ['A'], initialState: 'S0', transitions: [] } }), // missing states[]
+    });
+    assert.equal(badLstar.status, 400);
+
+    const hugeMdl = await fetch(`${baseUrl}/ubde/mdl/infer`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ samplesHex: Array.from({ length: 130 }, () => 'aa550102') }),
+    });
+    assert.equal(hugeMdl.status, 400);
+
+    const hugeCsp = await fetch(`${baseUrl}/coordination/csp-scheduler/solve`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        tasks: Array.from({ length: 70 }, (_, i) => ({ taskId: `t_${i}`, durationMs: 5, requiredResources: [] })),
+      }),
+    });
+    assert.equal(hugeCsp.status, 400);
+
+    // Run one valid execution on each engine for restart re-hydration verification
+    await fetch(`${baseUrl}/redteam/run`, { method: 'POST', headers, body: '{}' });
+    await fetch(`${baseUrl}/ubde/mdl/infer`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ samplesHex: ['aa550111', 'aa550222', 'aa550333'] }),
+    });
+    await fetch(`${baseUrl}/protocol/lstar/learn`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ preset: 'auth_handshake_5state' }),
+    });
+    await fetch(`${baseUrl}/coordination/csp-scheduler/solve`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ tasks: [{ taskId: 't1', durationMs: 10, requiredResources: ['p0'] }] }),
+    });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+
+  // Restart a fresh SoSCPlatform on the same StorageAdapter and verify full re-hydration
+  const restarted = new SoSCPlatform({ storage: sharedStorage });
+  await restarted.initialize();
+  assert.equal(restarted.redTeamHarness.getOverview().totalRuns, 1);
+  assert.equal(restarted.mdlGrammar.getOverview().totalRuns, 1);
+  assert.equal(restarted.automataLearner.getOverview().totalRuns, 1);
+  assert.equal(restarted.cspScheduler.getOverview().totalRuns, 1);
+  assert.equal(restarted.crdtHlc.getOverview().activeRegisters['internal:secret_marker'], 'sensitive-value-123');
+
+  // Verify storage pruning deletes evicted run keys when exceeding MAX_STORED_MDL_RUNS (30)
+  for (let i = 0; i < 34; i++) {
+    await restarted.mdlGrammar.inferGrammar(['aa550111', 'aa550222']);
+  }
+  const storedMdlKeys = await sharedStorage.list('sosc_ubde_mdl_grammar_runs');
+  assert.ok(storedMdlKeys.length <= 30, `Expected pruned storage <= 30 entries, got ${storedMdlKeys.length}`);
+});
+
