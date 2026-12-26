@@ -565,7 +565,7 @@ export class BrainCommunicationInterface {
     ) {
       const objective = interpretedIntent?.kind === 'operation' ? interpretedIntent.objective : cleanText;
       const domain: AutonomyDomain = interpretedIntent?.kind === 'operation'
-        ? (interpretedIntent.domain === 'coordination' ? 'coordination' : interpretedIntent.domain === 'security' ? 'security' : 'connectivity')
+        ? (interpretedIntent.domain === 'coordination' ? 'coordination' : interpretedIntent.domain === 'security' ? 'security' : interpretedIntent.domain === 'general' ? 'intelligence' : 'connectivity')
         : /\b(schedule|lease|resource|csp|reclaim)\b/.test(lower) ? 'coordination' : 'connectivity';
 
       const { task, pendingEscalation } = await this.deps.taskManager.submitObjective({
