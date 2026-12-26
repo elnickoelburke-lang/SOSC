@@ -277,8 +277,8 @@ export class CollaborativeIntelligenceEngine {
         const result = await provider.invoke(turn);
         if (result.estimatedCostUsd > cfg.maxCostUsdPerSession) continue;
         const raw = result.proposedAnswer.trim()
-          .replace(/^\`\`\`(?:json)?\s*/i, '')
-          .replace(/\s*\`\`\`$/, '');
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/, '');
         const parsed = JSON.parse(raw) as Record<string, unknown>;
         const kind = parsed.kind;
         const domain = parsed.domain;

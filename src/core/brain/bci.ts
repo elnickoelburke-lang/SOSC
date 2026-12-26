@@ -513,7 +513,7 @@ export class BrainCommunicationInterface {
     if (this.deps.interpretIntent) {
       const recentContext = (this.messagesByThread.get(thread.threadId) ?? [])
         .slice(-12)
-        .map((message) => \`\${message.role}: \${message.text}\`)
+        .map((message) => `${message.role}: ${message.text}`)
         .join('\n')
         .slice(-6000);
       try {
@@ -528,7 +528,7 @@ export class BrainCommunicationInterface {
         ? (interpretedIntent.clarifyingQuestion || interpretedIntent.reply)
         : interpretedIntent.reply;
       const assistantMessage: BciConversationMessage = {
-        messageId: \`msg_\${crypto.randomBytes(6).toString('hex')}\`,
+        messageId: `msg_${crypto.randomBytes(6).toString('hex')}`,
         threadId: thread.threadId,
         role: 'assistant',
         text: replyText,
