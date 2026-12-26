@@ -788,6 +788,7 @@ export class SoSCPlatform {
       registry: this.registry,
       knowledgeGraph: this.knowledgeGraph,
       connectionIntelligence: this.connectionIntelligence,
+      interpretIntent: (input) => this.intelligence.interpretUserIntent(input),
     });
     this.atlas = new GlobalConnectivityAtlasEngine({
       storage: this.storage,
