@@ -38,6 +38,14 @@ export interface BrainCommunicationInterfaceDeps {
   registry: CapabilityRegistry;
   knowledgeGraph: UnifiedExperientialKnowledgeGraph;
   connectionIntelligence: AutomatedConnectionIntelligenceEngine;
+  interpretIntent?: (input: { text: string; contextSummary?: string }) => Promise<{
+    kind: 'conversation' | 'operation' | 'clarification';
+    domain: 'connectivity' | 'coordination' | 'security' | 'general';
+    objective: string;
+    reply: string;
+    clarifyingQuestion?: string;
+    providerId: string;
+  } | null>;
 }
 
 export interface BciMessageResponse {
@@ -500,18 +508,68 @@ export class BrainCommunicationInterface {
       };
     }
 
+    // IOR reasoning interprets user intent; it does not execute or authorize operations.
+    let interpretedIntent: Awaited<ReturnType<NonNullable<BrainCommunicationInterfaceDeps['interpretIntent']>>> = null;
+    if (this.deps.interpretIntent) {
+      const recentContext = (this.messagesByThread.get(thread.threadId) ?? [])
+        .slice(-12)
+        .map((message) => `${message.role}: ${message.text}`)
+        .join('\n')
+        .slice(-6000);
+      try {
+        interpretedIntent = await this.deps.interpretIntent({ text: cleanText, contextSummary: recentContext });
+      } catch {
+        interpretedIntent = null;
+      }
+    }
+
+    if (interpretedIntent?.kind === 'conversation' || interpretedIntent?.kind === 'clarification') {
+      const replyText = interpretedIntent.kind === 'clarification'
+        ? (interpretedIntent.clarifyingQuestion || interpretedIntent.reply)
+        : interpretedIntent.reply;
+      const assistantMessage: BciConversationMessage = {
+        messageId: `msg_${crypto.randomBytes(6).toString('hex')}`,
+        threadId: thread.threadId,
+        role: 'assistant',
+        text: replyText,
+        timestamp: new Date().toISOString(),
+        citations: [],
+        faceState: 'speaking',
+        cognitiveStage: 'understand',
+      };
+      await this.appendMessage(thread, assistantMessage);
+      this.lastFaceState = 'idle';
+      this.lastStage = 'understand';
+      this.deps.eventBus.publish({
+        source: 'bci',
+        type: 'bci_response_ready',
+        severity: 'info',
+        subjectId: thread.threadId,
+        summary: 'IOR reasoning response delivered.',
+        payload: { threadId: thread.threadId, faceState: 'speaking', providerId: interpretedIntent.providerId },
+      });
+      return {
+        threadId: thread.threadId,
+        userMessage,
+        assistantMessage,
+        citations: [],
+        faceState: 'speaking',
+        cognitiveStage: 'understand',
+      };
+    }
+
     // 5. Delegated Operational Objectives (Connect / Discover / Optimise / Schedule / Keep Connected)
     if (
-      /\b(identify|discover|connect|establish|keep|maintain|optimis|optimize|schedule|reclaim|recover|failover|run)\b/.test(
-        lower
-      )
+      interpretedIntent?.kind === 'operation' ||
+      /\b(identify|discover|connect|establish|keep|maintain|optimis|optimize|schedule|reclaim|recover|failover|run)\b/.test(lower)
     ) {
-      const domain: AutonomyDomain = /\b(schedule|lease|resource|csp|reclaim)\b/.test(lower)
-        ? 'coordination'
-        : 'connectivity';
+      const objective = interpretedIntent?.kind === 'operation' ? interpretedIntent.objective : cleanText;
+      const domain: AutonomyDomain = interpretedIntent?.kind === 'operation'
+        ? (interpretedIntent.domain === 'coordination' ? 'coordination' : interpretedIntent.domain === 'security' ? 'security' : interpretedIntent.domain === 'general' ? 'intelligence' : 'connectivity')
+        : /\b(schedule|lease|resource|csp|reclaim)\b/.test(lower) ? 'coordination' : 'connectivity';
 
       const { task, pendingEscalation } = await this.deps.taskManager.submitObjective({
-        objective: cleanText,
+        objective,
         domain,
         operatorId: input.operatorId,
         threadId: thread.threadId,
@@ -527,7 +585,7 @@ export class BrainCommunicationInterface {
       const cognitiveStage: BciCognitiveStage = pendingEscalation ? 'coordinate' : task.activeStage;
 
       const replyText = pendingEscalation
-        ? `I started working on "${cleanText}" and completed all steps allowed within your current autonomy envelope, but "${pendingEscalation.title}" requires your Level 5 approval (${pendingEscalation.denialReason}).`
+        ? `I started working on "${objective}" and completed all steps allowed within your current autonomy envelope, but "${pendingEscalation.title}" requires your Level 5 approval (${pendingEscalation.denialReason}).`
         : `${task.summary} All operations ran within your delegated autonomy envelope under SecurityEngine and URAL arbitration.`;
 
       const assistantMessage: BciConversationMessage = {
