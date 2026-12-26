@@ -11,7 +11,7 @@ import type { SecurityEngine } from '../security/engine.js';
 import type { ResourceArbitrator } from '../udca/arbitrator.js';
 import type { UniversalNodeIdentityManager } from '../udca/identity.js';
 import type { UniversalProtocolFabric } from '../upf/fabric.js';
-import type { UniversalDeviceDiscoveryEngine } from '../udide/orchestrator.js';
+import type { UdideAdvisoryPort } from '../udide/advisory-port.js';
 import { UniversalOperationCatalogue } from './catalogue.js';
 import {
   CompatibilityProfileManager,
@@ -280,7 +280,7 @@ export function computeUoicIrIntegritySha256(ir: UoicCompiledIR): string {
  * - Never marks a generic Layer A operation executable without a verified, authorised Layer B pathway.
  */
 export class UniversalOperationCompiler {
-  private udide?: UniversalDeviceDiscoveryEngine;
+  private udide?: UdideAdvisoryPort;
 
   constructor(
     private readonly deps: {
@@ -301,7 +301,7 @@ export class UniversalOperationCompiler {
     }
   ) {}
 
-  setUdide(udide: UniversalDeviceDiscoveryEngine): void {
+  setUdide(udide: UdideAdvisoryPort): void {
     this.udide = udide;
   }
 

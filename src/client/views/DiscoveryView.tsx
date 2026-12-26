@@ -35,148 +35,6 @@ function sanitizeSlug(raw: string): string {
   );
 }
 
-function buildUsicContractForDiscoveredDevice(candidate: any) {
-  const endpointUri = String(candidate.endpointUri || `device://${candidate.systemId}`);
-  const protocolMap: Record<string, string> = {
-    web_bluetooth: 'bluetooth',
-    web_usb: 'native_ipc',
-    web_serial: 'native_ipc',
-    web_hid: 'native_ipc',
-    media_devices: 'native_ipc',
-    browser_client: 'http',
-    websocket: 'websocket',
-    mqtt: 'mqtt',
-    coap: 'udp',
-    udp: 'udp',
-    tcp: 'tcp',
-    http: 'http',
-    android: 'http',
-    reverse_hotspot: 'wifi',
-  };
-  const endpointProtocol = protocolMap[candidate.connectorCategory] ?? 'http';
-  const safeCapSlug = sanitizeSlug(candidate.connectorCategory || 'device');
-  const nowIso = new Date().toISOString();
-  const validOrigin =
-    candidate.origin === 'local_host' || candidate.origin === 'remote_network' || candidate.origin === 'external_sdk'
-      ? candidate.origin
-      : 'remote_network';
-
-  return {
-    contractVersion: '1.0.0',
-    systemId: candidate.systemId,
-    name: candidate.name,
-    description: `Registered via live SoSC Multi-Transport Discovery (${candidate.connectorCategory}) at ${endpointUri}.`,
-    classification: candidate.classification || 'hardware_device',
-    origin: validOrigin,
-    manufacturer: {
-      name: String(candidate.liveDetails?.manufacturer || candidate.connectorCategory || 'Discovered Device'),
-    },
-    interfaces: [
-      {
-        id: 'iface.primary',
-        name: `${candidate.name} Primary Interface`,
-        protocol: endpointProtocol,
-        version: '1.0.0',
-        description: `Live discovered ${candidate.connectorCategory} transport interface.`,
-        encoding: 'json',
-      },
-    ],
-    capabilities: [
-      {
-        capabilityId: `cap.device.${safeCapSlug}.inspect`,
-        name: `${candidate.name} Telemetry & Status`,
-        category: safeCapSlug,
-        version: '1.0.0',
-        description: `Live discovered ${candidate.connectorCategory} endpoint capability.`,
-        requiredPermissions: [`device.${safeCapSlug}.read`],
-        operations: [`op.device.${safeCapSlug}.status`],
-        inputSchema: { type: 'object', properties: {} },
-        outputSchema: { type: 'object', properties: { status: { type: 'string' } } },
-        dataPlaneSupported: false,
-      },
-    ],
-    requiredCapabilities: [],
-    resources: [
-      {
-        resourceId: `res.${safeCapSlug}.endpoint`,
-        type: 'network',
-        description: `Endpoint access for ${candidate.name} (${endpointUri})`,
-      },
-    ],
-    resourceRequirements: [],
-    endpoints: [
-      {
-        endpointId: 'ep.primary',
-        protocol: endpointProtocol,
-        uri: endpointUri,
-        plane: 'dual',
-        tlsRequired: endpointUri.startsWith('https://') || endpointUri.startsWith('wss://'),
-      },
-    ],
-    supportedProtocols: [endpointProtocol],
-    authentication: {
-      required: false,
-      schemes: ['session_token'],
-      description: 'Controlled by SoSC operator session and least-privilege capability grants.',
-    },
-    permissions: [
-      {
-        scope: `device.${safeCapSlug}.read`,
-        description: `Inspect status and verified metadata on ${candidate.name}.`,
-        sensitivity: 'low',
-        requiresUserApproval: false,
-      },
-    ],
-    operationalState: 'ready',
-    healthStatus: 'healthy',
-    operations: [
-      {
-        operationId: `op.device.${safeCapSlug}.status`,
-        name: 'Inspect Device Status',
-        description: 'Reads verified metadata and operational status of the discovered device.',
-        capabilityId: `cap.device.${safeCapSlug}.inspect`,
-        requiredPermissions: [`device.${safeCapSlug}.read`],
-        requiresApproval: false,
-        idempotent: true,
-        inputSchema: { type: 'object', properties: {} },
-        outputSchema: { type: 'object', properties: { status: { type: 'string' } } },
-        errorDefinitions: [
-          {
-            code: 'DEVICE_UNREACHABLE',
-            description: 'Discovered device endpoint did not respond.',
-            retryable: true,
-          },
-        ],
-        timeoutMs: 5000,
-      },
-    ],
-    errorDefinitions: [
-      {
-        code: 'DEVICE_UNREACHABLE',
-        description: 'Discovered device endpoint did not respond.',
-        retryable: true,
-      },
-    ],
-    compatibility: {
-      usicMinVersion: '1.0.0',
-      requiredProtocols: [endpointProtocol],
-      platformTags: ['multi_transport_discovery', safeCapSlug],
-    },
-    extensions: {
-      discovery: {
-        namespace: 'discovery',
-        version: '1.0.0',
-        data: {
-          discoveredVia: candidate.connectorCategory,
-          liveDetails: candidate.liveDetails ?? {},
-        },
-      },
-    },
-    createdAt: nowIso,
-    updatedAt: nowIso,
-  };
-}
-
 export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProps) {
   const [restUrl, setRestUrl] = useState('https://api.github.com');
   const [peerUrl, setPeerUrl] = useState('');
@@ -955,13 +813,21 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
       return handleRegister('remote_rest', candidate.endpointUri);
     }
 
-    // Register any discovered BLE, USB, Serial, HID, Media, Browser, Hotspot, TCP/UDP/WS/MQTT/CoAP device
-    // as a valid USIC v1.0 contract + formal URAL resource!
+    // Connect any discovered device with a real transport-backed DeviceSessionConnector
+    // (or honest detected_only bridge-required status) + formal URAL resource!
     setBusy(true);
     setNotice(null);
     try {
-      const contract = buildUsicContractForDiscoveredDevice(candidate);
-      await soscApi.registerCustomContract(contract, true);
+      const connected = await soscApi.connectDiscoveredDevice({
+        systemId: candidate.systemId,
+        name: candidate.name,
+        classification: candidate.classification || 'hardware_device',
+        connectorCategory: candidate.connectorCategory,
+        endpointUri: String(candidate.endpointUri || `device://${candidate.systemId}`),
+        manufacturerName: String(candidate.liveDetails?.manufacturer || candidate.connectorCategory || 'Discovered Device'),
+        discoveredVia: candidate.connectorCategory,
+        liveDetails: candidate.liveDetails ?? {},
+      });
       await soscApi.registerUdcaResource({
         resourceKey: `device:${candidate.systemId}`,
         displayName: candidate.name,
@@ -978,9 +844,11 @@ export function DiscoveryView({ history, systems, onRefresh }: DiscoveryViewProp
         tags: [candidate.connectorCategory, candidate.origin],
       });
       await onRefresh();
+      const readiness = connected?.session?.executionReadiness ?? 'connected_unverified';
+      const note = connected?.session?.sessionNote ?? '';
       setNotice({
         tone: 'positive',
-        text: `Registered "${candidate.name}" (${candidate.systemId}) into USIC Registry, Security Identity, and URAL Resource Registry.`,
+        text: `Connected "${candidate.name}" (${candidate.systemId}) · readiness=${readiness} · ${connected?.operations?.length ?? 0} operation(s) wired into EAC. ${note}`,
       });
     } catch (err) {
       setNotice({ tone: 'negative', text: (err as Error).message });

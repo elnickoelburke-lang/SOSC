@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
 import net from 'node:net';
 import { promisify } from 'node:util';
-import { USICContract, USICOperationDefinition } from '../../usic/types.js';
+import { OperationDefinition, USICContract } from '../../usic/types.js';
+import { fetchPeerEndpoint } from '../../udca/federation.js';
 import { BaseConnector } from '../base-connector.js';
 import { ConnectorCategory, ConnectorOperationRequest } from '../types.js';
 import { safeOutboundFetch } from './generic-rest.js';
@@ -32,6 +33,7 @@ export interface DeviceSessionSpec {
   adbSerial?: string;
   authBearerToken?: string;
   discoveredVia?: string;
+  allowPrivateLanFederation?: boolean;
   liveDetails?: Record<string, unknown>;
 }
 
@@ -169,9 +171,23 @@ export class DeviceSessionConnector extends BaseConnector {
       timeoutMs: 6000,
       retryLimit: 1,
       metadata: {
+        connectorKind: 'device_session',
         transportKind: spec.transportKind,
         discoveredVia: spec.discoveredVia ?? spec.transportKind,
         adbSerial: spec.adbSerial,
+        allowPrivateLanFederation: Boolean(spec.allowPrivateLanFederation),
+        deviceSessionSpec: {
+          systemId: spec.systemId,
+          name: spec.name,
+          classification: spec.classification,
+          transportKind: spec.transportKind,
+          endpointUri: spec.endpointUri,
+          manufacturerName: spec.manufacturerName,
+          adbSerial: spec.adbSerial,
+          discoveredVia: spec.discoveredVia,
+          allowPrivateLanFederation: Boolean(spec.allowPrivateLanFederation),
+          liveDetails: spec.liveDetails,
+        },
       },
     };
   }
@@ -184,9 +200,9 @@ export class DeviceSessionConnector extends BaseConnector {
       case 'http_endpoint':
         return 'rest_service';
       case 'tcp_socket':
-        return 'iot_device';
+        return 'ethernet';
       default:
-        return 'hardware_device';
+        return 'third_party';
     }
   }
 
@@ -243,32 +259,29 @@ export class DeviceSessionConnector extends BaseConnector {
     try {
       if (this.spec.transportKind === 'udca_peer_http') {
         const base = this.spec.endpointUri.replace(/\/+$/, '');
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        try {
-          const res = await fetch(`${base}/api/v1/udca/node-manifest`, {
-            method: 'GET',
-            signal: controller.signal,
-            headers: {
-              Accept: 'application/json',
-              ...(this.spec.authBearerToken ? { Authorization: `Bearer ${this.spec.authBearerToken}` } : {}),
-            },
-          });
-          if (res.ok) {
-            return { ok: true, note: `Verified live UDCA peer HTTP session (${res.status}) at ${base}.` };
-          }
-          const fallback = await fetch(`${base}/api/v1/overview`, {
-            method: 'GET',
-            signal: controller.signal,
-            headers: { Accept: 'application/json' },
-          });
-          if (fallback.ok) {
-            return { ok: true, note: `Verified live SoSC HTTP session (${fallback.status}) at ${base}.` };
-          }
-          return { ok: false, note: `Peer at ${base} responded with HTTP ${res.status}.` };
-        } finally {
-          clearTimeout(timer);
+        const headers: Record<string, string> = {
+          Accept: 'application/json',
+          ...(this.spec.authBearerToken ? { Authorization: `Bearer ${this.spec.authBearerToken}` } : {}),
+        };
+        const res = await fetchPeerEndpoint(`${base}/api/v1/udca/node-manifest`, {
+          method: 'GET',
+          timeoutMs,
+          headers,
+          allowPrivateLanFederation: Boolean(this.spec.allowPrivateLanFederation),
+        });
+        if (res.ok) {
+          return { ok: true, note: `Verified live UDCA peer HTTP session (${res.status}) at ${base}.` };
         }
+        const fallback = await fetchPeerEndpoint(`${base}/api/v1/overview`, {
+          method: 'GET',
+          timeoutMs,
+          headers: { Accept: 'application/json' },
+          allowPrivateLanFederation: Boolean(this.spec.allowPrivateLanFederation),
+        });
+        if (fallback.ok) {
+          return { ok: true, note: `Verified live SoSC HTTP session (${fallback.status}) at ${base}.` };
+        }
+        return { ok: false, note: `Peer at ${base} responded with HTTP ${res.status}.` };
       }
 
       if (this.spec.transportKind === 'http_endpoint') {
@@ -330,7 +343,7 @@ export class DeviceSessionConnector extends BaseConnector {
         : 'http';
 
     const capabilities: USICContract['capabilities'] = [];
-    const operations: USICOperationDefinition[] = [];
+    const operations: OperationDefinition[] = [];
     const permissions: USICContract['permissions'] = [];
 
     if (this.spec.transportKind === 'udca_peer_http') {
@@ -818,34 +831,29 @@ export class DeviceSessionConnector extends BaseConnector {
 
       const fetchPeerJson = async (relPath: string, method: 'GET' | 'POST' = 'GET', body?: unknown) => {
         const started = Date.now();
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        const res = await fetchPeerEndpoint(`${base}${relPath}`, {
+          method,
+          timeoutMs,
+          headers: body ? { ...headers, 'Content-Type': 'application/json' } : headers,
+          body: body ? JSON.stringify(body) : undefined,
+          allowPrivateLanFederation: Boolean(this.spec.allowPrivateLanFederation),
+        });
+        const text = await res.text();
+        let json: unknown = null;
         try {
-          const res = await fetch(`${base}${relPath}`, {
-            method,
-            signal: controller.signal,
-            headers: body ? { ...headers, 'Content-Type': 'application/json' } : headers,
-            body: body ? JSON.stringify(body) : undefined,
-          });
-          const text = await res.text();
-          let json: unknown = null;
-          try {
-            json = text ? JSON.parse(text) : null;
-          } catch {
-            json = { rawPreview: text.slice(0, 400) };
-          }
-          if (!res.ok) {
-            throw new Error(`Peer ${base}${relPath} returned HTTP ${res.status}: ${text.slice(0, 200)}`);
-          }
-          return {
-            statusCode: res.status,
-            latencyMs: Math.max(1, Date.now() - started),
-            endpoint: `${base}${relPath}`,
-            data: json,
-          };
-        } finally {
-          clearTimeout(timer);
+          json = text ? JSON.parse(text) : null;
+        } catch {
+          json = { rawPreview: text.slice(0, 400) };
         }
+        if (!res.ok) {
+          throw new Error(`Peer ${base}${relPath} returned HTTP ${res.status}: ${text.slice(0, 200)}`);
+        }
+        return {
+          statusCode: res.status,
+          latencyMs: Math.max(1, Date.now() - started),
+          endpoint: `${base}${relPath}`,
+          data: json,
+        };
       };
 
       if (operationId === 'op.peer.device_info') {

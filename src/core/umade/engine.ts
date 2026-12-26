@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { CentralIntelligenceEventBus } from '../brain/event-bus.js';
 import { SecurityEngine } from '../security/engine.js';
 import { StorageAdapter } from '../storage/storage.js';
 import { ResourceArbitrator } from '../udca/arbitrator.js';
@@ -10,6 +11,7 @@ import {
   compareVersionStrings,
   detectHostArchitectureProfile,
 } from './architecture-detector.js';
+import { inspectBinaryHeaderFile, verifyHeaderAgainstManifest } from './binary-inspector.js';
 import {
   computeFileSha256,
   UMADE_MANIFEST_SCHEMA_VERSION,
@@ -140,21 +142,24 @@ export class UmadeDeploymentEngine {
   private readonly authorizedTranslationEngines = new Set<string>([
     'fex_emu',
     'box64',
+    'box86',
     'qemu_user',
     'rosetta2',
     'windows_prism',
   ]);
   private readonly defaultArtifactRootDir: string;
+  private readonly eventBus?: CentralIntelligenceEventBus;
 
   constructor(
     private readonly storage: StorageAdapter,
     private readonly security: SecurityEngine,
     private readonly arbitrator: ResourceArbitrator,
-    options?: { artifactRootDir?: string }
+    options?: { artifactRootDir?: string; eventBus?: CentralIntelligenceEventBus }
   ) {
     this.defaultArtifactRootDir = path.resolve(
       options?.artifactRootDir ?? path.join(process.cwd(), '.sosc-workspace', 'umade-artifacts')
     );
+    this.eventBus = options?.eventBus;
   }
 
   async initialize(): Promise<void> {
@@ -1014,6 +1019,48 @@ export class UmadeDeploymentEngine {
         });
       }
 
+      // Step 7c: Optional magic-byte executable header inspection (UECTE)
+      if (req.verifyBinaryHeader) {
+        const headerInfo = await inspectBinaryHeaderFile(resolvedBinaryPath);
+        const headerCheck = verifyHeaderAgainstManifest(headerInfo, {
+          fileFormat: selectedEntry.fileFormat,
+          os: selectedEntry.os,
+          cpuArch: selectedEntry.cpuArch,
+          supportedArchitectures: selectedEntry.supportedArchitectures,
+        });
+        if (!headerCheck.matchesManifest) {
+          return await recordResult({
+            deploymentId,
+            componentId: req.componentId,
+            version: selectedEntry.version,
+            entryId: selectedEntry.entryId,
+            actorId: req.actorId,
+            targetNodeId,
+            status: 'rejected_integrity',
+            executionMode: 'none',
+            selectedAbi: selectedEntry.abi,
+            selectedOs: selectedEntry.os,
+            selectedArch: selectedEntry.cpuArch,
+            actualEnvironment: baseEnv,
+            verification: {
+              schemaValid: true,
+              signatureValid: true,
+              publisherTrusted: true,
+              checksumVerified: true,
+              dependenciesVerified: true,
+              permissionAuthorized: true,
+              arbitrationGranted: true,
+              revocationChecked: true,
+              leaseId,
+            },
+            reason: `Binary header verification failed: ${headerCheck.mismatches.join(' ')}`,
+            hardwareValidation: profile.hardwareValidation,
+            startedAt,
+            completedAt: new Date().toISOString(),
+          });
+        }
+      }
+
       // Step 9: Execute verified binary only if requested and host-executable
       let executionResult: UmadeDeploymentRecord['executionResult'] = {
         executed: false,
@@ -1027,7 +1074,7 @@ export class UmadeDeploymentEngine {
         try {
           const safeArgs = (req.executionArgs ?? []).map((a) => String(a).slice(0, 256)).slice(0, 16);
           const { stdout, stderr } = await execFileAsync(resolvedBinaryPath, safeArgs, {
-            timeout: 10_000,
+            timeout: typeof req.timeoutMs === 'number' && req.timeoutMs > 0 ? Math.min(60_000, req.timeoutMs) : 10_000,
             maxBuffer: 256 * 1024,
             windowsHide: true,
           });

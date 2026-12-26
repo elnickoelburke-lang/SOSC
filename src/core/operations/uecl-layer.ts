@@ -13,7 +13,7 @@ import type { UniversalNodeIdentityManager } from '../udca/identity.js';
 import type { UniversalProtocolFabric } from '../upf/fabric.js';
 import type { IndustrialProtocolId } from '../upf/industrial-protocols.js';
 import type { WindowsHostAgentManager } from '../windows/windows-host-agent.js';
-import type { UniversalDeviceDiscoveryEngine } from '../udide/orchestrator.js';
+import type { UdideAdvisoryPort } from '../udide/advisory-port.js';
 import { UniversalOperationCatalogue } from './catalogue.js';
 import {
   AdapterVerificationStatus,
@@ -184,7 +184,7 @@ export class UniversalExecutionCompatibilityLayer {
   readonly cache: TranslationBlockCache;
   readonly nativeBridges: NativeBridgeRegistry;
   readonly profiles: CompatibilityProfileManager;
-  private udide?: UniversalDeviceDiscoveryEngine;
+  private udide?: UdideAdvisoryPort;
   private executionOutcomeListener?: (evt: UeclExecutionOutcomeEvent) => Promise<void> | void;
 
   constructor(
@@ -215,7 +215,7 @@ export class UniversalExecutionCompatibilityLayer {
     this.profiles = deps.profiles ?? new CompatibilityProfileManager();
   }
 
-  setUdide(udide: UniversalDeviceDiscoveryEngine): void {
+  setUdide(udide: UdideAdvisoryPort): void {
     this.udide = udide;
   }
 
@@ -647,30 +647,32 @@ export class UniversalExecutionCompatibilityLayer {
           new Set([...ir.selectedImplementation.requiredPermissions, ...(opDef?.requiredPermissions ?? [])])
         );
         if (reqScopes.length > 0) {
-          const activeGrants = this.deps.security.listGrants().filter((g) => g.status === 'active');
-          const missing = reqScopes.filter(
-            (scope) =>
-              !activeGrants.some(
-                (g) =>
-                  g.subjectSystemId === ORCHESTRATOR_SYSTEM_ID &&
-                  g.targetSystemId === targetSysId &&
-                  g.capabilityId === capId &&
-                  g.scopes.includes(scope)
-              )
-          );
-          if (missing.length > 0) {
+          const authDecision = await this.deps.security.authorize({
+            subjectSystemId: ORCHESTRATOR_SYSTEM_ID,
+            targetSystemId: targetSysId,
+            capabilityId: capId,
+            operationId: opId ?? ir.genericOperation.operationKey,
+            requiredScopes: reqScopes,
+            correlationId: ir.irId,
+          });
+          if (!authDecision.allowed) {
             await this.deps.security.recordAudit({
               category: 'permission_revocation',
               actorId: options.actorId,
               action: 'uecl_live_permission_denied',
               targetSystemId: targetSysId,
               outcome: 'denied',
-              details: { irId: ir.irId, capId, missingScopes: missing },
+              details: {
+                irId: ir.irId,
+                capId,
+                missingScopes: authDecision.missingScopes,
+                reason: authDecision.reason,
+              },
             });
             return makeFailResult(
               'denied',
               'PERMISSION_DENIED',
-              `Live SecurityEngine verification denied execution: missing active grant(s) [${missing.join(', ')}] on "${targetSysId}".`
+              `Live SecurityEngine verification denied execution: ${authDecision.reason} [${authDecision.missingScopes.join(', ')}] on "${targetSysId}".`
             );
           }
         }

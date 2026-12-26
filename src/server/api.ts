@@ -3,6 +3,7 @@ import os from 'node:os';
 import {
   CONNECTOR_CATEGORY_CATALOG,
   EXAMPLE_CONTRACTS,
+  ORCHESTRATOR_SYSTEM_ID,
   PresentationEncoding,
   SaieCandidateInput,
   SdimAssuranceTier,
@@ -311,6 +312,7 @@ export function createApiRouter(
   router.delete('/registry/systems/:systemId', sessionGuard.requireOperatorSession, async (req, res) => {
     try {
       const systemId = String(req.params.systemId);
+      const actorId = getOperatorId(req);
       const connector = platform.connectors.getConnectorBySystemId(systemId);
       if (connector) {
         await platform.connectors.unregisterConnector(connector.connectorId);
@@ -318,12 +320,52 @@ export function createApiRouter(
       await platform.bus.unregisterEndpoint(systemId);
       platform.hybrid.unregisterLocalSubsystem(systemId);
       await platform.hybrid.flush();
+
+      // Reclaim URAL leases, cancel queued waiters, and pause ARE routines targeting this system
+      const reclaimedByRes = await platform.arbitrator.reclaimLeasesForResource(
+        `cap:${systemId}:`,
+        `System "${systemId}" unregistered by ${actorId}`,
+        { prefixMatch: true, cancelQueued: true }
+      );
+      const reclaimedByActor = await platform.arbitrator.revokeActorAccess(
+        systemId,
+        `System "${systemId}" unregistered by ${actorId}`
+      );
+      const pausedRoutines = await platform.operations.are.handleDeviceDisconnect(
+        systemId,
+        `System "${systemId}" unregistered by ${actorId}`
+      );
+
       const removed = await platform.registry.unregisterSystem(systemId);
       if (!removed) {
         sendError(res, 404, 'SYSTEM_NOT_FOUND', `System "${systemId}" not found.`);
         return;
       }
-      res.json({ removed: true, systemId });
+
+      await platform.security.recordAudit({
+        category: 'identity',
+        actorId,
+        targetSystemId: systemId,
+        action: 'unregister_system_cleanup',
+        outcome: 'allowed',
+        details: {
+          reclaimedLeases:
+            reclaimedByRes.reclaimedLeases.length + reclaimedByActor.reclaimedLeases.length,
+          cancelledWaiters:
+            reclaimedByRes.cancelledQueueEntries.length + reclaimedByActor.cancelledQueueEntries.length,
+          pausedRoutines: pausedRoutines.pausedRoutineIds.length,
+        },
+      });
+      platform.uecte.invalidateCache();
+      res.json({
+        removed: true,
+        systemId,
+        reclaimedLeasesCount:
+          reclaimedByRes.reclaimedLeases.length + reclaimedByActor.reclaimedLeases.length,
+        cancelledWaitersCount:
+          reclaimedByRes.cancelledQueueEntries.length + reclaimedByActor.cancelledQueueEntries.length,
+        pausedRoutineIds: pausedRoutines.pausedRoutineIds,
+      });
     } catch (err) {
       sendError(res, 400, 'UNREGISTER_ERROR', (err as Error).message);
     }
@@ -483,14 +525,26 @@ export function createApiRouter(
     }
   });
 
-  // 7. SECURITY AND TRUST
-  router.get('/security', (_req, res) => {
+  // 7. SECURITY AND TRUST (redacts detailed audit payloads for unauthenticated callers)
+  router.get('/security', (req, res) => {
+    const isAuthenticated = Boolean(sessionGuard.verifyBearer(req.header('Authorization')));
+    const audits = platform.security.listAuditRecords(120);
     res.json({
       summary: platform.security.getSecuritySummary(),
       identities: platform.security.listIdentities(),
       requests: platform.security.listPermissionRequests(),
       grants: platform.security.listGrants(),
-      audits: platform.security.listAuditRecords(120),
+      audits: isAuthenticated
+        ? audits
+        : audits.map((a) => ({
+            auditId: a.auditId,
+            timestamp: a.timestamp,
+            category: a.category,
+            action: a.action,
+            outcome: a.outcome,
+            targetSystemId: a.targetSystemId,
+            redacted: true,
+          })),
     });
   });
 
@@ -1437,7 +1491,6 @@ export function createApiRouter(
           resourceKey: payload.resourceKey,
           allowRemote: false,
           allowFailover: false,
-          skipSecurityCheck: true,
         });
         return {
           requestId: payload.requestId,
@@ -1463,9 +1516,15 @@ export function createApiRouter(
           requestId: execResult.requestId,
           durationMs: execResult.durationMs,
           leaseId: execResult.leaseId,
+          errorCode: execResult.error?.code,
         },
       });
-      res.status(execResult.succeeded ? 200 : 422).json(execResult);
+      const statusCode = execResult.succeeded
+        ? 200
+        : execResult.error?.code === 'PERMISSION_DENIED'
+        ? 403
+        : 422;
+      res.status(statusCode).json(execResult);
     } catch (err) {
       const message = (err as Error).message;
       const lower = message.toLowerCase();
@@ -1635,8 +1694,22 @@ export function createApiRouter(
     }
   });
 
+  const sdimChallengeRates = new Map<string, { count: number; resetAt: number }>();
+
   router.post('/sdim/auth/challenge', (req, res) => {
     try {
+      const clientKey = req.ip || 'unknown';
+      const now = Date.now();
+      const bucket = sdimChallengeRates.get(clientKey);
+      if (bucket && bucket.resetAt > now && bucket.count >= 30) {
+        sendError(res, 429, 'SDIM_CHALLENGE_RATE_LIMITED', 'Too many challenge requests. Try again shortly.');
+        return;
+      }
+      if (!bucket || bucket.resetAt <= now) {
+        sdimChallengeRates.set(clientKey, { count: 1, resetAt: now + 60_000 });
+      } else {
+        bucket.count += 1;
+      }
       const expectedResponderNodeId =
         typeof req.body?.expectedResponderNodeId === 'string'
           ? req.body.expectedResponderNodeId.trim()
@@ -4803,6 +4876,8 @@ export function createApiRouter(
         preferredTranslationEngine: body.preferredTranslationEngine,
         executeAfterVerify: body.executeAfterVerify === true,
         executionArgs: Array.isArray(body.executionArgs) ? body.executionArgs.map(String) : undefined,
+        verifyBinaryHeader: body.verifyBinaryHeader === true,
+        timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
       });
       res.status(record.status === 'succeeded' ? 200 : 409).json(record);
     } catch (err) {
@@ -4848,11 +4923,1094 @@ export function createApiRouter(
         },
         getOperatorId(req)
       );
+      platform.uecte.invalidateCache();
       res.json({ revocation: record });
     } catch (err) {
       sendError(res, 400, 'UMADE_REVOKE_ERROR', (err as Error).message);
     }
   });
 
+  // UECTE — Heterogeneous Hardware Profiler, 10-Factor Adaptive Planner & Authenticated Peer Delegation
+  router.get('/umade/hardware', (_req, res) => {
+    try {
+      res.json({ hardware: platform.uecte.getHardwareProfile() });
+    } catch (err) {
+      sendError(res, 500, 'UECTE_HARDWARE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/umade/plan', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const componentId = typeof body.componentId === 'string' ? body.componentId.trim() : '';
+      if (!componentId) {
+        sendError(res, 400, 'UECTE_INVALID_PLAN', 'componentId is required.');
+        return;
+      }
+      const plan = platform.uecte.planExecution({
+        componentId,
+        targetProfile: body.targetProfile,
+        requiredAccelerator: body.requiredAccelerator,
+        allowRemotePeers: body.allowRemotePeers !== false,
+        version: typeof body.version === 'string' ? body.version : undefined,
+      });
+      res.json(plan);
+    } catch (err) {
+      sendError(res, 400, 'UECTE_PLAN_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/umade/delegate', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const componentId = typeof body.componentId === 'string' ? body.componentId.trim() : '';
+      const targetPeerNodeId = typeof body.targetPeerNodeId === 'string' ? body.targetPeerNodeId.trim() : '';
+      if (!componentId || !targetPeerNodeId) {
+        sendError(res, 400, 'UECTE_INVALID_DELEGATION', 'componentId and targetPeerNodeId are required.');
+        return;
+      }
+      const record = await platform.uecte.delegateToAuthorizedPeer({
+        componentId,
+        targetPeerNodeId,
+        actorId: getOperatorId(req),
+        entryId: typeof body.entryId === 'string' ? body.entryId : undefined,
+        requiredAccelerator: body.requiredAccelerator,
+        timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
+      });
+      res.status(record.status === 'authorized_and_dispatched' ? 200 : 409).json(record);
+    } catch (err) {
+      sendError(res, 400, 'UECTE_DELEGATE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/umade/delegations', (_req, res) => {
+    try {
+      res.json({ delegations: platform.uecte.listDelegations(40) });
+    } catch (err) {
+      sendError(res, 500, 'UECTE_DELEGATIONS_ERROR', (err as Error).message);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Operational Device Sessions — Live Connect, Device Operations & Authorized Execution
+  // ---------------------------------------------------------------------------
+  router.post('/devices/connect', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const systemId = typeof body.systemId === 'string' ? body.systemId.trim() : '';
+      const name = typeof body.name === 'string' ? body.name.trim() : systemId;
+      const endpointUri = typeof body.endpointUri === 'string' ? body.endpointUri.trim() : '';
+      if (!systemId) {
+        sendError(res, 400, 'INVALID_DEVICE_CONNECT', 'systemId is required.');
+        return;
+      }
+      const connected = await platform.connectDiscoveredDevice({
+        systemId,
+        name,
+        classification: body.classification,
+        transportKind: body.transportKind,
+        connectorCategory: typeof body.connectorCategory === 'string' ? body.connectorCategory : undefined,
+        endpointUri,
+        manufacturerName: typeof body.manufacturerName === 'string' ? body.manufacturerName : undefined,
+        adbSerial: typeof body.adbSerial === 'string' ? body.adbSerial : undefined,
+        authBearerToken: typeof body.authBearerToken === 'string' ? body.authBearerToken : undefined,
+        discoveredVia: typeof body.discoveredVia === 'string' ? body.discoveredVia : undefined,
+        liveDetails: body.liveDetails && typeof body.liveDetails === 'object' ? body.liveDetails : undefined,
+      });
+      await platform.security.recordAudit({
+        category: 'identity',
+        actorId: getOperatorId(req),
+        targetSystemId: systemId,
+        action: 'device_session_connected',
+        outcome: 'allowed',
+        details: {
+          transportKind: connected.session.transportKind,
+          executionReadiness: connected.session.executionReadiness,
+          sessionVerified: connected.session.sessionVerified,
+        },
+      });
+      res.status(201).json(connected);
+    } catch (err) {
+      sendError(res, 400, 'DEVICE_CONNECT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/devices/:systemId/operations', (req, res) => {
+    try {
+      const systemId = String(req.params.systemId);
+      const profile = platform.eac.getDeviceOperationalProfile(systemId);
+      if (!profile) {
+        sendError(res, 404, 'DEVICE_NOT_FOUND', `Device "${systemId}" is not registered.`);
+        return;
+      }
+      res.json(profile);
+    } catch (err) {
+      sendError(res, 500, 'DEVICE_OPERATIONS_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/devices/:systemId/execute', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const systemId = String(req.params.systemId);
+      const body = req.body ?? {};
+      const operationId = typeof body.operationId === 'string' ? body.operationId.trim() : '';
+      if (!operationId) {
+        sendError(res, 400, 'INVALID_DEVICE_OPERATION', 'operationId is required.');
+        return;
+      }
+      const actionId = operationId.startsWith('usic:') ? operationId : `usic:${systemId}:${operationId}`;
+      const parameters =
+        body.parameters && typeof body.parameters === 'object' ? (body.parameters as Record<string, unknown>) : {};
+      const command = await platform.eac.submitCommand({
+        requestedBy: getOperatorId(req),
+        title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : `Device operation ${operationId} on ${systemId}`,
+        intentSummary: `Authorized execution of ${operationId} on ${systemId}`,
+        steps: [
+          {
+            actionId,
+            targetSystemId: systemId,
+            parameters,
+          },
+        ],
+        source: 'device_operations',
+      });
+      res.status(command.status === 'failed' || command.status === 'rejected' ? 409 : 200).json({ command });
+    } catch (err) {
+      sendError(res, 400, 'DEVICE_EXECUTE_ERROR', (err as Error).message);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Central Intelligence Supervisor & Live Operational Event Stream (SSE)
+  // ---------------------------------------------------------------------------
+  router.get('/brain/supervisor/status', (_req, res) => {
+    try {
+      res.json(platform.supervisor.getStatusSnapshot());
+    } catch (err) {
+      sendError(res, 500, 'SUPERVISOR_STATUS_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/brain/supervisor/cycle', sessionGuard.requireOperatorSession, async (_req, res) => {
+    try {
+      const trace = await platform.supervisor.runCycle('manual_trigger');
+      res.json(trace);
+    } catch (err) {
+      sendError(res, 400, 'SUPERVISOR_CYCLE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/brain/supervisor/event', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const type = typeof body.type === 'string' ? body.type.trim() : '';
+      const summary = typeof body.summary === 'string' ? body.summary.trim() : '';
+      if (!type || !summary) {
+        sendError(res, 400, 'SUPERVISOR_INVALID_EVENT', 'type and summary are required.');
+        return;
+      }
+      const evt = platform.eventBus.publish({
+        source: (typeof body.source === 'string' ? body.source : 'operations') as any,
+        type: type as any,
+        severity: (['info', 'warning', 'critical'].includes(body.severity) ? body.severity : 'info') as any,
+        subjectId: typeof body.subjectId === 'string' ? body.subjectId : undefined,
+        summary,
+        payload: body.payload && typeof body.payload === 'object' ? body.payload : {},
+      });
+      res.status(202).json({ event: evt });
+    } catch (err) {
+      sendError(res, 400, 'SUPERVISOR_EVENT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/brain/supervisor/telemetry', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const snap = platform.supervisor.ingestDeviceTelemetry({
+        sourceNodeId:
+          typeof body.sourceNodeId === 'string' && body.sourceNodeId.trim()
+            ? body.sourceNodeId.trim()
+            : platform.nodeIdentity.getNodeId(),
+        batteryPct: typeof body.batteryPct === 'number' ? body.batteryPct : undefined,
+        isCharging: typeof body.isCharging === 'boolean' ? body.isCharging : undefined,
+        thermalStatus: body.thermalStatus,
+      });
+      res.json({ resourceTelemetry: snap });
+    } catch (err) {
+      sendError(res, 400, 'SUPERVISOR_TELEMETRY_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/brain/supervisor/proposals/:proposalId/resolve', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const decision = req.body?.decision === 'approve' ? 'approve' : req.body?.decision === 'reject' ? 'reject' : null;
+      if (!decision) {
+        sendError(res, 400, 'SUPERVISOR_INVALID_DECISION', 'decision must be "approve" or "reject".');
+        return;
+      }
+      const updated = await platform.supervisor.resolveProposal(
+        String(req.params.proposalId),
+        decision,
+        getOperatorId(req),
+        typeof req.body?.note === 'string' ? req.body.note : undefined
+      );
+      res.json({ proposal: updated });
+    } catch (err) {
+      sendError(res, 400, 'SUPERVISOR_RESOLVE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/brain/supervisor/policies/:actionKind', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const updated = await platform.supervisor.updatePolicy(
+        String(req.params.actionKind) as any,
+        {
+          autonomousAllowed: typeof body.autonomousAllowed === 'boolean' ? body.autonomousAllowed : undefined,
+          requireOperatorApproval: typeof body.requireOperatorApproval === 'boolean' ? body.requireOperatorApproval : undefined,
+          maxPriorityAutoExecute: typeof body.maxPriorityAutoExecute === 'number' ? body.maxPriorityAutoExecute : undefined,
+        },
+        getOperatorId(req)
+      );
+      res.json({ policy: updated });
+    } catch (err) {
+      sendError(res, 400, 'SUPERVISOR_POLICY_ERROR', (err as Error).message);
+    }
+  });
+
+  router.get('/stream/events', (req, res) => {
+    const isAuthenticated = Boolean(sessionGuard.verifyBearer(req.header('Authorization')));
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+    const sanitizeEvt = (evt: any) =>
+      isAuthenticated
+        ? evt
+        : {
+            eventId: evt.eventId,
+            timestamp: evt.timestamp,
+            source: evt.source,
+            type: evt.type,
+            severity: evt.severity,
+            subjectId: evt.subjectId,
+            summary: evt.summary,
+          };
+
+    const writeEvent = (eventName: string, data: unknown) => {
+      try {
+        res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+      } catch {
+        // Client disconnected
+      }
+    };
+
+    writeEvent('init', {
+      connectedAt: new Date().toISOString(),
+      authenticated: isAuthenticated,
+      supervisorActive: platform.supervisor.getStatusSnapshot().active,
+      cadence: platform.supervisor.getStatusSnapshot().cadence,
+      recentEvents: platform.eventBus.listRecent(15).map(sanitizeEvt),
+    });
+
+    const unsubscribe = platform.eventBus.subscribe((evt) => {
+      writeEvent('operational_event', sanitizeEvt(evt));
+    });
+
+    const keepalive = setInterval(() => {
+      try {
+        res.write(`: keepalive ${Date.now()}\n\n`);
+      } catch {
+        // Ignore
+      }
+    }, 25_000);
+    if (typeof keepalive.unref === 'function') keepalive.unref();
+
+    req.on('close', () => {
+      clearInterval(keepalive);
+      unsubscribe();
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // UBDE — Universal Binary Decoding & Encoding Engine API
+  // ---------------------------------------------------------------------------
+  const parseUbdeInputBuffer = (body: Record<string, unknown>): Buffer => {
+    const maxBytes = platform.ubde.securityLimits.maxInputBytes;
+    if (typeof body.hex === 'string' && body.hex.trim().length > 0) {
+      const clean = body.hex.replace(/[\s:-]+/g, '').replace(/^0x/i, '');
+      if (!/^[0-9a-fA-F]+$/.test(clean) || clean.length % 2 !== 0) {
+        throw new Error('hex must be a valid even-length hexadecimal string.');
+      }
+      if (clean.length / 2 > maxBytes) {
+        throw new Error(`Input exceeds maximum allowed size (${maxBytes} bytes).`);
+      }
+      return Buffer.from(clean, 'hex');
+    }
+    if (typeof body.base64 === 'string' && body.base64.trim().length > 0) {
+      const raw = Buffer.from(body.base64.trim(), 'base64');
+      if (raw.byteLength > maxBytes) {
+        throw new Error(`Input exceeds maximum allowed size (${maxBytes} bytes).`);
+      }
+      return raw;
+    }
+    if (typeof body.utf8 === 'string') {
+      const raw = Buffer.from(body.utf8, 'utf8');
+      if (raw.byteLength > maxBytes) {
+        throw new Error(`Input exceeds maximum allowed size (${maxBytes} bytes).`);
+      }
+      return raw;
+    }
+    throw new Error('Provide binary input via "hex", "base64", or "utf8".');
+  };
+
+  router.get('/ubde/overview', (_req, res) => {
+    res.json(platform.ubde.getOverview());
+  });
+
+  router.post('/ubde/inspect', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const buf = parseUbdeInputBuffer(body);
+      const verifyChecksum =
+        body.checksumAlgorithm && typeof body.checksumAlgorithm === 'string'
+          ? {
+              algorithm: body.checksumAlgorithm as any,
+              expectedHex: typeof body.expectedChecksumHex === 'string' ? body.expectedChecksumHex : undefined,
+            }
+          : undefined;
+      const result = platform.ubde.inspect(buf, {
+        sourceDeviceId: typeof body.sourceDeviceId === 'string' ? body.sourceDeviceId : undefined,
+        endianness: body.endianness === 'LE' ? 'LE' : 'BE',
+        verifyChecksum,
+      });
+      res.json(result);
+    } catch (err) {
+      sendError(res, 400, 'UBDE_INSPECT_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/ubde/decode', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const buf = parseUbdeInputBuffer(body);
+      const result = platform.ubde.decode(buf, {
+        format: typeof body.format === 'string' && body.format.trim() ? body.format.trim() : undefined,
+        schemaId: typeof body.schemaId === 'string' && body.schemaId.trim() ? body.schemaId.trim() : undefined,
+        endianness: body.endianness === 'LE' ? 'LE' : body.endianness === 'BE' ? 'BE' : undefined,
+        sourceDeviceId: typeof body.sourceDeviceId === 'string' ? body.sourceDeviceId : undefined,
+        tlvBerMode: Boolean(body.tlvBerMode),
+        verifyChecksum:
+          typeof body.checksumAlgorithm === 'string' && body.checksumAlgorithm
+            ? {
+                algorithm: body.checksumAlgorithm as any,
+                expectedHex: typeof body.expectedChecksumHex === 'string' ? body.expectedChecksumHex : undefined,
+              }
+            : undefined,
+      });
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      sendError(res, 400, 'UBDE_DECODE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/ubde/encode', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const format = typeof body.format === 'string' ? body.format.trim() : '';
+      if (!format) {
+        sendError(res, 400, 'UBDE_MISSING_FORMAT', 'Target format is required.');
+        return;
+      }
+      const result = platform.ubde.encode(body.data, {
+        format,
+        schemaId: typeof body.schemaId === 'string' && body.schemaId.trim() ? body.schemaId.trim() : undefined,
+        endianness: body.endianness === 'LE' ? 'LE' : body.endianness === 'BE' ? 'BE' : undefined,
+        tlvBerMode: Boolean(body.tlvBerMode),
+        canonical: Boolean(body.canonical),
+        appendChecksum:
+          typeof body.appendChecksum === 'string' && body.appendChecksum ? (body.appendChecksum as any) : undefined,
+      });
+      const { buffer: _omitBuf, ...serializable } = result;
+      res.status(result.ok ? 200 : 422).json(serializable);
+    } catch (err) {
+      sendError(res, 400, 'UBDE_ENCODE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/ubde/translate', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const buf = parseUbdeInputBuffer(body);
+      const targetFormat = typeof body.targetFormat === 'string' ? body.targetFormat.trim() : '';
+      if (!targetFormat) {
+        sendError(res, 400, 'UBDE_MISSING_TARGET_FORMAT', 'targetFormat is required.');
+        return;
+      }
+      const record = await platform.ubde.translate({
+        rawBuffer: buf,
+        sourceFormat:
+          typeof body.sourceFormat === 'string' && body.sourceFormat.trim() ? body.sourceFormat.trim() : undefined,
+        targetFormat,
+        sourceSchemaId:
+          typeof body.sourceSchemaId === 'string' && body.sourceSchemaId.trim() ? body.sourceSchemaId.trim() : undefined,
+        targetSchemaId:
+          typeof body.targetSchemaId === 'string' && body.targetSchemaId.trim() ? body.targetSchemaId.trim() : undefined,
+        sourceDeviceId: typeof body.sourceDeviceId === 'string' ? body.sourceDeviceId : undefined,
+        targetSystemId:
+          typeof body.targetSystemId === 'string' && body.targetSystemId.trim() ? body.targetSystemId.trim() : undefined,
+        targetOperationId:
+          typeof body.targetOperationId === 'string' && body.targetOperationId.trim()
+            ? body.targetOperationId.trim()
+            : undefined,
+        actorId:
+          typeof body.actorId === 'string' && body.actorId.trim() ? body.actorId.trim() : ORCHESTRATOR_SYSTEM_ID,
+        endianness: body.endianness === 'LE' ? 'LE' : body.endianness === 'BE' ? 'BE' : undefined,
+        targetEndianness:
+          body.targetEndianness === 'LE' ? 'LE' : body.targetEndianness === 'BE' ? 'BE' : undefined,
+        appendChecksum:
+          typeof body.appendChecksum === 'string' && body.appendChecksum ? (body.appendChecksum as any) : undefined,
+        transmit: Boolean(body.transmit),
+      });
+      const httpCode =
+        record.status === 'translated' || record.status === 'translated_and_transmitted'
+          ? 200
+          : record.status === 'rejected_authorization'
+            ? 403
+            : record.status === 'rejected_arbitration'
+              ? 409
+              : 422;
+      res.status(httpCode).json(record);
+    } catch (err) {
+      sendError(res, 400, 'UBDE_TRANSLATE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/ubde/recommend-hardware', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rec = platform.ubde.recommendEncodingForTarget({
+        deviceId: typeof body.deviceId === 'string' ? body.deviceId : undefined,
+        architecture: typeof body.architecture === 'string' ? body.architecture : undefined,
+        endianness: body.endianness === 'BE' ? 'BE' : body.endianness === 'LE' ? 'LE' : undefined,
+        ramMb: typeof body.ramMb === 'number' ? body.ramMb : undefined,
+        maxPayloadBytes: typeof body.maxPayloadBytes === 'number' ? body.maxPayloadBytes : undefined,
+        supportedFormats: Array.isArray(body.supportedFormats)
+          ? body.supportedFormats.filter((v): v is string => typeof v === 'string')
+          : undefined,
+      });
+      res.json(rec);
+    } catch (err) {
+      sendError(res, 400, 'UBDE_RECOMMEND_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/ubde/schemas', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const created = await platform.ubde.registerSchema({
+        schemaId: String(body.schemaId ?? ''),
+        name: String(body.name ?? ''),
+        version: String(body.version ?? '1.0.0'),
+        format: String(body.format ?? 'protobuf'),
+        endianness: body.endianness === 'LE' ? 'LE' : 'BE',
+        description: String(body.description ?? ''),
+        fields: Array.isArray(body.fields) ? (body.fields as any) : [],
+      });
+      res.status(201).json({ schema: created });
+    } catch (err) {
+      sendError(res, 400, 'UBDE_SCHEMA_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/ubde/streams', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const mode = String(body.framingMode ?? 'length_prefix_u16be') as any;
+      const snapshot = platform.ubde.createStreamSession({
+        streamId: typeof body.streamId === 'string' && body.streamId.trim() ? body.streamId.trim() : undefined,
+        framing: {
+          mode,
+          delimiterHex: typeof body.delimiterHex === 'string' ? body.delimiterHex : undefined,
+          fixedSizeBytes: typeof body.fixedSizeBytes === 'number' ? body.fixedSizeBytes : undefined,
+          maxFrameBytes: typeof body.maxFrameBytes === 'number' ? body.maxFrameBytes : undefined,
+          maxBufferBytes: typeof body.maxBufferBytes === 'number' ? body.maxBufferBytes : undefined,
+        },
+        decodeOptions: {
+          format: typeof body.format === 'string' && body.format.trim() ? body.format.trim() : undefined,
+          schemaId: typeof body.schemaId === 'string' && body.schemaId.trim() ? body.schemaId.trim() : undefined,
+        },
+      });
+      res.status(201).json({ stream: snapshot });
+    } catch (err) {
+      sendError(res, 400, 'UBDE_STREAM_CREATE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/ubde/streams/:streamId/ingest', sessionGuard.requireOperatorSession, (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const chunk = parseUbdeInputBuffer(body);
+      const out = platform.ubde.ingestStreamChunk(String(req.params.streamId), chunk);
+      res.json({
+        snapshot: out.snapshot,
+        framesAssembledNow: out.frames.length,
+        framesHex: out.frames.map((f) => f.toString('hex')),
+        decoded: out.decoded,
+      });
+    } catch (err) {
+      sendError(res, 400, 'UBDE_STREAM_INGEST_ERROR', (err as Error).message);
+    }
+  });
+
+  router.delete('/ubde/streams/:streamId', sessionGuard.requireOperatorSession, (req, res) => {
+    const closed = platform.ubde.closeStreamSession(String(req.params.streamId));
+    res.json({ closed, streamId: String(req.params.streamId) });
+  });
+
+  // UBDE Semantic Representation & Compression Endpoints
+  router.post('/ubde/semantic/uir', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const uir = platform.ubde.semantic.buildUir(
+        (body.data ?? {}) as Record<string, unknown>,
+        typeof body.sourceFormat === 'string' ? body.sourceFormat : 'json',
+        typeof body.schemaId === 'string' && body.schemaId ? body.schemaId : undefined
+      );
+      res.json(uir);
+    } catch (err) {
+      sendError(res, 400, 'UBDE_UIR_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/ubde/semantic/compress', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await platform.ubde.compressSemantic({
+        input: body.input as any,
+        sourceFormat: typeof body.sourceFormat === 'string' ? body.sourceFormat : undefined,
+        schemaId: typeof body.schemaId === 'string' && body.schemaId ? body.schemaId : undefined,
+        contextChannelId: typeof body.contextChannelId === 'string' && body.contextChannelId ? body.contextChannelId : undefined,
+        fidelityMode: body.fidelityMode as any,
+        preferredStrategy: body.preferredStrategy as any,
+        lossyPolicyAuthorized: Boolean(body.lossyPolicyAuthorized),
+        errorTolerance: body.errorTolerance as any,
+        adaptiveContext: body.adaptiveContext as any,
+      });
+      const status = result.ok ? 200 : result.error?.code === 'UBDE_LOSSY_FORBIDDEN_ON_CRITICAL_DATA' || result.error?.code === 'UBDE_LOSSY_NOT_AUTHORIZED' ? 403 : 422;
+      res.status(status).json(result);
+    } catch (err) {
+      sendError(res, 400, 'UBDE_SEMANTIC_COMPRESS_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/ubde/semantic/decompress', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const buf = parseUbdeInputBuffer(body);
+      const result = platform.ubde.decompressSemantic(buf);
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      sendError(res, 400, 'UBDE_SEMANTIC_DECOMPRESS_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/ubde/provisional/:candidateId/verify', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const extraVectors = Array.isArray(body.testVectors) ? (body.testVectors as any) : [];
+      const updated = await platform.ubde.verifyProvisionalCodec(String(req.params.candidateId), extraVectors);
+      res.json({ candidate: updated });
+    } catch (err) {
+      sendError(res, 400, 'UBDE_PROVISIONAL_VERIFY_ERROR', (err as Error).message);
+    }
+  });
+
+  // UBDE Exhaustive Mathematical Analysis, Differential Analysis & Unsolved Research Endpoints
+  router.post('/ubde/math/analyze', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const buf = parseUbdeInputBuffer(body);
+      const report = await platform.ubde.analyzeMathematically(buf, {
+        sourceLabel: typeof body.sourceLabel === 'string' ? body.sourceLabel : undefined,
+        budget: body.budget && typeof body.budget === 'object' ? (body.budget as any) : undefined,
+        recordUnsolvedResearch: body.recordUnsolvedResearch !== false,
+      });
+      res.json(report);
+    } catch (err) {
+      sendError(res, 400, 'UBDE_MATH_ANALYZE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/ubde/math/differential', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (!Array.isArray(body.samples) || body.samples.length < 2) {
+        sendError(res, 400, 'UBDE_DIFFERENTIAL_ERROR', 'Provide an array of at least 2 samples with "hex" strings.');
+        return;
+      }
+      const parsedSamples = body.samples.map((s: any, idx: number) => ({
+        sampleId: typeof s?.sampleId === 'string' ? s.sampleId : `sample_${idx + 1}`,
+        rawBuffer: parseUbdeInputBuffer(s ?? {}),
+        variables: s?.variables && typeof s.variables === 'object' ? s.variables : undefined,
+      }));
+      const report = await platform.ubde.analyzeDifferential(parsedSamples);
+      res.json(report);
+    } catch (err) {
+      sendError(res, 400, 'UBDE_DIFFERENTIAL_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/ubde/math/research/:researchId/revisit', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const extraSamples = Array.isArray(body.samples)
+        ? body.samples.map((s: any, idx: number) => ({
+            sampleId: typeof s?.sampleId === 'string' ? s.sampleId : `extra_${idx + 1}`,
+            rawBuffer: parseUbdeInputBuffer(s ?? {}),
+            variables: s?.variables && typeof s.variables === 'object' ? s.variables : undefined,
+          }))
+        : [];
+      const out = await platform.ubde.math.revisitResearchRecord(String(req.params.researchId), extraSamples);
+      res.json(out);
+    } catch (err) {
+      sendError(res, 400, 'UBDE_RESEARCH_REVISIT_ERROR', (err as Error).message);
+    }
+  });
+
+  // Automated Binary Reverse-Engineering Laboratory (5-stage pipeline + A-E Epistemological Classification)
+  router.get('/ubde/lab/reports', (_req, res) => {
+    res.json({ reports: platform.ubde.lab.listReports() });
+  });
+
+  router.post('/ubde/lab/investigate', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawSamples = Array.isArray(body.samples)
+        ? body.samples
+        : body.hex || body.base64 || body.utf8
+          ? [body]
+          : [];
+      if (rawSamples.length === 0) {
+        sendError(res, 400, 'UBDE_LAB_ERROR', 'Provide at least 1 sample via "samples" array or "hex"/"base64"/"utf8".');
+        return;
+      }
+      if (rawSamples.length > 32) {
+        sendError(res, 400, 'UBDE_LAB_ERROR', 'Maximum 32 samples per lab investigation.');
+        return;
+      }
+      const parsedSamples = rawSamples.map((s: any, idx: number) => ({
+        sampleId: typeof s?.sampleId === 'string' ? s.sampleId : `sample_${idx + 1}`,
+        rawBuffer: parseUbdeInputBuffer(s ?? {}),
+        variables: s?.variables && typeof s.variables === 'object' ? s.variables : undefined,
+      }));
+      const report = await platform.ubde.investigateInLab(parsedSamples, {
+        sourceLabel: typeof body.sourceLabel === 'string' ? body.sourceLabel : undefined,
+        maxTimeMs: typeof body.maxTimeMs === 'number' ? Math.min(3000, Math.max(100, body.maxTimeMs)) : 1200,
+      });
+      res.json(report);
+    } catch (err) {
+      sendError(res, 400, 'UBDE_LAB_ERROR', (err as Error).message);
+    }
+  });
+
+  // Full Modbus RTU Semantic & Multi-Frame Validator
+  router.post('/ubde/modbus/parse', (req, res) => {
+    try {
+      const buf = parseUbdeInputBuffer((req.body ?? {}) as Record<string, unknown>);
+      res.json(platform.ubde.parseModbusRtu(buf));
+    } catch (err) {
+      sendError(res, 400, 'UBDE_MODBUS_PARSE_ERROR', (err as Error).message);
+    }
+  });
+
+  // Shared 5-Layer SRCE & Universal Language & Encoding Registry (ULER) Endpoints
+  router.get('/ubde/srce/overview', (_req, res) => {
+    res.json(platform.srce.getOverview());
+  });
+
+  router.get('/ubde/srce/benchmark', (_req, res) => {
+    res.json(platform.srce.benchmarkSrce());
+  });
+
+  router.get('/ubde/srce/retrieve/:entryId', (req, res) => {
+    try {
+      const rawLevel = Number(req.query.level ?? 2);
+      const level = ([1, 2, 3, 4].includes(rawLevel) ? rawLevel : 2) as 1 | 2 | 3 | 4;
+      res.json(platform.srce.retrieveAtResolution(String(req.params.entryId), level));
+    } catch (err) {
+      sendError(res, 404, 'SRCE_ENTRY_NOT_FOUND', (err as Error).message);
+    }
+  });
+
+  router.post('/ubde/srce/register', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const title = typeof body.title === 'string' ? body.title.trim() : '';
+      const domain = typeof body.domain === 'string' ? body.domain.trim() : '';
+      if (!title || !domain) {
+        sendError(res, 400, 'SRCE_INVALID_INPUT', 'title and domain are required.');
+        return;
+      }
+      const rawBytes = body.hex || body.base64 || body.utf8 ? parseUbdeInputBuffer(body) : undefined;
+      const saved = await platform.srce.registerKnowledge({
+        entryId: typeof body.entryId === 'string' ? body.entryId.trim() : undefined,
+        title,
+        domain: domain as any,
+        sourceRef: typeof body.sourceRef === 'string' ? body.sourceRef : undefined,
+        tags: Array.isArray(body.tags) ? body.tags.filter((t): t is string => typeof t === 'string') : [],
+        rawBytes,
+        specification: body.specification && typeof body.specification === 'object' ? (body.specification as any) : undefined,
+        hints: body.hints && typeof body.hints === 'object' ? (body.hints as any) : undefined,
+      });
+      res.status(201).json(saved);
+    } catch (err) {
+      sendError(res, 400, 'SRCE_REGISTER_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/ubde/srce/compare', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawBuffer = body.hex || body.base64 || body.utf8 ? parseUbdeInputBuffer(body) : undefined;
+      const conceptIds = Array.isArray(body.conceptIds)
+        ? body.conceptIds.filter((c): c is string => typeof c === 'string')
+        : undefined;
+      const matches = platform.srce.compareAgainstRegistry({
+        conceptIds,
+        rawBuffer,
+        domainFilter: typeof body.domainFilter === 'string' ? (body.domainFilter as any) : undefined,
+      });
+      res.json({ matches });
+    } catch (err) {
+      sendError(res, 400, 'SRCE_COMPARE_ERROR', (err as Error).message);
+    }
+  });
+
+  // =========================================================================
+  // STAGE 2: UNIFIED EXPERIENTIAL KNOWLEDGE GRAPH & STAGE 3–6 CONTRACTS
+  // =========================================================================
+
+  router.get('/knowledge-graph/overview', (_req, res) => {
+    res.json(platform.knowledgeGraph.getOverview());
+  });
+
+  router.get('/knowledge-graph/nodes', (req, res) => {
+    const text = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const kind = typeof req.query.kind === 'string' ? (req.query.kind as any) : undefined;
+    const provenance = typeof req.query.provenance === 'string' ? (req.query.provenance as any) : undefined;
+    const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 80;
+    res.json({
+      nodes: platform.knowledgeGraph.querySemanticIndex({
+        text,
+        kind,
+        provenance,
+        limit: Number.isFinite(limit) ? limit : 80,
+      }),
+    });
+  });
+
+  router.get('/knowledge-graph/contradictions', (_req, res) => {
+    res.json({ contradictions: platform.knowledgeGraph.listContradictions() });
+  });
+
+  router.get('/knowledge-graph/path', (req, res) => {
+    const from = typeof req.query.from === 'string' ? req.query.from.trim() : '';
+    const to = typeof req.query.to === 'string' ? req.query.to.trim() : '';
+    const maxHops = typeof req.query.maxHops === 'string' ? Number(req.query.maxHops) : 4;
+    if (!from || !to) {
+      sendError(res, 400, 'KG_PATH_INVALID', 'Query parameters "from" and "to" are required.');
+      return;
+    }
+    const paths = platform.knowledgeGraph.queryMultiHopPaths({
+      fromNodeId: from,
+      toNodeId: to,
+      maxHops: Number.isFinite(maxHops) ? maxHops : 4,
+    });
+    res.json({ from, to, paths });
+  });
+
+  router.get('/knowledge-graph/advisory/:systemId', (req, res) => {
+    const capabilityId = typeof req.query.capabilityId === 'string' ? req.query.capabilityId : undefined;
+    res.json(platform.knowledgeGraph.getAdvisoryForTarget(String(req.params.systemId), capabilityId));
+  });
+
+  router.get('/knowledge-graph/reconstruct/:entryId', (req, res) => {
+    try {
+      res.json(platform.knowledgeGraph.reconstructLossless(String(req.params.entryId)));
+    } catch (err) {
+      sendError(res, 404, 'KG_RECONSTRUCT_NOT_FOUND', (err as Error).message);
+    }
+  });
+
+  router.post('/knowledge-graph/sync', sessionGuard.requireOperatorSession, async (_req, res) => {
+    try {
+      const synced = await platform.knowledgeGraph.syncFromSubsystems();
+      res.json(synced);
+    } catch (err) {
+      sendError(res, 500, 'KG_SYNC_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/knowledge-graph/infer', sessionGuard.requireOperatorSession, async (_req, res) => {
+    try {
+      await platform.knowledgeGraph.syncFromSubsystems();
+      const run = await platform.knowledgeGraph.runSymbolicInference();
+      res.json(run);
+    } catch (err) {
+      sendError(res, 500, 'KG_INFER_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/knowledge-graph/assert', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const sourceNodeId = typeof body.sourceNodeId === 'string' ? body.sourceNodeId.trim() : '';
+      const targetNodeId = typeof body.targetNodeId === 'string' ? body.targetNodeId.trim() : '';
+      const predicate = typeof body.predicate === 'string' ? body.predicate.trim() : '';
+      const provenance = typeof body.provenance === 'string' ? body.provenance.trim() : '';
+      if (
+        !sourceNodeId ||
+        !targetNodeId ||
+        !predicate ||
+        !['observed', 'inferred', 'verified'].includes(provenance)
+      ) {
+        sendError(
+          res,
+          400,
+          'KG_ASSERT_INVALID',
+          'sourceNodeId, targetNodeId, predicate, and provenance (observed|inferred|verified) are required.'
+        );
+        return;
+      }
+      const result = await platform.knowledgeGraph.assertEdge({
+        sourceNodeId,
+        targetNodeId,
+        predicate: predicate as any,
+        provenance: provenance as any,
+        sourceSubsystem: typeof body.sourceSubsystem === 'string' ? body.sourceSubsystem : 'operator_api',
+        evidenceSummary:
+          typeof body.evidenceSummary === 'string' && body.evidenceSummary.trim()
+            ? body.evidenceSummary.trim()
+            : `Asserted by ${getOperatorId(req)}`,
+        assertionKey: typeof body.assertionKey === 'string' ? body.assertionKey : undefined,
+        assertionValue: typeof body.assertionValue === 'string' ? body.assertionValue : undefined,
+        confidence: typeof body.confidence === 'number' ? body.confidence : undefined,
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      sendError(res, 400, 'KG_ASSERT_ERROR', (err as Error).message);
+    }
+  });
+
+  // =========================================================================
+  // STAGE 2: AUTOMATED CONNECTION INTELLIGENCE ENGINE
+  // =========================================================================
+
+  router.get('/connections/intelligence/overview', (_req, res) => {
+    res.json(platform.connectionIntelligence.getOverview());
+  });
+
+  router.get('/connections/intelligence/verified/:systemId', (req, res) => {
+    res.json(platform.connectionIntelligence.getVerifiedTransportsForDestination(String(req.params.systemId)));
+  });
+
+  router.post('/connections/intelligence/discover', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const targetSystemId = typeof body.targetSystemId === 'string' ? body.targetSystemId.trim() : undefined;
+      const discovered = await platform.connectionIntelligence.discoverSystemTransports(targetSystemId || undefined);
+      await platform.knowledgeGraph.syncFromSubsystems();
+      res.json({ discoveredCount: discovered.length, transports: discovered });
+    } catch (err) {
+      sendError(res, 400, 'CONN_DISCOVER_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/connections/intelligence/register', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const targetSystemId = typeof body.targetSystemId === 'string' ? body.targetSystemId.trim() : '';
+      const transportKind = typeof body.transportKind === 'string' ? body.transportKind.trim() : '';
+      const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+      const label = typeof body.label === 'string' ? body.label.trim() : `${transportKind} (${endpoint})`;
+      if (!targetSystemId || !transportKind || !endpoint) {
+        sendError(res, 400, 'CONN_REGISTER_INVALID', 'targetSystemId, transportKind, and endpoint are required.');
+        return;
+      }
+      const saved = await platform.connectionIntelligence.registerTransportCandidate({
+        transportId: typeof body.transportId === 'string' ? body.transportId : undefined,
+        targetSystemId,
+        label,
+        transportKind: transportKind as any,
+        endpoint,
+        protocol: typeof body.protocol === 'string' ? body.protocol : undefined,
+        initialState: body.initialState === 'advertised' ? 'advertised' : 'discovered',
+        priorityWeight: typeof body.priorityWeight === 'number' ? body.priorityWeight : undefined,
+      });
+      res.status(201).json(saved);
+    } catch (err) {
+      sendError(res, 400, 'CONN_REGISTER_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/connections/intelligence/probe', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const transportId = typeof body.transportId === 'string' ? body.transportId.trim() : '';
+      const subjectSystemId =
+        typeof body.subjectSystemId === 'string' && body.subjectSystemId.trim()
+          ? body.subjectSystemId.trim()
+          : ORCHESTRATOR_SYSTEM_ID;
+      if (!transportId) {
+        sendError(res, 400, 'CONN_PROBE_INVALID', 'transportId is required.');
+        return;
+      }
+      const result = await platform.connectionIntelligence.probeAndVerifyTransport({
+        transportId,
+        subjectSystemId,
+        capabilityId: typeof body.capabilityId === 'string' ? body.capabilityId : undefined,
+        operationId: typeof body.operationId === 'string' ? body.operationId : undefined,
+        requiredScopes: Array.isArray(body.requiredScopes)
+          ? body.requiredScopes.filter((s): s is string => typeof s === 'string')
+          : undefined,
+        timeoutMs: typeof body.timeoutMs === 'number' ? Math.min(5000, Math.max(200, body.timeoutMs)) : 2000,
+      });
+      res.status(result.authorized ? 200 : 403).json(result);
+    } catch (err) {
+      sendError(res, 400, 'CONN_PROBE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/connections/intelligence/establish', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const targetSystemId = typeof body.targetSystemId === 'string' ? body.targetSystemId.trim() : '';
+      const subjectSystemId =
+        typeof body.subjectSystemId === 'string' && body.subjectSystemId.trim()
+          ? body.subjectSystemId.trim()
+          : ORCHESTRATOR_SYSTEM_ID;
+      if (!targetSystemId) {
+        sendError(res, 400, 'CONN_ESTABLISH_INVALID', 'targetSystemId is required.');
+        return;
+      }
+      const result = await platform.connectionIntelligence.establishOptimalConnection({
+        subjectSystemId,
+        targetSystemId,
+        capabilityId: typeof body.capabilityId === 'string' ? body.capabilityId : undefined,
+        operationId: typeof body.operationId === 'string' ? body.operationId : undefined,
+        requiredScopes: Array.isArray(body.requiredScopes)
+          ? body.requiredScopes.filter((s): s is string => typeof s === 'string')
+          : undefined,
+        leaseMode: body.leaseMode === 'shared' ? 'shared' : 'exclusive',
+        preferredTransportId: typeof body.preferredTransportId === 'string' ? body.preferredTransportId : undefined,
+        allowFailoverOnContention:
+          typeof body.allowFailoverOnContention === 'boolean' ? body.allowFailoverOnContention : true,
+        probeTimeoutMs:
+          typeof body.probeTimeoutMs === 'number' ? Math.min(5000, Math.max(200, body.probeTimeoutMs)) : 2000,
+      });
+      const statusCode = result.established ? 201 : !result.authorized ? 403 : result.status === 'denied_contention' ? 409 : 422;
+      res.status(statusCode).json(result);
+    } catch (err) {
+      sendError(res, 400, 'CONN_ESTABLISH_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/connections/intelligence/sessions/:sessionId/verify', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await platform.connectionIntelligence.verifyOrRecoverSession(
+        String(req.params.sessionId),
+        typeof body.timeoutMs === 'number' ? Math.min(5000, Math.max(200, body.timeoutMs)) : 2000
+      );
+      res.status(result.revoked ? 403 : 200).json(result);
+    } catch (err) {
+      sendError(res, 404, 'CONN_SESSION_VERIFY_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/connections/intelligence/sessions/:sessionId/close', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const closed = await platform.connectionIntelligence.closeSession(
+        String(req.params.sessionId),
+        typeof body.reason === 'string' ? body.reason : `Closed by ${getOperatorId(req)}`
+      );
+      res.json(closed);
+    } catch (err) {
+      sendError(res, 404, 'CONN_SESSION_CLOSE_ERROR', (err as Error).message);
+    }
+  });
+
+  // =========================================================================
+  // CAPABILITY DISCOVERY & SPECIALIST PROMPT CATALOGUE (RESEARCH PIPELINE)
+  // =========================================================================
+
+  router.get('/capability-discovery/overview', (_req, res) => {
+    res.json(platform.capabilityCatalogue.getOverview());
+  });
+
+  router.get('/capability-discovery/entries', (req, res) => {
+    res.json({
+      entries: platform.capabilityCatalogue.listEntries({
+        capabilityFamily: typeof req.query.family === 'string' ? (req.query.family as any) : undefined,
+        discoveryClass: typeof req.query.class === 'string' ? (req.query.class as any) : undefined,
+        priorityTier: typeof req.query.priority === 'string' ? (req.query.priority as any) : undefined,
+        lifecycleStatus: typeof req.query.status === 'string' ? (req.query.status as any) : undefined,
+        text: typeof req.query.q === 'string' ? req.query.q : undefined,
+      }),
+    });
+  });
+
+  router.get('/capability-discovery/entries/:entryId/prompt', (req, res) => {
+    const prompt = platform.capabilityCatalogue.getSpecialistPrompt(String(req.params.entryId));
+    if (!prompt) {
+      sendError(res, 404, 'CAP_DISC_NOT_FOUND', `Unknown catalogue entry "${req.params.entryId}".`);
+      return;
+    }
+    res.json({ entryId: req.params.entryId, prompt });
+  });
+
+  router.get('/capability-discovery/report', (_req, res) => {
+    res.json(platform.capabilityCatalogue.exportExpansionReport());
+  });
+
+  router.post('/capability-discovery/entries', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (typeof body.title !== 'string' || !body.title.trim() || typeof body.capabilityFamily !== 'string') {
+        sendError(res, 400, 'CAP_DISC_INVALID', 'title and capabilityFamily are required.');
+        return;
+      }
+      const saved = await platform.capabilityCatalogue.registerEntry(body as any);
+      res.status(201).json(saved);
+    } catch (err) {
+      sendError(res, 400, 'CAP_DISC_REGISTER_ERROR', (err as Error).message);
+    }
+  });
+
+  router.patch('/capability-discovery/entries/:entryId/status', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const status = typeof body.lifecycleStatus === 'string' ? body.lifecycleStatus : '';
+      if (!['catalogued', 'approved_for_implementation', 'in_progress', 'verified', 'deferred'].includes(status)) {
+        sendError(res, 400, 'CAP_DISC_STATUS_INVALID', 'Valid lifecycleStatus is required.');
+        return;
+      }
+      const updated = await platform.capabilityCatalogue.updateLifecycleStatus(
+        String(req.params.entryId),
+        status as any,
+        typeof body.reviewerNote === 'string' ? body.reviewerNote : undefined
+      );
+      res.json(updated);
+    } catch (err) {
+      sendError(res, 404, 'CAP_DISC_STATUS_ERROR', (err as Error).message);
+    }
+  });
+
   return { router, sessionGuard };
 }
+
+

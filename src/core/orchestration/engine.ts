@@ -501,7 +501,6 @@ export class OrchestrationEngine {
           preferredNodeId: step.targetNodeId,
           allowRemote: true,
           allowFailover: true,
-          skipSecurityCheck: true,
         });
         resultSlot.deliveryReceiptId = cabRes.deliveryReceiptId;
         resultSlot.executedOnNodeId = cabRes.executedOnNodeId;

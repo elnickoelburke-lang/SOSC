@@ -54,7 +54,7 @@ export type UmadeCompatibilityStatus =
 export type UmadeHardwareValidationState = 'VERIFIED_ON_HOST' | 'PENDING';
 
 export interface UmadeTranslationEngineStatus {
-  engineId: 'fex_emu' | 'box64' | 'qemu_user' | 'rosetta2' | 'windows_prism';
+  engineId: 'fex_emu' | 'box64' | 'box86' | 'qemu_user' | 'rosetta2' | 'windows_prism';
   name: string;
   available: boolean;
   authorized: boolean;
@@ -242,6 +242,8 @@ export interface UmadeDeploymentRequest {
   artifactRootDir?: string;
   /** Optional raw binary buffer override for integrity check in tests/staging without mutating disk outside root */
   stagedBinaryPath?: string;
+  verifyBinaryHeader?: boolean;
+  timeoutMs?: number;
   leaseTtlMs?: number;
 }
 

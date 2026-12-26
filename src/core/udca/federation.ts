@@ -59,6 +59,7 @@ export async function fetchPeerEndpoint(
     headers?: Record<string, string>;
     timeoutMs?: number;
     allowPrivateLanFederation?: boolean;
+    signal?: AbortSignal;
   } = {}
 ): Promise<Response> {
   const timeoutMs = options.timeoutMs ?? 6000;
@@ -67,6 +68,10 @@ export async function fetchPeerEndpoint(
     ...(options.headers ?? {}),
   };
 
+  if (options.signal?.aborted) {
+    throw new Error('Request aborted via AbortSignal.');
+  }
+
   if (options.allowPrivateLanFederation) {
     const check = validateLanFederationUrl(url);
     if (!check.safe) {
@@ -74,6 +79,8 @@ export async function fetchPeerEndpoint(
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onAbort = () => controller.abort();
+    options.signal?.addEventListener('abort', onAbort, { once: true });
     try {
       return await fetch(url, {
         method: options.method ?? 'GET',
@@ -84,6 +91,7 @@ export async function fetchPeerEndpoint(
       });
     } finally {
       clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
     }
   }
 
@@ -104,6 +112,8 @@ export async function fetchPeerEndpoint(
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onAbort = () => controller.abort();
+  options.signal?.addEventListener('abort', onAbort, { once: true });
   try {
     return await fetch(url, {
       method: 'POST',
@@ -114,6 +124,7 @@ export async function fetchPeerEndpoint(
     });
   } finally {
     clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onAbort);
   }
 }
 

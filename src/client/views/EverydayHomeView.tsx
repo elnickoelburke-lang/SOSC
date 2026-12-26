@@ -71,7 +71,9 @@ export function EverydayHomeView({
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
 
   const pendingSecurityRequests: any[] = (securityData?.requests ?? []).filter((r: any) => r.status === 'pending');
-  const pendingProposals: any[] = (supervisorData?.proposals ?? []).filter((p: any) => p.status === 'pending');
+  const pendingProposals: any[] = (supervisorData?.proposals ?? []).filter(
+    (p: any) => p.status === 'pending_operator_approval'
+  );
   const pendingPlans: any[] = (orchestrationData?.plans ?? []).filter((p: any) => p.status === 'awaiting_approval');
   const totalAttentionCount = pendingSecurityRequests.length + pendingProposals.length + pendingPlans.length;
 

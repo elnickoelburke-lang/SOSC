@@ -183,7 +183,7 @@ function probeRosettaOnMacOs(hostOs: UmadeOperatingSystem, hostArch: UmadeCpuArc
 export function probeUmadeTranslationEngines(
   hostOs: UmadeOperatingSystem,
   hostArch: UmadeCpuArchitecture,
-  authorizedEngines: Set<string> = new Set(['fex_emu', 'box64', 'qemu_user', 'rosetta2', 'windows_prism'])
+  authorizedEngines: Set<string> = new Set(['fex_emu', 'box64', 'box86', 'qemu_user', 'rosetta2', 'windows_prism'])
 ): UmadeTranslationEngineStatus[] {
   const existingProbes = probeRuntimeCompatibilityEngines();
   const findProbe = (id: string) => existingProbes.engines.find((p) => p.engineId === id);
@@ -223,6 +223,19 @@ export function probeUmadeTranslationEngines(
       estimatedOverhead: 'low',
       memoryOverheadMb: 64,
       notes: box64Probe?.limitationNote || 'Box64 x86_64 userspace translator for ARM64 Linux.',
+    },
+    {
+      engineId: 'box86',
+      name: 'Box86',
+      available: Boolean(fs.existsSync('/usr/bin/box86') && hostOs === 'linux' && (hostArch === 'arm32' || hostArch === 'arm64')),
+      authorized: authorizedEngines.has('box86'),
+      executablePath: fs.existsSync('/usr/bin/box86') ? '/usr/bin/box86' : undefined,
+      supportedHostOs: ['linux'],
+      supportedHostArch: ['arm32', 'arm64'],
+      supportedGuestTargets: [{ os: 'linux', cpuArch: 'x86' }],
+      estimatedOverhead: 'low',
+      memoryOverheadMb: 48,
+      notes: 'Box86 32-bit x86 userspace translator for ARM Linux hosts.',
     },
     {
       engineId: 'qemu_user',

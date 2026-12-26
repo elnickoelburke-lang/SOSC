@@ -1,4 +1,5 @@
 import {
+  Binary,
   BookOpen,
   Boxes,
   BrainCircuit,
@@ -14,10 +15,12 @@ import { DeveloperView } from './DeveloperView';
 import { IntelligenceWorkspaceView } from './IntelligenceWorkspaceView';
 import { SaieView } from './SaieView';
 import { SdimView } from './SdimView';
+import { UbdeView } from './UbdeView';
 import { UmadeView } from './UmadeView';
 
 export type SubsystemTab =
   | 'umade'
+  | 'ubde'
   | 'connectors'
   | 'intelligence'
   | 'saie'
@@ -27,6 +30,8 @@ export type SubsystemTab =
 interface SubsystemsHubViewProps {
   initialTab?: SubsystemTab;
   umadeData: any;
+  ubdeData: any;
+  systems: any[];
   connectorsData: any;
   udideData: any;
   intelligenceData: any;
@@ -42,6 +47,8 @@ interface SubsystemsHubViewProps {
 export function SubsystemsHubView({
   initialTab = 'umade',
   umadeData,
+  ubdeData,
+  systems,
   connectorsData,
   udideData,
   intelligenceData,
@@ -65,14 +72,15 @@ export function SubsystemsHubView({
         compact
         icon={Boxes}
         title="SoSC Subsystems & Core Engines"
-        subtitle="Manage multi-architecture deployment (UMADE), connector lifecycles, collaborative intelligence & GIL, adaptive SAIE ranking, cryptographic SDIM identity, and USIC developer contracts."
+        subtitle="Manage multi-architecture deployment (UMADE/UECTE), Universal Binary Decoding & Encoding (UBDE), connector lifecycles, intelligence & GIL, adaptive SAIE, cryptographic SDIM, and developer contracts."
       />
 
       <SubTabBar<SubsystemTab>
         active={tab}
         onChange={setTab}
         tabs={[
-          { id: 'umade', label: 'Multi-Arch (UMADE)', count: umadeData?.summary?.availableBinaries, icon: Cpu },
+          { id: 'umade', label: 'Multi-Arch (UECTE)', count: umadeData?.summary?.availableBinaries, icon: Cpu },
+          { id: 'ubde', label: 'Binary Engine (UBDE)', count: ubdeData?.stats?.codecCount, icon: Binary },
           { id: 'connectors', label: 'Connectors', count: connectorsData?.connectors?.length, icon: Plug },
           { id: 'intelligence', label: 'Intelligence & GIL', icon: BookOpen },
           { id: 'saie', label: 'SAIE Adaptive', icon: BrainCircuit },
@@ -82,6 +90,8 @@ export function SubsystemsHubView({
       />
 
       {tab === 'umade' ? <UmadeView data={umadeData} onRefresh={onRefresh} /> : null}
+
+      {tab === 'ubde' ? <UbdeView data={ubdeData} systems={systems} onRefresh={onRefresh} /> : null}
 
       {tab === 'connectors' ? <ConnectorsView data={connectorsData} onRefresh={onRefresh} /> : null}
 

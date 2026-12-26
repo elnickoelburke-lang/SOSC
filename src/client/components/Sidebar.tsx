@@ -54,6 +54,8 @@ export const ADVANCED_NAV_ITEMS: NavItem[] = [
   { id: 'about', label: 'About', shortHint: 'SoSC architecture & host runtime summary', icon: Info },
 ];
 
+export const NAV_ITEMS: NavItem[] = ADVANCED_NAV_ITEMS;
+
 export const EVERYDAY_NAV_ITEMS: NavItem[] = [
   { id: 'overview', label: 'Home', shortHint: 'Your Everyday Home', icon: Home },
   { id: 'devices', label: 'Devices', shortHint: 'View and connect your devices', icon: MonitorSmartphone },
@@ -85,6 +87,7 @@ export function resolvePrimaryNav(section: NavSectionId): PrimaryNavId {
     case 'eac':
       return 'operations';
     case 'subsystems':
+    case 'ubde':
     case 'connectors':
     case 'intelligence':
     case 'saie':

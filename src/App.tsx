@@ -72,6 +72,7 @@ export default function App() {
   const [intelligenceData, setIntelligenceData] = useState<any>(null);
   const [gilData, setGilData] = useState<any>(null);
   const [umadeData, setUmadeData] = useState<any>(null);
+  const [ubdeData, setUbdeData] = useState<any>(null);
   const [supervisorData, setSupervisorData] = useState<any>(null);
   const sseRefreshTimerRef = useRef<number | null>(null);
 
@@ -148,6 +149,7 @@ export default function App() {
         soscApi.getIntelligenceOverview(),
         soscApi.getGilOverview(),
         soscApi.getUmadeOverview(),
+        soscApi.getUbdeOverview(),
         soscApi.getSupervisorStatus(),
       ]);
 
@@ -164,6 +166,7 @@ export default function App() {
         intelRes,
         gilRes,
         umadeRes,
+        ubdeRes,
         supervisorRes,
       ] = extResults;
 
@@ -179,6 +182,7 @@ export default function App() {
       if (intelRes.status === 'fulfilled') setIntelligenceData(intelRes.value);
       if (gilRes.status === 'fulfilled') setGilData(gilRes.value);
       if (umadeRes.status === 'fulfilled') setUmadeData(umadeRes.value);
+      if (ubdeRes.status === 'fulfilled') setUbdeData(ubdeRes.value);
       if (supervisorRes.status === 'fulfilled') setSupervisorData(supervisorRes.value);
 
       const allResults = [...coreResults, ...extResults];
@@ -204,17 +208,22 @@ export default function App() {
   useEffect(() => {
     const unsubscribe = subscribeOperationalEvents(({ eventType, payload }) => {
       if (eventType !== 'operational_event') return;
-      const topic = payload?.topic;
+      const type = payload?.type;
       if (
-        topic === 'device_discovered' ||
-        topic === 'device_disconnected' ||
-        topic === 'connector_state_changed' ||
-        topic === 'permission_revoked' ||
-        topic === 'resource_contention' ||
-        topic === 'supervisor_proposal_created' ||
-        topic === 'supervisor_action_executed' ||
-        topic === 'execution_completed' ||
-        topic === 'execution_failed'
+        type === 'device_discovered' ||
+        type === 'device_disconnected' ||
+        type === 'device_unavailable' ||
+        type === 'connector_state_changed' ||
+        type === 'security_revocation' ||
+        type === 'permission_revoked' ||
+        type === 'resource_contended' ||
+        type === 'resource_contention' ||
+        type === 'proposal_created' ||
+        type === 'proposal_resolved' ||
+        type === 'autonomous_action_executed' ||
+        type === 'execution_completed' ||
+        type === 'execution_failed' ||
+        type === 'binary_translated'
       ) {
         if (sseRefreshTimerRef.current !== null) {
           window.clearTimeout(sseRefreshTimerRef.current);
@@ -263,7 +272,9 @@ export default function App() {
   const operationsTab: OperationsHubTab = active === 'eac' ? 'actions' : 'orchestration';
 
   const subsystemTab: SubsystemTab =
-    active === 'connectors'
+    active === 'ubde'
+      ? 'ubde'
+      : active === 'connectors'
       ? 'connectors'
       : active === 'intelligence'
       ? 'intelligence'
@@ -290,7 +301,9 @@ export default function App() {
       (overview?.orchestration?.verifiedWorkflows ?? 0) +
       ((eacData?.commands ?? []).filter((c: any) => c.status === 'executing' || c.status === 'completed').length);
     const pendingSecurity = securityData?.summary?.pendingRequests ?? overview?.security?.pendingRequests ?? 0;
-    const pendingProposals = (supervisorData?.proposals ?? []).filter((p: any) => p.status === 'pending').length;
+    const pendingProposals = (supervisorData?.proposals ?? []).filter(
+      (p: any) => p.status === 'pending_operator_approval'
+    ).length;
     const pendingCount = pendingSecurity + pendingProposals;
     const deniedCount = securityData?.summary?.deniedChecks ?? overview?.security?.deniedChecks ?? 0;
 
@@ -327,9 +340,16 @@ export default function App() {
         };
       case 'subsystems':
         return {
-          endpointPath: active === 'connectors' ? '/api/v1/connectors' : '/api/v1/umade/overview',
+          endpointPath:
+            active === 'ubde'
+              ? '/api/v1/ubde/overview'
+              : active === 'connectors'
+              ? '/api/v1/connectors'
+              : '/api/v1/umade/overview',
           payload:
-            active === 'connectors'
+            active === 'ubde'
+              ? ubdeData
+              : active === 'connectors'
               ? connectorsData
               : active === 'intelligence'
               ? { udideData, intelligenceData, gilData }
@@ -387,6 +407,7 @@ export default function App() {
     secureElementData,
     developerData,
     umadeData,
+    ubdeData,
     securityData,
     settingsData,
   ]);
@@ -620,6 +641,8 @@ export default function App() {
                 <SubsystemsHubView
                   initialTab={subsystemTab}
                   umadeData={umadeData}
+                  ubdeData={ubdeData}
+                  systems={systems}
                   connectorsData={connectorsData}
                   udideData={udideData}
                   intelligenceData={intelligenceData}

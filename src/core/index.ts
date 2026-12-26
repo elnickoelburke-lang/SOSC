@@ -5,6 +5,13 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { CentralApplicationBrain } from './brain/central-brain.js';
+import { CentralIntelligenceEventBus } from './brain/event-bus.js';
+import { CentralIntelligenceSupervisor } from './brain/intelligence-supervisor.js';
+import {
+  DeviceSessionConnector,
+  DeviceSessionSpec,
+  DeviceSessionTransportKind,
+} from './connectors/adapters/device-session-connector.js';
 import { ExternalTextProcessorConnector } from './connectors/adapters/external-sdk-text.js';
 import {
   GenericRestConnector,
@@ -58,13 +65,20 @@ import { DistributedExtensionsHub } from './udca/distributed-extensions.js';
 import { DISCOVERY_ADAPTER_CATALOG, PeerFederationManager } from './udca/federation.js';
 import { UniversalNodeIdentityManager } from './udca/identity.js';
 import { CapabilityNegotiator } from './udca/negotiator.js';
-import { UmadeDeploymentEngine } from './umade/index.js';
+import { UecteAdaptiveExecutionPlanner, UmadeDeploymentEngine } from './umade/index.js';
+import { SemanticRegistryCompressionService, UniversalBinaryEngine } from './ubde/index.js';
 import { SignedNodeStateSnapshot, SignedUdcaNodeManifest, UDCA_SPEC_VERSION } from './udca/types.js';
 import { UniversalProtocolFabric } from './upf/index.js';
 import { UniversalDeviceDiscoveryEngine } from './udide/index.js';
-import { CollaborativeIntelligenceEngine, GeneralIntelligenceLayer } from './intelligence/index.js';
+import {
+  CapabilityDiscoveryCatalogue,
+  CollaborativeIntelligenceEngine,
+  GeneralIntelligenceLayer,
+  UnifiedExperientialKnowledgeGraph,
+} from './intelligence/index.js';
 import {
   AdaptivePathSelector,
+  AutomatedConnectionIntelligenceEngine,
   MultiHopPitStopCoordinator,
   OperationContinuityManager,
   TopologyRelationshipGraph,
@@ -121,7 +135,15 @@ export class SoSCPlatform {
   readonly pathSelector: AdaptivePathSelector;
   readonly multiHop: MultiHopPitStopCoordinator;
   readonly continuity: OperationContinuityManager;
+  readonly eventBus: CentralIntelligenceEventBus;
   readonly umade: UmadeDeploymentEngine;
+  readonly uecte: UecteAdaptiveExecutionPlanner;
+  readonly ubde: UniversalBinaryEngine;
+  readonly srce: SemanticRegistryCompressionService;
+  readonly knowledgeGraph: UnifiedExperientialKnowledgeGraph;
+  readonly connectionIntelligence: AutomatedConnectionIntelligenceEngine;
+  readonly capabilityCatalogue: CapabilityDiscoveryCatalogue;
+  readonly supervisor: CentralIntelligenceSupervisor;
   readonly workspaceRoot: string;
 
   private readonly tcpTransport = new TcpSocketTransport();
@@ -241,6 +263,12 @@ export class SoSCPlatform {
             subjectId: evt.revokedPublicKeyId,
             reason: `DACP ARR seq=${evt.arr.sequenceNumber} interrupt (scope=0x${evt.scopeBitmask.toString(16)})`,
           });
+        }
+        if (this.connectionIntelligence) {
+          await this.connectionIntelligence.handleRevocationInterrupt(
+            evt.revokedPublicKeyId,
+            `DACP ARR seq=${evt.arr.sequenceNumber} interrupt (scope=0x${evt.scopeBitmask.toString(16)})`
+          );
         }
         if (this.udide) {
           await this.udide.operationalMemory.recordAuthorityReference({
@@ -394,8 +422,192 @@ export class SoSCPlatform {
       continuity: this.continuity,
       uecl: this.operations.uecl,
     });
+    this.eventBus = new CentralIntelligenceEventBus(400, this.storage);
     this.umade = new UmadeDeploymentEngine(this.storage, this.security, this.arbitrator, {
       artifactRootDir: path.join(this.workspaceRoot, 'umade-artifacts'),
+      eventBus: this.eventBus,
+    });
+    this.uecte = new UecteAdaptiveExecutionPlanner({
+      umade: this.umade,
+      security: this.security,
+      sdim: this.sdim,
+      arbitrator: this.arbitrator,
+      federation: this.federation,
+      saie: this.saie,
+      storage: this.storage,
+      eventBus: this.eventBus,
+    });
+    this.ubde = new UniversalBinaryEngine({
+      storage: this.storage,
+      hooks: {
+        publishEvent: (evt) => {
+          this.eventBus.publish({
+            source: 'ubde',
+            type: 'binary_translated',
+            severity: evt.severity,
+            subjectId: evt.subjectId,
+            summary: evt.summary,
+            payload: evt.payload,
+          });
+        },
+        authorizeAndTransmit: async (params) => {
+          const connector = this.connectors.getConnectorBySystemId(params.targetSystemId);
+          const system = this.registry.getSystem(params.targetSystemId);
+          if (!connector || !system) {
+            return {
+              authorized: false,
+              arbitrated: false,
+              targetSystemId: params.targetSystemId,
+              operationId: params.operationId,
+              verified: false,
+              detail: `Target system "${params.targetSystemId}" is not connected or registered.`,
+              denialReason: `Target system "${params.targetSystemId}" is not connected or registered.`,
+              denialStage: 'execution',
+            };
+          }
+
+          const contract = system.contract;
+          const matchedOp =
+            contract.operations.find((op) => op.operationId === params.operationId) ??
+            contract.operations.find((op) => op.operationId === 'op.socket.exchange_frame') ??
+            contract.operations[0];
+          const opId = matchedOp?.operationId ?? params.operationId;
+          const capabilityId = matchedOp?.capabilityId ?? 'cap.binary.transmit';
+          const requiredScopes =
+            matchedOp && matchedOp.requiredPermissions.length > 0 ? matchedOp.requiredPermissions : ['execute'];
+
+          const subjectId = params.actorId || ORCHESTRATOR_SYSTEM_ID;
+          const authDecision = await this.security.authorize({
+            subjectSystemId: subjectId,
+            targetSystemId: params.targetSystemId,
+            capabilityId,
+            operationId: opId,
+            requiredScopes,
+          });
+
+          if (!authDecision.allowed) {
+            return {
+              authorized: false,
+              arbitrated: false,
+              targetSystemId: params.targetSystemId,
+              operationId: opId,
+              verified: false,
+              detail: authDecision.reason,
+              denialReason: `SecurityEngine denied UBDE transmission (${subjectId} -> ${params.targetSystemId}/${opId}): ${authDecision.missingScopes.join(', ') || authDecision.reason}`,
+              denialStage: 'authorization',
+            };
+          }
+
+          const resourceKey = `ubde:transport:${params.targetSystemId}`;
+          const leaseDec = await this.arbitrator.requestLease({
+            resourceKey,
+            ownerSystemId: params.targetSystemId,
+            requesterSystemId: `ubde:${subjectId}`,
+            holderNodeId: this.nodeIdentity.getNodeId(),
+            mode: 'exclusive',
+            priority: 60,
+            ttlSeconds: 30,
+            purpose: `UBDE ${params.sourceFormat}->${params.targetFormat} transmission (${params.byteLength}B)`,
+          });
+
+          if (!leaseDec.granted || !leaseDec.lease) {
+            return {
+              authorized: true,
+              arbitrated: false,
+              targetSystemId: params.targetSystemId,
+              operationId: opId,
+              verified: false,
+              detail: `URAL arbitration denied lease on ${resourceKey} (${leaseDec.outcome}).`,
+              denialReason: `URAL arbitration denied lease on ${resourceKey} (${leaseDec.outcome}).`,
+              denialStage: 'arbitration',
+            };
+          }
+
+          const leaseId = leaseDec.lease.leaseId;
+          try {
+            const opResult = await connector.invokeOperation({
+              operationId: opId,
+              correlationId: `ubde_${crypto.randomUUID()}`,
+              input: {
+                payloadHex: params.payloadHex,
+                payloadBase64: params.payloadBase64,
+                format: params.targetFormat,
+                sha256: params.sha256,
+              },
+              callerSystemId: subjectId,
+            });
+            const ok = opResult.success === true;
+            const outObj = (opResult.output ?? {}) as Record<string, unknown>;
+            const detail = ok
+              ? `Transmitted ${params.byteLength}B (${params.targetFormat}) to ${params.targetSystemId} via ${opId}${
+                  typeof outObj.responseBytes === 'number' ? ` (received ${outObj.responseBytes}B response)` : ''
+                }.`
+              : opResult.error?.message ?? `Connector operation ${opId} failed.`;
+            return {
+              authorized: true,
+              arbitrated: true,
+              targetSystemId: params.targetSystemId,
+              operationId: opId,
+              leaseId,
+              verified: ok,
+              detail,
+            };
+          } finally {
+            await this.arbitrator.releaseLeaseWithPromotion(leaseId, {
+              actorSystemId: `ubde:${subjectId}`,
+            });
+          }
+        },
+      },
+    });
+    this.srce = this.ubde.srce;
+    this.knowledgeGraph = new UnifiedExperientialKnowledgeGraph({
+      storage: this.storage,
+      srce: this.srce,
+      ubde: this.ubde,
+      udide: this.udide,
+      saie: this.saie,
+      registry: this.registry,
+      brain: this.brain,
+    });
+    this.connectionIntelligence = new AutomatedConnectionIntelligenceEngine({
+      storage: this.storage,
+      registry: this.registry,
+      connectors: this.connectors,
+      security: this.security,
+      sdim: this.sdim,
+      arbitrator: this.arbitrator,
+      saie: this.saie,
+      udide: this.udide,
+      topology: this.topology,
+      pathSelector: this.pathSelector,
+      knowledgeGraph: this.knowledgeGraph,
+      nodeIdProvider: () => this.nodeIdentity.getNodeId(),
+      allowPrivateLanProbes: options.allowPrivateLanFederation ?? false,
+    });
+    this.knowledgeGraph.setConnectionFactProvider(() =>
+      this.connectionIntelligence.getConnectionFactSnapshots()
+    );
+    this.capabilityCatalogue = new CapabilityDiscoveryCatalogue(this.storage);
+    this.supervisor = new CentralIntelligenceSupervisor({
+      eventBus: this.eventBus,
+      storage: this.storage,
+      brain: this.brain,
+      saie: this.saie,
+      gil: this.generalIntelligence,
+      are: this.operations.are,
+      registry: this.registry,
+      arbitrator: this.arbitrator,
+      security: this.security,
+      sdim: this.sdim,
+      federation: this.federation,
+      coordinator: this.coordinator,
+      nodeIdentity: this.nodeIdentity,
+      topology: this.topology,
+      pathSelector: this.pathSelector,
+      continuity: this.continuity,
+      connectors: this.connectors,
+      reconcileHybridMutations: () => this.reconcileHybridMutations(),
     });
 
     // Close the 7-stage continuous operational learning feedback loop:
@@ -453,6 +665,11 @@ export class SoSCPlatform {
         subjectId: grant.subjectSystemId,
         reason: fullReason,
       });
+      await this.connectionIntelligence.handleRevocationInterrupt(
+        grant.subjectSystemId,
+        fullReason,
+        grant.targetSystemId
+      );
       await this.udide.operationalMemory.recordAuthorityReference({
         subjectId: grant.subjectSystemId,
         targetDeviceOrSystemId: grant.targetSystemId,
@@ -461,6 +678,15 @@ export class SoSCPlatform {
         revokedAt: new Date().toISOString(),
         reason: fullReason,
         sourceSubsystem: 'security_engine',
+      });
+      this.uecte.invalidateCache();
+      this.eventBus.publish({
+        source: 'security',
+        type: 'security_revocation',
+        severity: 'warning',
+        subjectId: grant.subjectSystemId,
+        summary: fullReason,
+        payload: { grantId: grant.grantId, targetSystemId: grant.targetSystemId },
       });
     });
 
@@ -495,6 +721,16 @@ export class SoSCPlatform {
           assuranceTier: this.sdim.getAttestation().assuranceTier,
         },
       });
+      if (evt.contended || evt.outcome === 'rejected' || evt.outcome === 'preempted') {
+        this.eventBus.publish({
+          source: 'arbitrator',
+          type: 'resource_contended',
+          severity: evt.outcome === 'rejected' ? 'warning' : 'info',
+          subjectId: evt.resourceKey,
+          summary: `URAL contention on "${evt.resourceKey}" (outcome=${evt.outcome}, queue=${evt.queueDepth}).`,
+          payload: { resourceKey: evt.resourceKey, outcome: evt.outcome, queueDepth: evt.queueDepth },
+        });
+      }
     });
 
     this.orchestration.setStepOutcomeListener(async (evt) => {
@@ -580,7 +816,14 @@ export class SoSCPlatform {
     await this.distributedExtensions.hydrate();
     await this.pathSelector.hydrate();
     await this.continuity.hydrate();
+    await this.eventBus.hydrate();
     await this.umade.initialize();
+    await this.uecte.hydrate();
+    await this.ubde.hydrate();
+    await this.knowledgeGraph.hydrate();
+    await this.connectionIntelligence.hydrate();
+    await this.capabilityCatalogue.hydrate();
+    await this.supervisor.hydrate();
     await this.arbitrator.discoverLocalResources(this.nodeIdentity.getNodeId());
     await this.secureElement.discoverReaders();
     await this.topology.discoverLocalTopology();
@@ -640,6 +883,41 @@ export class SoSCPlatform {
           false
         );
       } else if (
+        meta?.config?.metadata?.connectorKind === 'device_session' ||
+        Boolean(saved.contract.extensions?.deviceSession)
+      ) {
+        const savedExt = saved.contract.extensions?.deviceSession?.data as Record<string, unknown> | undefined;
+        const savedSpec = meta?.config?.metadata?.deviceSessionSpec as Partial<DeviceSessionSpec> | undefined;
+        const transportKind = (savedSpec?.transportKind ??
+          savedExt?.transportKind ??
+          'detected_only') as DeviceSessionTransportKind;
+        const uri = savedSpec?.endpointUri ?? meta?.config?.endpointUri ?? saved.contract.endpoints[0]?.uri ?? 'local://detected';
+        try {
+          await this.attachConnectorOnly(
+            new DeviceSessionConnector({
+              systemId: saved.systemId,
+              name: savedSpec?.name ?? saved.contract.name,
+              classification: savedSpec?.classification ?? saved.contract.classification,
+              transportKind,
+              endpointUri: uri,
+              connectorId: meta?.connectorId ?? saved.connectorId,
+              manufacturerName: savedSpec?.manufacturerName ?? saved.contract.manufacturer.name,
+              adbSerial: (savedSpec?.adbSerial ?? savedExt?.adbSerial) as string | undefined,
+              discoveredVia: (savedSpec?.discoveredVia ?? savedExt?.discoveredVia) as string | undefined,
+              allowPrivateLanFederation:
+                typeof savedSpec?.allowPrivateLanFederation === 'boolean'
+                  ? savedSpec.allowPrivateLanFederation
+                  : this.federation.allowPrivateLanFederation,
+              liveDetails: (savedSpec?.liveDetails ?? savedExt?.liveDetails) as Record<string, unknown> | undefined,
+            }),
+            shouldConnect,
+            meta?.config,
+            false
+          );
+        } catch {
+          // Leave connector unattached if persisted session cannot initialize
+        }
+      } else if (
         saved.contract.origin === 'remote_network' &&
         (meta?.config?.endpointUri || saved.contract.endpoints[0]?.uri)
       ) {
@@ -661,17 +939,57 @@ export class SoSCPlatform {
       }
     }
 
+    // Index registered USIC systems into the shared 5-layer SRCE registry (device_capability domain)
+    for (const sys of this.registry.listSystems(false)) {
+      const srceEntryId = `srce:device_capability:${sys.systemId}`;
+      if (!this.srce.getEntry(srceEntryId)) {
+        const protoNames = [...(sys.contract.supportedProtocols ?? [])];
+        await this.srce.registerKnowledge({
+          entryId: srceEntryId,
+          title: `${sys.contract.name} (${sys.systemId})`,
+          domain: 'device_capability',
+          sourceRef: `usic.registry:${sys.systemId}`,
+          tags: [sys.contract.classification, ...protoNames],
+          specification: {
+            systemId: sys.systemId,
+            classification: sys.contract.classification,
+            supportedProtocols: protoNames,
+            capabilities: sys.contract.capabilities.map((c) => ({
+              capabilityId: c.capabilityId,
+              version: c.version,
+              name: c.name,
+            })),
+            operations: sys.contract.operations.map((o) => ({
+              operationId: o.operationId,
+              capabilityId: o.capabilityId,
+              requiredPermissions: o.requiredPermissions,
+            })),
+          },
+          hints: {
+            framingMechanisms: ['length_prefixed'],
+            checksumAlgorithms: ['ed25519_signature'],
+          },
+        });
+      }
+    }
+
+    await this.connectionIntelligence.discoverSystemTransports();
+    await this.knowledgeGraph.syncFromSubsystems();
+
     this.arbitrator.startMaintenanceLoop(15_000);
     this.coordinator.startAutonomousLoop(30_000);
+    this.supervisor.start(15_000);
     this.initialized = true;
   }
 
   async close(): Promise<void> {
+    await this.supervisor.stopAndDrain();
     this.arbitrator.stopMaintenanceLoop();
     this.coordinator.stopAutonomousLoop();
     this.operations.close();
     this.eac.close();
     await this.bus.close();
+    await this.eventBus.flush();
     await this.hybrid.flush();
   }
 
@@ -741,15 +1059,93 @@ export class SoSCPlatform {
           (message.plane === 'control' && message.messageType === 'operational_instruction') ||
           message.plane === 'data'
         ) {
-          const opId = String(message.payload.operationId ?? '');
-          const input = (message.payload.input as Record<string, unknown>) ?? {};
-          const opResult = await connector.invokeOperation({
-            operationId: opId,
-            input,
-            correlationId: message.correlationId,
-            callerSystemId: message.sourceSystemId,
-          });
-          return opResult as unknown as Record<string, unknown>;
+          const opId = typeof message.payload.operationId === 'string' ? message.payload.operationId.trim() : '';
+          // Pure data-plane information message with no operation invocation
+          if (message.plane === 'data' && !opId) {
+            return {
+              acknowledged: true,
+              deliveredDataPayload: true,
+              systemId: contract.systemId,
+              plane: message.plane,
+              transport: message.transport,
+            };
+          }
+
+          // Fail-closed SDIM + SecurityEngine + URAL enforcement for every bus operation invocation
+          if (this.sdim.getLifecycleState() === 'REVOKED') {
+            throw new Error('SDIM_LOCAL_REVOKED: Local identity is revoked; operation invocation denied.');
+          }
+          const currentContract = await connector.identify();
+          const opDef = currentContract.operations.find((o) => o.operationId === opId);
+          if (!opDef) {
+            throw new Error(
+              `OPERATION_NOT_DECLARED: Operation "${opId || '(empty)'}" is not declared on "${contract.systemId}".`
+            );
+          }
+          if (opDef.requiredPermissions.length > 0) {
+            const authDecision = await this.security.authorize({
+              subjectSystemId: message.sourceSystemId,
+              targetSystemId: contract.systemId,
+              capabilityId: opDef.capabilityId,
+              operationId: opId,
+              requiredScopes: opDef.requiredPermissions,
+              correlationId: message.correlationId,
+            });
+            if (!authDecision.allowed) {
+              throw new Error(
+                `PERMISSION_DENIED: Bus caller "${message.sourceSystemId}" lacks required scopes for ${contract.systemId}/${opId}: ${authDecision.missingScopes.join(', ') || authDecision.reason}`
+              );
+            }
+          }
+
+          const resKey = `cap:${contract.systemId}:${opDef.capabilityId}`;
+          const alreadyLeasedByCab = this.arbitrator
+            .listLeases(false)
+            .some(
+              (l) =>
+                l.resourceKey === resKey &&
+                l.status === 'active' &&
+                l.holderSystemId.startsWith('cab:') &&
+                (message.sourceSystemId === ORCHESTRATOR_SYSTEM_ID ||
+                  l.holderSystemId.endsWith(`:${message.sourceSystemId}`))
+            );
+
+          let busLeaseId: string | undefined;
+          if (!alreadyLeasedByCab) {
+            const leaseDec = await this.arbitrator.requestLease({
+              resourceKey: resKey,
+              ownerSystemId: contract.systemId,
+              requesterSystemId: `bus:${message.sourceSystemId}`,
+              holderNodeId: this.nodeIdentity.getNodeId(),
+              mode: 'exclusive',
+              priority: 50,
+              ttlSeconds: 30,
+              purpose: `CommunicationBus operation ${opId}`,
+            });
+            if (!leaseDec.granted || !leaseDec.lease) {
+              throw new Error(
+                `URAL_ARBITRATION_DENIED: Cannot execute "${opId}" on "${contract.systemId}" (${leaseDec.outcome}).`
+              );
+            }
+            busLeaseId = leaseDec.lease.leaseId;
+          }
+
+          try {
+            const input = (message.payload.input as Record<string, unknown>) ?? {};
+            const opResult = await connector.invokeOperation({
+              operationId: opId,
+              input,
+              correlationId: message.correlationId,
+              callerSystemId: message.sourceSystemId,
+            });
+            return opResult as unknown as Record<string, unknown>;
+          } finally {
+            if (busLeaseId) {
+              await this.arbitrator.releaseLeaseWithPromotion(busLeaseId, {
+                actorSystemId: `bus:${message.sourceSystemId}`,
+              });
+            }
+          }
         }
         return {
           acknowledged: true,
@@ -806,6 +1202,7 @@ export class SoSCPlatform {
       allowUpdate: true,
       connected: connectNow,
     });
+    await this.connectionIntelligence.discoverSystemTransports(contract.systemId);
 
     const summary = (await this.connectors.listConnectors()).find((c) => c.connectorId === connector.connectorId)!;
 
@@ -1580,6 +1977,190 @@ export class SoSCPlatform {
   }
 
   /**
+   * Connects a discovered external device with a genuine transport-backed DeviceSessionConnector,
+   * verifies the live communication session, registers its USIC contract + capabilities,
+   * grants low-sensitivity read scopes (while keeping mutating scopes gated behind explicit approval),
+   * and immediately exposes device-specific executable operations through EAC & Everyday Mode.
+   */
+  async connectDiscoveredDevice(input: {
+    systemId: string;
+    name: string;
+    classification?: DeviceSessionSpec['classification'];
+    transportKind?: DeviceSessionTransportKind;
+    connectorCategory?: string;
+    endpointUri: string;
+    manufacturerName?: string;
+    adbSerial?: string;
+    authBearerToken?: string;
+    discoveredVia?: string;
+    liveDetails?: Record<string, unknown>;
+  }) {
+    const cleanSystemId = input.systemId.trim();
+    const cleanName = input.name.trim() || cleanSystemId;
+    const endpointUri = (input.endpointUri || '').trim() || `device://${cleanSystemId}`;
+
+    // Route built-in local host connectors to their real native connectors
+    if (cleanSystemId === 'sys.host.linux-runtime') {
+      await this.registerConnectorByType('host_runtime');
+      const profile = this.eac.getDeviceOperationalProfile(cleanSystemId);
+      return {
+        system: this.registry.getSystem(cleanSystemId),
+        session: {
+          connectorId: profile?.connectorId ?? 'conn.host.runtime-01',
+          systemId: cleanSystemId,
+          transportKind: 'local_host',
+          endpointUri,
+          status: 'connected',
+          sessionVerified: true,
+          executionReadiness: 'executable' as const,
+          sessionNote: 'Connected to local host runtime connector.',
+        },
+        operations: profile?.operations ?? [],
+      };
+    }
+    if (cleanSystemId === 'sys.storage.workspace-inbox') {
+      await this.registerConnectorByType('workspace_inbox');
+      const profile = this.eac.getDeviceOperationalProfile(cleanSystemId);
+      return {
+        system: this.registry.getSystem(cleanSystemId),
+        session: {
+          connectorId: profile?.connectorId ?? 'conn.storage.inbox-01',
+          systemId: cleanSystemId,
+          transportKind: 'local_host',
+          endpointUri,
+          status: 'connected',
+          sessionVerified: true,
+          executionReadiness: 'executable' as const,
+          sessionNote: 'Connected to local workspace inbox connector.',
+        },
+        operations: profile?.operations ?? [],
+      };
+    }
+    if (cleanSystemId === 'sys.sdk.text-processor-01') {
+      await this.registerConnectorByType('external_sdk');
+      const profile = this.eac.getDeviceOperationalProfile(cleanSystemId);
+      return {
+        system: this.registry.getSystem(cleanSystemId),
+        session: {
+          connectorId: profile?.connectorId ?? 'conn.sdk.text-processor-01',
+          systemId: cleanSystemId,
+          transportKind: 'external_sdk',
+          endpointUri,
+          status: 'connected',
+          sessionVerified: true,
+          executionReadiness: 'executable' as const,
+          sessionNote: 'Connected to external SDK text processor connector.',
+        },
+        operations: profile?.operations ?? [],
+      };
+    }
+
+    // Infer real transport kind honestly when not explicitly specified
+    const inferTransport = (): DeviceSessionTransportKind => {
+      if (input.transportKind) return input.transportKind;
+      const cat = String(input.connectorCategory || '').toLowerCase();
+      if (input.adbSerial || endpointUri.startsWith('adb://') || cat === 'adb') {
+        return 'adb_android';
+      }
+      if (
+        (cat === 'android' || cat === 'udca_peer' || cat === 'reverse_hotspot') &&
+        /^https?:\/\//i.test(endpointUri)
+      ) {
+        return 'udca_peer_http';
+      }
+      if (
+        cat === 'tcp' ||
+        cat === 'mqtt' ||
+        cat === 'websocket' ||
+        /^(tcp|mqtt|ws|wss):\/\//i.test(endpointUri)
+      ) {
+        return 'tcp_socket';
+      }
+      if (/^https?:\/\//i.test(endpointUri)) {
+        // Check if this looks like a local/LAN SoSC/Android agent port (3000 or 8787)
+        if (/:\s*(3000|8787)(\/|$)/.test(endpointUri)) {
+          return 'udca_peer_http';
+        }
+        return 'http_endpoint';
+      }
+      return 'detected_only';
+    };
+
+    const transportKind = inferTransport();
+    const adbSerial =
+      input.adbSerial ||
+      (endpointUri.startsWith('adb://') ? endpointUri.replace(/^adb:\/\//, '').split('/')[0] : undefined);
+
+    // Replace existing connector if re-connecting the same device systemId
+    const existingConnector = this.connectors.getConnectorBySystemId(cleanSystemId);
+    if (existingConnector) {
+      await this.connectors.unregisterConnector(existingConnector.connectorId);
+    }
+
+    const connector = new DeviceSessionConnector({
+      systemId: cleanSystemId,
+      name: cleanName,
+      classification: input.classification ?? 'hardware_device',
+      transportKind,
+      endpointUri,
+      manufacturerName: input.manufacturerName,
+      adbSerial,
+      authBearerToken: input.authBearerToken,
+      discoveredVia: input.discoveredVia ?? input.connectorCategory ?? transportKind,
+      allowPrivateLanFederation: this.federation.allowPrivateLanFederation,
+      liveDetails: input.liveDetails,
+    });
+
+    const onboarded = await this.onboardConnector(connector, true);
+    const session = connector.getSessionSummary();
+
+    // Grant low-sensitivity read-only scopes for ORCHESTRATOR_SYSTEM_ID so verified read operations
+    // work immediately via EAC, while keeping mutating / requiresUserApproval scopes gated!
+    const contract = onboarded.registration.contract;
+    const autoReadScopes = contract.permissions
+      .filter((p) => !p.requiresUserApproval && p.sensitivity === 'low')
+      .map((p) => p.scope);
+
+    if (autoReadScopes.length > 0) {
+      for (const cap of contract.capabilities) {
+        const matchingReadScopes = cap.requiredPermissions.filter((s) => autoReadScopes.includes(s));
+        if (matchingReadScopes.length > 0) {
+          const req = await this.security.requestPermission({
+            subjectSystemId: ORCHESTRATOR_SYSTEM_ID,
+            targetSystemId: cleanSystemId,
+            capabilityId: cap.capabilityId,
+            requestedScopes: matchingReadScopes,
+            justification: `Standard read-only session verification for connected device ${cleanName}`,
+            requestedBy: 'sosc.device_session',
+          });
+          await this.security.approvePermissionRequest(
+            req.requestId,
+            'sosc.device_session',
+            'Auto-approved low-sensitivity read scope on explicit device connection'
+          );
+        }
+      }
+    }
+
+    this.eventBus.publish({
+      source: 'discovery',
+      type: 'device_discovered',
+      severity: 'info',
+      subjectId: cleanSystemId,
+      summary: `Connected "${cleanName}" via ${transportKind} (${session.executionReadiness}).`,
+      payload: { ...session },
+    });
+
+    const profile = this.eac.getDeviceOperationalProfile(cleanSystemId);
+    return {
+      system: this.registry.getSystem(cleanSystemId),
+      connector: onboarded.connector,
+      session,
+      operations: profile?.operations ?? [],
+    };
+  }
+
+  /**
    * Writes an actual file to `.sosc-workspace/exports` when HostRuntimeConnector is registered.
    */
   async writeHostExportFile(fileName: string, content: string) {
@@ -1922,6 +2503,10 @@ export class SoSCPlatform {
           )
         : [];
     if (scope === 'all_keys') {
+      const peerSubjectId = `peer:${targetNodeId}`;
+      if (this.security.getIdentity(peerSubjectId)) {
+        await this.security.setTrustClassification(peerSubjectId, 'revoked', actorId, reason);
+      }
       await this.operations.are.handleRevocationInterrupt({
         subjectId: targetNodeId,
         deviceId: targetNodeId,
@@ -2063,6 +2648,7 @@ export * from './connectors/adapters/host-runtime.js';
 export * from './connectors/adapters/workspace-inbox.js';
 export * from './connectors/adapters/generic-rest.js';
 export * from './connectors/adapters/external-sdk-text.js';
+export * from './connectors/adapters/device-session-connector.js';
 export * from './registry/types.js';
 export * from './registry/registry.js';
 export * from './messaging/types.js';
@@ -2096,6 +2682,8 @@ export * from './saie/engine.js';
 export * from './eac/types.js';
 export * from './eac/engine.js';
 export * from './brain/central-brain.js';
+export * from './brain/event-bus.js';
+export * from './brain/intelligence-supervisor.js';
 export * from './discovery/index.js';
 export * from './windows/windows-host-agent.js';
 export * from './upf/device-protocols.js';
@@ -2106,3 +2694,7 @@ export * from './upf/fabric.js';
 export * from './dacp/protocol.js';
 export * from './operations/index.js';
 export * from './umade/index.js';
+export * from './ubde/index.js';
+export * from './intelligence/index.js';
+export * from './coordination/index.js';
+

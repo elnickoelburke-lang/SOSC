@@ -1,5 +1,7 @@
 import { PresentationEncoding, TransportProtocol } from '../messaging/types.js';
 import type { SdimAssuranceTier, SdimLocator, SdimManifestExtension } from '../sdim/types.js';
+import type { HardwareInterfaceClass } from './hardware-interfaces.js';
+export type { HardwareInterfaceClass };
 
 export const UDCA_SPEC_VERSION = '1.1.0';
 export const UDCA_SUPPORTED_VERSIONS: readonly string[] = ['1.1.0', '1.0.0'];
@@ -49,20 +51,6 @@ export type NetworkMedium =
   | 'loopback'
   | 'in_process';
 
-export type HardwareInterfaceClass =
-  | 'usb_host'
-  | 'bluetooth_le'
-  | 'wifi'
-  | 'ethernet'
-  | 'cellular'
-  | 'satellite'
-  | 'mesh_radio'
-  | 'gpu_compute'
-  | 'npu_accelerator'
-  | 'local_cpu'
-  | 'filesystem_storage'
-  | 'sensor_bus'
-  | 'industrial_controller';
 
 export interface UdcaNodeManifestPayload {
   udcaVersion: string;

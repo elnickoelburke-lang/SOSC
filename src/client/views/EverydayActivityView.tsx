@@ -33,7 +33,9 @@ export function EverydayActivityView({
   const [showTechnical, setShowTechnical] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
 
-  const pendingProposals: any[] = (supervisorData?.proposals ?? []).filter((p: any) => p.status === 'pending');
+  const pendingProposals: any[] = (supervisorData?.proposals ?? []).filter(
+    (p: any) => p.status === 'pending_operator_approval'
+  );
   const pendingPlans: any[] = (orchestrationData?.plans ?? []).filter((p: any) => p.status === 'awaiting_approval');
 
   const systemNameMap = useMemo(() => {

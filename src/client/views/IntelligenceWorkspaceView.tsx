@@ -22,9 +22,11 @@ import { Compass } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { soscApi } from '../api';
 import { GeneralIntelligenceTab } from './GeneralIntelligenceTab';
+import { Stage2KnowledgeAndConnectionsPanel } from './Stage2KnowledgeAndConnectionsPanel';
 
 type WorkspaceTab =
   | 'general_intelligence'
+  | 'knowledge_graph_connections'
   | 'collective_ai'
   | 'discovery'
   | 'knowledge'
@@ -614,6 +616,7 @@ export function IntelligenceWorkspaceView({
 
   const tabs: Array<{ id: WorkspaceTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'general_intelligence', label: 'General Intelligence', icon: Compass },
+    { id: 'knowledge_graph_connections', label: 'Knowledge Graph & Connections', icon: Layers },
     { id: 'collective_ai', label: 'Collective AI', icon: BookOpen },
     { id: 'discovery', label: 'Universal Discovery', icon: Globe },
     { id: 'knowledge', label: 'Knowledge Index (UTKI)', icon: Database },
@@ -748,6 +751,9 @@ export function IntelligenceWorkspaceView({
       {tab === 'general_intelligence' ? (
         <GeneralIntelligenceTab gilData={gilData} onRefresh={onRefresh} onBanner={setBanner} />
       ) : null}
+
+      {/* TAB 0B: STAGE 2 UNIFIED KNOWLEDGE GRAPH & CONNECTION INTELLIGENCE */}
+      {tab === 'knowledge_graph_connections' ? <Stage2KnowledgeAndConnectionsPanel /> : null}
 
       {/* TAB 1: COLLECTIVE AI CHAT & COUNCIL */}
       {tab === 'collective_ai' ? (

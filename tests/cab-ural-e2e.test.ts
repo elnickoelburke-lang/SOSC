@@ -7,6 +7,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   MemoryStorageAdapter,
+  ORCHESTRATOR_SYSTEM_ID,
   SoSCPlatform,
 } from '../src/core/index.js';
 import { createApiRouter } from '../src/server/api.js';
@@ -250,6 +251,32 @@ describe('CAB + Complete URAL + Remote Orchestration + Executable Failover + Fed
       await platform.registerConnectorByType('external_sdk');
       await platform.verifyCapability('sys.sdk.text-processor-01', 'cap.text.normalize');
 
+      // 0. Unauthorized EAC execution without explicit data:transform grant MUST fail closed
+      const deniedExec = await platform.eac.submitCommand({
+        title: 'Unauthorized normalize attempt',
+        requestedBy: 'operator.admin',
+        priority: 65,
+        steps: [
+          {
+            actionId: 'usic:sys.sdk.text-processor-01:op.sdk.normalize',
+            targetSystemId: 'sys.sdk.text-processor-01',
+            parameters: { text: 'should be denied' },
+          },
+        ],
+      });
+      assert.equal(deniedExec.status, 'failed');
+
+      // Grant explicit capability permission for ORCHESTRATOR_SYSTEM_ID -> sys.sdk.text-processor-01
+      const localPerm = await platform.security.requestPermission({
+        subjectSystemId: ORCHESTRATOR_SYSTEM_ID,
+        targetSystemId: 'sys.sdk.text-processor-01',
+        capabilityId: 'cap.text.normalize',
+        requestedScopes: ['data:transform'],
+        justification: 'Authorize CAB/EAC text normalization E2E test',
+        requestedBy: 'operator.admin',
+      });
+      await platform.security.approvePermissionRequest(localPerm.requestId, 'operator.admin', 'Approved for E2E');
+
       const initialBusCount = platform.bus.getStats().totalMessages;
 
       // 1. Execute via EAC -> must flow through CAB + CommunicationBus + URAL + SAIE
@@ -281,7 +308,6 @@ describe('CAB + Complete URAL + Remote Orchestration + Executable Failover + Fed
           capabilityId: 'cap.text.normalize',
           operationId: 'op.sdk.normalize',
           input: { text: `sample ${i}` },
-          skipSecurityCheck: true,
         });
         assert.equal(res.succeeded, true);
         assert.ok(res.deliveryReceiptId);
@@ -370,6 +396,34 @@ describe('CAB + Complete URAL + Remote Orchestration + Executable Failover + Fed
       // Sync state snapshots so Node A learns verified capabilities on B and C
       const syncAll = await nodeA.coordinator.syncAllPeers();
       assert.equal(syncAll.outcomes.filter((o) => o.synced).length, 2);
+
+      // 0. Remote peer execution WITHOUT explicit peer:<nodeA> capability grant MUST fail closed
+      const ungrantedRemote = await nodeA.brain.executeCoordinatedOperation({
+        actorId: 'operator.admin',
+        sourcePath: 'orchestration',
+        capabilityId: 'cap.text.normalize',
+        operationId: 'op.sdk.normalize',
+        input: { text: 'should be denied' },
+        preferredNodeId: nodeB.nodeIdentity.getNodeId(),
+        allowRemote: true,
+        allowFailover: false,
+      });
+      assert.equal(ungrantedRemote.succeeded, false);
+
+      // Explicitly register verified peer identity and grant capability-scoped permission on Node B & Node C
+      const peerSubjectA = `peer:${nodeA.nodeIdentity.getNodeId()}`;
+      for (const targetNode of [nodeB, nodeC]) {
+        await targetNode.security.registerIdentity(peerSubjectA, 'Federated Peer Node A', 'remote_network', 'verified');
+        const perm = await targetNode.security.requestPermission({
+          subjectSystemId: peerSubjectA,
+          targetSystemId: 'sys.sdk.text-processor-01',
+          capabilityId: 'cap.text.normalize',
+          requestedScopes: ['data:transform'],
+          justification: 'Authorize federated execution from verified peer Node A',
+          requestedBy: 'operator.admin',
+        });
+        await targetNode.security.approvePermissionRequest(perm.requestId, 'operator.admin', 'Approved');
+      }
 
       // 1. Live Remote Execution via CAB: Node A invokes cap.text.normalize hosted on Node B over signed Ed25519 HTTP
       const remoteExec = await nodeA.brain.executeCoordinatedOperation({

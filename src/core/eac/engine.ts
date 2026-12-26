@@ -674,14 +674,41 @@ export class ExecutableActionsEngine {
             defaultValue: 'SoSC operational payload',
             description: 'Text payload processed by the SDK connector.',
           });
-        } else if (op.operationId === 'op.rest.get') {
+        } else if (op.operationId === 'op.rest.get' || op.operationId === 'op.http.read_resource') {
           paramSpecs.push({
             name: 'path',
             label: 'Relative HTTP path',
             type: 'string',
             required: false,
             defaultValue: '/',
-            description: 'Relative path on the registered REST host.',
+            description: 'Relative path on the connected HTTP endpoint.',
+          });
+        } else if (op.operationId === 'op.peer.execute_action') {
+          paramSpecs.push({
+            name: 'actionId',
+            label: 'Remote action ID',
+            type: 'string',
+            required: true,
+            defaultValue: 'eac.device.discover_local_host',
+            description: 'Authorized action identifier to dispatch on the connected SoSC device.',
+          });
+        } else if (op.operationId === 'op.socket.exchange_frame') {
+          paramSpecs.push({
+            name: 'payloadUtf8',
+            label: 'Command payload (text)',
+            type: 'string',
+            required: false,
+            defaultValue: 'PING\r\n',
+            description: 'UTF-8 command payload transmitted over the live TCP session.',
+          });
+        } else if (op.operationId === 'op.adb.list_files') {
+          paramSpecs.push({
+            name: 'directory',
+            label: 'Directory',
+            type: 'string',
+            required: false,
+            defaultValue: '/sdcard/Download',
+            description: 'Permitted directory on the connected Android device.',
           });
         }
 
@@ -709,6 +736,72 @@ export class ExecutableActionsEngine {
     }
 
     return actions;
+  }
+
+  getDeviceOperationalProfile(systemId: string) {
+    const sys = this.hooks.registry.getSystem(systemId);
+    if (!sys) return null;
+    const connector = this.hooks.connectors.getConnectorBySystemId(systemId);
+    const isConnected = Boolean(
+      connector && (connector.getStatus() === 'connected' || connector.getStatus() === 'authenticated')
+    );
+
+    // Inspect optional DeviceSessionConnector live session metadata
+    const maybeSession =
+      connector && typeof (connector as any).getSessionSummary === 'function'
+        ? (connector as any).getSessionSummary()
+        : null;
+
+    const transportKind: string =
+      maybeSession?.transportKind ??
+      (sys.contract.origin === 'local_host'
+        ? 'local_host'
+        : sys.contract.origin === 'external_sdk'
+        ? 'external_sdk'
+        : connector
+        ? 'rest_connector'
+        : 'detached');
+
+    const executionReadiness: 'executable' | 'connected_unverified' | 'detected_only' | 'requires_bridge' =
+      maybeSession?.executionReadiness ??
+      (isConnected ? 'executable' : connector ? 'detected_only' : 'requires_bridge');
+
+    const sessionVerified: boolean = maybeSession ? Boolean(maybeSession.sessionVerified) : isConnected;
+    const sessionNote: string =
+      maybeSession?.sessionNote ??
+      (isConnected
+        ? `Live connector "${connector?.connectorId}" is connected and ready for authorized operations.`
+        : 'No live execution connector is attached to this device.');
+
+    const allActions = this.listActionLibrary().filter(
+      (a) => a.source === 'registered_usic_operation' && a.targetSystemId === systemId
+    );
+
+    return {
+      systemId: sys.systemId,
+      name: sys.contract.name,
+      connected: isConnected,
+      connectorId: connector?.connectorId ?? null,
+      transportKind,
+      sessionVerified,
+      executionReadiness,
+      sessionNote,
+      operations: sys.contract.operations.map((op) => {
+        const actionDef = allActions.find((a) => a.operationId === op.operationId);
+        return {
+          actionId: `usic:${sys.systemId}:${op.operationId}`,
+          operationId: op.operationId,
+          name: op.name,
+          description: op.description,
+          capabilityId: op.capabilityId,
+          requiresApproval: Boolean(op.requiresApproval || !op.idempotent),
+          idempotent: op.idempotent,
+          ready: isConnected && executionReadiness !== 'requires_bridge',
+          executionReadiness,
+          parameters: actionDef?.parameters ?? [],
+        };
+      }),
+    };
   }
 
   getActionDefinition(actionId: string): EacActionDefinition | undefined {
@@ -1916,7 +2009,6 @@ export class ExecutableActionsEngine {
             existingLeaseId: def.resourceKey ? acquiredLeaseByResource.get(def.resourceKey) : undefined,
             allowRemote: true,
             allowFailover: true,
-            skipSecurityCheck: true,
           });
           if (!cabRes.succeeded) {
             throw new Error(cabRes.error?.message || `CAB execution of ${def.operationId} failed.`);
@@ -1934,21 +2026,65 @@ export class ExecutableActionsEngine {
           };
           verificationNote = `Verified via CAB on ${cabRes.executedOnNodeId}/${cabRes.targetSystemId} (receipt=${cabRes.deliveryReceiptId ?? 'remote'}, lease=${cabRes.leaseId ?? 'none'}${cabRes.failoverUsed ? ', failover executed' : ''}) in ${cabRes.durationMs}ms.`;
         } else {
+          const sys = this.hooks.registry.getSystem(def.targetSystemId);
+          const opDef = sys?.contract.operations.find((o) => o.operationId === def.operationId);
+          if (opDef && opDef.requiredPermissions.length > 0) {
+            const auth = await this.hooks.security.authorize({
+              subjectSystemId: ORCHESTRATOR_SYSTEM_ID,
+              targetSystemId: def.targetSystemId,
+              capabilityId: opDef.capabilityId,
+              operationId: def.operationId,
+              requiredScopes: opDef.requiredPermissions,
+              correlationId: `${record.correlationId}_s${stepIndex}`,
+            });
+            if (!auth.allowed) {
+              throw new Error(
+                `PERMISSION_DENIED: Missing required scopes for ${def.targetSystemId}/${def.operationId}: ${auth.missingScopes.join(', ') || auth.reason}`
+              );
+            }
+          }
           const connector = this.hooks.connectors.getConnectorBySystemId(def.targetSystemId);
           if (!connector) {
             throw new Error(`No active connector attached for system "${def.targetSystemId}".`);
           }
-          const opRes = await connector.invokeOperation({
-            operationId: def.operationId,
-            input: params,
-            correlationId: `${record.correlationId}_s${stepIndex}`,
-            callerSystemId: ORCHESTRATOR_SYSTEM_ID,
-          });
-          if (!opRes.success) {
-            throw new Error(opRes.error?.message || `USIC operation ${def.operationId} failed.`);
+          const resKey = def.resourceKey ?? `cap:${def.targetSystemId}:${def.capabilityId ?? def.operationId}`;
+          const existingLeaseId = def.resourceKey ? acquiredLeaseByResource.get(def.resourceKey) : undefined;
+          let fallbackLeaseId: string | undefined;
+          if (!existingLeaseId) {
+            const leaseDec = await this.hooks.arbitrator.requestLease({
+              resourceKey: resKey,
+              ownerSystemId: def.targetSystemId,
+              requesterSystemId: `eac:${record.requestedBy}`,
+              holderNodeId: this.hooks.nodeIdentity.getNodeId(),
+              mode: 'exclusive',
+              priority: record.priority,
+              ttlSeconds: 30,
+              purpose: `EAC USIC operation ${def.operationId}`,
+            });
+            if (!leaseDec.granted || !leaseDec.lease) {
+              throw new Error(`URAL resource arbitration denied for "${resKey}" (${leaseDec.outcome}).`);
+            }
+            fallbackLeaseId = leaseDec.lease.leaseId;
           }
-          output = (opRes.output as Record<string, unknown>) ?? { ok: true };
-          verificationNote = `Verified USIC ${def.operationId} response from ${def.targetSystemId} in ${opRes.durationMs}ms.`;
+          try {
+            const opRes = await connector.invokeOperation({
+              operationId: def.operationId,
+              input: params,
+              correlationId: `${record.correlationId}_s${stepIndex}`,
+              callerSystemId: ORCHESTRATOR_SYSTEM_ID,
+            });
+            if (!opRes.success) {
+              throw new Error(opRes.error?.message || `USIC operation ${def.operationId} failed.`);
+            }
+            output = (opRes.output as Record<string, unknown>) ?? { ok: true };
+            verificationNote = `Verified USIC ${def.operationId} response from ${def.targetSystemId} in ${opRes.durationMs}ms.`;
+          } finally {
+            if (fallbackLeaseId) {
+              await this.hooks.arbitrator.releaseLeaseWithPromotion(fallbackLeaseId, {
+                actorSystemId: `eac:${record.requestedBy}`,
+              });
+            }
+          }
         }
       } else {
         switch (def.actionId) {

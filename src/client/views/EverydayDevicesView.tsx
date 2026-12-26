@@ -1,9 +1,12 @@
 import {
+  AlertCircle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Globe,
   Laptop,
+  Play,
   Plus,
   Search,
   ShieldCheck,
@@ -33,6 +36,42 @@ interface EverydayDevicesViewProps {
   onRefresh: () => Promise<void>;
 }
 
+function friendlyTransportLabel(transportKind?: string): string {
+  switch (transportKind) {
+    case 'local_host':
+      return 'Local Computer';
+    case 'udca_peer_http':
+      return 'Authorized SoSC Peer';
+    case 'adb_android':
+      return 'USB · Android Debug Bridge';
+    case 'tcp_socket':
+      return 'Live Network TCP';
+    case 'http_endpoint':
+    case 'rest_connector':
+      return 'Web Endpoint';
+    case 'external_sdk':
+      return 'Local Tool Adapter';
+    case 'detected_only':
+    case 'detached':
+      return 'Detected only (bridge required)';
+    default:
+      return 'Connected session';
+  }
+}
+
+function friendlyReadinessBadge(readiness?: string): { label: string; tone: 'emerald' | 'amber' | 'slate' } {
+  switch (readiness) {
+    case 'executable':
+      return { label: 'Verified session', tone: 'emerald' };
+    case 'connected_unverified':
+      return { label: 'Connected (unverified)', tone: 'amber' };
+    case 'requires_bridge':
+      return { label: 'Bridge required', tone: 'amber' };
+    default:
+      return { label: 'Detected only', tone: 'slate' };
+  }
+}
+
 export function EverydayDevicesView({
   systems,
   discoveryHistory,
@@ -49,6 +88,8 @@ export function EverydayDevicesView({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [showTechIds, setShowTechIds] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const [deviceProfiles, setDeviceProfiles] = useState<Record<string, any>>({});
+  const [opResults, setOpResults] = useState<Record<string, { ok: boolean; status: string; summary: string; output?: unknown }>>({});
 
   useEffect(() => {
     setTab(initialMode);
@@ -60,6 +101,24 @@ export function EverydayDevicesView({
       setTab('connected');
     }
   }, [initialSelectedSystemId]);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    let cancelled = false;
+    void soscApi
+      .getDeviceOperations(selectedId)
+      .then((profile) => {
+        if (!cancelled) {
+          setDeviceProfiles((prev) => ({ ...prev, [selectedId]: profile }));
+        }
+      })
+      .catch(() => {
+        // Ignore transient profile load errors
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, systems]);
 
   const pendingTargetIds = useMemo(
     () =>
@@ -141,22 +200,79 @@ export function EverydayDevicesView({
     setBusyAction(`connect:${cand.systemId}`);
     setFeedback(null);
     try {
-      const origin = String(cand.origin || '');
-      if (origin === 'local_host') {
-        await soscApi.registerConnector('host_runtime', cand.endpointUri);
-      } else if (cand.endpointUri && /^https?:\/\//i.test(String(cand.endpointUri))) {
-        await soscApi.registerConnector('remote_rest', cand.endpointUri);
-      } else {
-        await soscApi.registerConnector('workspace_inbox', cand.endpointUri);
-      }
+      const res = await soscApi.connectDiscoveredDevice({
+        systemId: cand.systemId,
+        name: cand.name || cand.systemId,
+        classification: cand.classification || 'hardware_device',
+        connectorCategory: cand.connectorCategory,
+        endpointUri: String(cand.endpointUri || `device://${cand.systemId}`),
+        discoveredVia: cand.connectorCategory,
+        liveDetails: cand.liveDetails ?? {},
+      });
       await onRefresh();
+      const readiness = res?.session?.executionReadiness;
       setFeedback({
         tone: 'ok',
-        text: `${cand.name || 'Device'} is now connected and ready to use.`,
+        text:
+          readiness === 'executable'
+            ? `${cand.name || 'Device'} is now connected with a verified live session and ready to run operations.`
+            : `${cand.name || 'Device'} was added (${res?.session?.sessionNote || 'verify connection before running commands'}).`,
       });
+      setSelectedId(cand.systemId);
       setTab('connected');
     } catch (err) {
       setFeedback({ tone: 'err', text: (err as Error).message });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleRunDeviceOperation(systemId: string, op: any) {
+    const key = `${systemId}:${op.operationId}`;
+    setBusyAction(`op:${key}`);
+    setFeedback(null);
+    try {
+      const defaults: Record<string, unknown> = {};
+      for (const p of op.parameters ?? []) {
+        if (p.defaultValue !== undefined) {
+          defaults[p.name] = p.defaultValue;
+        }
+      }
+      const res = await soscApi.executeDeviceOperation(systemId, {
+        operationId: op.operationId,
+        parameters: defaults,
+        title: op.name,
+      });
+      const cmd = res?.command;
+      const step = cmd?.steps?.[0];
+      const status = String(cmd?.status || 'completed');
+      const ok = status === 'completed' || status === 'awaiting_approval';
+      const summary =
+        status === 'awaiting_approval'
+          ? 'This operation needs your approval in My Activities before running.'
+          : status === 'completed'
+          ? `Completed "${op.name}" successfully.`
+          : step?.error || cmd?.summary || 'Operation did not complete.';
+
+      setOpResults((prev) => ({
+        ...prev,
+        [systemId]: {
+          ok,
+          status,
+          summary,
+          output: step?.output ?? cmd?.summary,
+        },
+      }));
+      await onRefresh();
+    } catch (err) {
+      setOpResults((prev) => ({
+        ...prev,
+        [systemId]: {
+          ok: false,
+          status: 'error',
+          summary: (err as Error).message || 'Could not execute device operation.',
+        },
+      }));
     } finally {
       setBusyAction(null);
     }
@@ -183,7 +299,7 @@ export function EverydayDevicesView({
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">Your devices</h1>
           <p className="text-sm text-slate-600 mt-0.5">
-            See connected devices, discover new ones, and check what each device can do.
+            See connected devices, run verified device actions, and connect new devices.
           </p>
         </div>
         <button
@@ -258,6 +374,9 @@ export function EverydayDevicesView({
               const status = getEverydayDeviceStatus(sys, pendingTargetIds);
               const capabilities = getEverydayCapabilitySummary(sys);
               const isExpanded = selectedId === sys.systemId;
+              const profile = deviceProfiles[sys.systemId];
+              const readiness = friendlyReadinessBadge(profile?.executionReadiness);
+              const lastOpResult = opResults[sys.systemId];
 
               return (
                 <div
@@ -322,22 +441,123 @@ export function EverydayDevicesView({
 
                   {isExpanded ? (
                     <div className="px-5 pb-5 pt-3 border-t border-[#EDF2FA] bg-[#FAFBFD] space-y-4">
-                      <div>
-                        <div className="text-xs font-bold text-slate-700 mb-2">What this device can do</div>
-                        <ul className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-700">
-                          {capabilities.map((cap) => (
-                            <li key={cap} className="flex items-center gap-2">
-                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
-                              <span>{cap}</span>
-                            </li>
-                          ))}
-                        </ul>
+                      {/* Verified Session & Transport Banner */}
+                      <div className="rounded-xl bg-white border border-[#E2EAF6] p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <ShieldCheck
+                            className={`h-4 w-4 shrink-0 ${
+                              readiness.tone === 'emerald'
+                                ? 'text-emerald-600'
+                                : readiness.tone === 'amber'
+                                ? 'text-amber-600'
+                                : 'text-slate-400'
+                            }`}
+                          />
+                          <div className="min-w-0">
+                            <span className="font-semibold text-slate-900">{readiness.label}</span>
+                            <span className="text-slate-400 mx-1.5">·</span>
+                            <span className="text-slate-600">
+                              {friendlyTransportLabel(profile?.transportKind)}
+                            </span>
+                          </div>
+                        </div>
+                        {profile?.sessionNote ? (
+                          <div className="text-[11px] text-slate-500 w-full">{profile.sessionNote}</div>
+                        ) : null}
                       </div>
 
-                      <div className="text-xs text-slate-600 flex items-center gap-2">
-                        <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0" />
-                        <span>Device verified. SoSC is automatically maintaining the best available connection.</span>
-                      </div>
+                      {/* Device-Specific Executable Operations */}
+                      {profile?.operations?.length > 0 ? (
+                        <div className="space-y-2">
+                          <div className="text-xs font-bold text-slate-700">Available operations</div>
+                          <div className="space-y-2">
+                            {profile.operations.map((op: any) => {
+                              const opKey = `${sys.systemId}:${op.operationId}`;
+                              const isRunning = busyAction === `op:${opKey}`;
+                              return (
+                                <div
+                                  key={op.operationId}
+                                  className="rounded-xl bg-white border border-[#E2EAF6] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-2">
+                                      <span className="text-xs font-semibold text-slate-900">{op.name}</span>
+                                      {op.requiresApproval ? (
+                                        <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-amber-700">
+                                          <Clock className="h-3 w-3" />
+                                          Needs approval
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                    <div className="text-[11.5px] text-slate-500 mt-0.5">{op.description}</div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={busyAction !== null || !op.ready}
+                                    onClick={() => void handleRunDeviceOperation(sys.systemId, op)}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white sosc-cobalt-btn rounded-lg disabled:opacity-45 shrink-0"
+                                  >
+                                    <Play className="h-3 w-3" />
+                                    <span>{isRunning ? 'Running...' : op.ready ? 'Run' : 'Bridge required'}</span>
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ) : (
+                        <div>
+                          <div className="text-xs font-bold text-slate-700 mb-2">What this device can do</div>
+                          <ul className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-700">
+                            {capabilities.map((cap) => (
+                              <li key={cap} className="flex items-center gap-2">
+                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+                                <span>{cap}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {/* Live Operation Result Box */}
+                      {lastOpResult ? (
+                        <div
+                          className={`rounded-xl border p-3.5 text-xs space-y-2 ${
+                            lastOpResult.status === 'awaiting_approval'
+                              ? 'bg-amber-50 border-amber-200 text-amber-900'
+                              : lastOpResult.ok
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                              : 'bg-red-50 border-red-200 text-red-900'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 font-semibold">
+                            <span className="flex items-center gap-1.5">
+                              {lastOpResult.ok ? (
+                                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                              ) : (
+                                <AlertCircle className="h-4 w-4 shrink-0" />
+                              )}
+                              <span>{lastOpResult.summary}</span>
+                            </span>
+                            {lastOpResult.status === 'awaiting_approval' ? (
+                              <button
+                                type="button"
+                                onClick={() => onNavigate('operations')}
+                                className="underline font-semibold whitespace-nowrap"
+                              >
+                                Review approval
+                              </button>
+                            ) : null}
+                          </div>
+                          {lastOpResult.output ? (
+                            <pre className="text-[11px] font-mono bg-white/80 rounded-lg p-2.5 overflow-x-auto max-h-44 text-slate-800 border border-black/5">
+                              {typeof lastOpResult.output === 'string'
+                                ? lastOpResult.output
+                                : JSON.stringify(lastOpResult.output, null, 2)}
+                            </pre>
+                          ) : null}
+                        </div>
+                      ) : null}
 
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                         <div className="flex flex-wrap items-center gap-2">
@@ -377,7 +597,8 @@ export function EverydayDevicesView({
                       </button>
                       {showTechIds ? (
                         <div className="text-[11px] font-mono text-slate-500">
-                          ID: {sys.systemId} · Origin: {sys.contract?.origin || 'standard'}
+                          ID: {sys.systemId} · Origin: {sys.contract?.origin || 'standard'} · Connector:{' '}
+                          {profile?.connectorId || 'none'}
                         </div>
                       ) : null}
                     </div>

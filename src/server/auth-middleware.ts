@@ -57,12 +57,23 @@ export class OperatorSessionGuard {
   private claimLock = false;
 
   constructor(options: { storage?: StorageAdapter; passcodeOverride?: string; sessionSecret?: string } = {}) {
+    if (options.passcodeOverride !== undefined && process.env.NODE_ENV === 'production') {
+      const err = new Error(
+        'Test-only passcodeOverride cannot be enabled when NODE_ENV=production. Configure SOSC_OPERATOR_PASSCODE or use first-run scrypt password claim.'
+      ) as Error & { code: string };
+      err.code = 'AUTH_OVERRIDE_FORBIDDEN_IN_PRODUCTION';
+      throw err;
+    }
     this.storage = options.storage ?? new MemoryStorageAdapter();
     this.envPasscodeOverride = options.passcodeOverride;
     const rawSecret = options.sessionSecret ?? process.env.SOSC_SIGNING_SECRET;
     this.sessionSecret = rawSecret
       ? crypto.createHash('sha256').update(rawSecret).digest()
       : crypto.randomBytes(32);
+  }
+
+  isUsingTestOverride(): boolean {
+    return this.envPasscodeOverride !== undefined;
   }
 
   async hydrate(): Promise<void> {
@@ -73,7 +84,10 @@ export class OperatorSessionGuard {
   }
 
   private getConfiguredEnvPasscode(): string | null {
-    const raw = this.envPasscodeOverride !== undefined ? this.envPasscodeOverride : process.env.SOSC_OPERATOR_PASSCODE;
+    if (this.envPasscodeOverride !== undefined && process.env.NODE_ENV !== 'production') {
+      return this.envPasscodeOverride.trim() || null;
+    }
+    const raw = process.env.SOSC_OPERATOR_PASSCODE;
     if (!raw || !raw.trim()) return null;
     return raw.trim();
   }

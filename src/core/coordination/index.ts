@@ -39,3 +39,19 @@ export {
   type TrackedExecutionOptions,
   type TrackedOperationRecord,
 } from './operation-continuity.js';
+
+export {
+  AutomatedConnectionIntelligenceEngine,
+  type ConnectionIntelligenceDeps,
+  type ConnectionIntelligenceEvent,
+  type DiscoveredTransportRecord,
+  type EstablishConnectionRequest,
+  type EstablishConnectionResult,
+  type ManagedConnectionSession,
+  type ManagedTransportKind,
+  type RegisterTransportCandidateInput,
+  type SessionFailoverRecord,
+  type SessionHealthResult,
+  type TransportReadinessState,
+} from './connection-intelligence.js';
+

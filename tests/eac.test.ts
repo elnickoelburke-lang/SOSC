@@ -5,7 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { FileSystemStorageAdapter, SoSCPlatform } from '../src/core/index.js';
+import { FileSystemStorageAdapter, ORCHESTRATOR_SYSTEM_ID, SoSCPlatform } from '../src/core/index.js';
 import { createApiRouter } from '../src/server/api.js';
 
 async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
@@ -54,6 +54,17 @@ test('EAC executes full 6-stage lifecycle across dynamically discovered USIC act
     await platform.initialize();
     await platform.registerConnectorByType('host_runtime');
     await platform.registerConnectorByType('external_sdk');
+
+    // Grant explicit data:transform permission required for op.sdk.normalize
+    const sdkPerm = await platform.security.requestPermission({
+      subjectSystemId: ORCHESTRATOR_SYSTEM_ID,
+      targetSystemId: 'sys.sdk.text-processor-01',
+      capabilityId: 'cap.text.normalize',
+      requestedScopes: ['data:transform'],
+      justification: 'Authorize EAC 6-stage lifecycle text normalization test',
+      requestedBy: 'operator.admin',
+    });
+    await platform.security.approvePermissionRequest(sdkPerm.requestId, 'operator.admin', 'Approved');
 
     const srv = await startTestServer(platform);
     try {

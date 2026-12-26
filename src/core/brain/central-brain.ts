@@ -27,7 +27,7 @@ import type {
   ExecutionEnvironmentProbe,
   PrivilegeExecutionRouter,
 } from '../eac/privilege-router.js';
-import type { UniversalDeviceDiscoveryEngine } from '../udide/orchestrator.js';
+import type { UdideAdvisoryPort } from '../udide/advisory-port.js';
 import type { CollaborativeSession } from '../intelligence/types.js';
 
 const CAB_DECISIONS_NS = 'cab_decisions';
@@ -75,7 +75,6 @@ export interface CabCoordinatedExecutionRequest {
   allowRemote?: boolean;
   allowFailover?: boolean;
   requireVerified?: boolean;
-  skipSecurityCheck?: boolean;
 }
 
 export interface CabCoordinatedExecutionResult {
@@ -352,7 +351,7 @@ export class CentralApplicationBrain {
   private decisions: CabDecisionRecord[] = [];
   private readonly storage: StorageAdapter;
   private privilegeRouter?: PrivilegeExecutionRouter;
-  private udide?: UniversalDeviceDiscoveryEngine;
+  private udide?: UdideAdvisoryPort;
   private executionOutcomeListener?: (evt: {
     decisionId: string;
     sourcePath: CabCoordinatedExecutionRequest['sourcePath'];
@@ -398,7 +397,7 @@ export class CentralApplicationBrain {
     this.privilegeRouter = router;
   }
 
-  setUdide(udide: UniversalDeviceDiscoveryEngine): void {
+  setUdide(udide: UdideAdvisoryPort): void {
     this.udide = udide;
   }
 
@@ -527,7 +526,6 @@ export class CentralApplicationBrain {
       allowRemote: true,
       allowFailover: false,
       requireVerified: params.requireVerified,
-      skipSecurityCheck: true,
     });
     const durationMs = Math.max(1, Date.now() - startedMs);
 
@@ -1012,15 +1010,37 @@ export class CentralApplicationBrain {
       };
     }
 
-    // 3. Enforce SecurityEngine authorization on local execution when not already pre-approved
-    if (selection.targetType === 'local' && !req.skipSecurityCheck) {
+    // 3. Mandatory non-bypassable SecurityEngine authorization on ALL local executions
+    //    - remote_federation must hold an explicit capability-scoped grant for `peer:<initiatorNodeId>`
+    //    - local pathways (eac, orchestration, direct_cab, failover) must hold an active grant for ORCHESTRATOR_SYSTEM_ID
+    if (selection.targetType === 'local') {
       const sys = this.deps.registry.getSystem(selection.systemId);
       const opDef = sys?.contract.operations.find(
         (o) => o.operationId === req.operationId && o.capabilityId === req.capabilityId
       );
-      if (opDef && opDef.requiredPermissions.length > 0) {
+      if (!opDef) {
+        return {
+          decisionId,
+          succeeded: false,
+          executedOnNodeId: localNodeId,
+          targetType: 'local',
+          targetSystemId: selection.systemId,
+          capabilityId: req.capabilityId,
+          operationId: req.operationId,
+          durationMs: Math.max(1, Date.now() - startedMs),
+          leaseAcquiredByCab: false,
+          failoverUsed: false,
+          error: {
+            code: 'OPERATION_NOT_DECLARED',
+            message: `Operation "${req.operationId}" is not declared under capability "${req.capabilityId}" on "${selection.systemId}".`,
+          },
+        };
+      }
+      if (opDef.requiredPermissions.length > 0) {
+        const subjectSystemId =
+          req.sourcePath === 'remote_federation' ? req.actorId : ORCHESTRATOR_SYSTEM_ID;
         const auth = await this.deps.security.authorize({
-          subjectSystemId: ORCHESTRATOR_SYSTEM_ID,
+          subjectSystemId,
           targetSystemId: selection.systemId,
           capabilityId: req.capabilityId,
           operationId: req.operationId,
@@ -1041,7 +1061,7 @@ export class CentralApplicationBrain {
             failoverUsed: false,
             error: {
               code: 'PERMISSION_DENIED',
-              message: `Missing required permissions for ${selection.systemId}/${req.operationId}: ${auth.missingScopes.join(', ')}`,
+              message: `Missing required permissions for ${subjectSystemId} -> ${selection.systemId}/${req.operationId}: ${auth.missingScopes.join(', ') || auth.reason}`,
             },
           };
         }
@@ -1107,6 +1127,9 @@ export class CentralApplicationBrain {
     let failoverUsed = false;
     let failoverPlan: CapabilityFailoverPlan | undefined;
 
+    const busCallerSystemId =
+      req.sourcePath === 'remote_federation' ? req.actorId : ORCHESTRATOR_SYSTEM_ID;
+
     try {
       execOutcome = await this.dispatchToTarget({
         targetType: selection.targetType,
@@ -1119,6 +1142,7 @@ export class CentralApplicationBrain {
         priority,
         correlationId,
         resourceKey,
+        callerSystemId: busCallerSystemId,
       });
 
       // 6. Executable Automatic Failover if primary execution failed and failover is permitted
@@ -1151,6 +1175,7 @@ export class CentralApplicationBrain {
             priority,
             correlationId,
             resourceKey,
+            callerSystemId: busCallerSystemId,
           });
           const foDurationMs = Math.max(1, Date.now() - foStart);
 
@@ -1495,6 +1520,7 @@ export class CentralApplicationBrain {
     priority: number;
     correlationId: string;
     resourceKey: string;
+    callerSystemId?: string;
   }): Promise<{
     succeeded: boolean;
     executedOnNodeId: string;
@@ -1529,10 +1555,11 @@ export class CentralApplicationBrain {
     }
 
     // Local dispatch ALWAYS flows through CommunicationBus for receipts, retries, and OSI telemetry
+    const sourceSystemId = params.callerSystemId ?? ORCHESTRATOR_SYSTEM_ID;
     const busResult =
       params.plane === 'data'
         ? await this.deps.bus.sendDataMessage({
-            sourceSystemId: ORCHESTRATOR_SYSTEM_ID,
+            sourceSystemId,
             targetSystemId: params.targetSystemId,
             payloadType: 'application_payload',
             contentType: 'application/json',
@@ -1543,7 +1570,7 @@ export class CentralApplicationBrain {
             },
           })
         : await this.deps.bus.sendControlMessage({
-            sourceSystemId: ORCHESTRATOR_SYSTEM_ID,
+            sourceSystemId,
             targetSystemId: params.targetSystemId,
             messageType: 'operational_instruction',
             correlationId: params.correlationId,

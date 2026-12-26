@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { MemoryStorageAdapter, StorageAdapter } from '../storage/storage.js';
-import { canonicalizeJson } from '../udca/identity.js';
+import { canonicalizeJson } from '../utils/canonical-json.js';
 import { EncryptedVaultKeyProvider } from './key-provider.js';
 import {
   SDIM_ASSURANCE_RANK,

@@ -1,4 +1,4 @@
-import { HardwareInterfaceClass } from '../udca/types.js';
+import type { HardwareInterfaceClass } from '../udca/hardware-interfaces.js';
 import { TransportProtocol } from '../messaging/types.js';
 
 export const SDIM_SPEC_VERSION = '1.0.0';

@@ -7,6 +7,7 @@
 export type NavSectionId =
   | 'overview'
   | 'devices'
+  | 'share'
   | 'topology'
   | 'operations'
   | 'subsystems'
@@ -26,6 +27,7 @@ export type NavSectionId =
   | 'sdim'
   | 'saie'
   | 'developer'
+  | 'ubde'
   | 'settings';
 
 export type OperatorAuthMode = 'env_passcode' | 'claimed_password' | 'unclaimed';
@@ -1221,5 +1223,337 @@ export const soscApi = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  registerUmadePublisher: (body: { publisherId: string; displayName: string; keyId: string; publicKeyPem: string }) =>
+    apiRequest<any>('/umade/publishers', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getUecteHardware: () => apiRequest<any>('/umade/hardware'),
+  planUecteExecution: (body: {
+    componentId: string;
+    requiredAccelerator?: string;
+    allowRemotePeers?: boolean;
+    version?: string;
+  }) =>
+    apiRequest<any>('/umade/plan', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  delegateUecteRemote: (body: {
+    componentId: string;
+    targetPeerNodeId: string;
+    entryId?: string;
+    requiredAccelerator?: string;
+    timeoutMs?: number;
+  }) =>
+    apiRequest<any>('/umade/delegate', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getUecteDelegations: () => apiRequest<{ delegations: any[] }>('/umade/delegations'),
+
+  // Central Intelligence Supervisor
+  getSupervisorStatus: () => apiRequest<any>('/brain/supervisor/status'),
+  runSupervisorCycle: () =>
+    apiRequest<any>('/brain/supervisor/cycle', {
+      method: 'POST',
+      body: '{}',
+    }),
+  resolveSupervisorProposal: (proposalId: string, decision: 'approve' | 'reject', note?: string) =>
+    apiRequest<any>(`/brain/supervisor/proposals/${encodeURIComponent(proposalId)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, note }),
+    }),
+  updateSupervisorPolicy: (
+    actionKind: string,
+    patch: { autonomousAllowed?: boolean; requireOperatorApproval?: boolean; maxPriorityAutoExecute?: number }
+  ) =>
+    apiRequest<any>(`/brain/supervisor/policies/${encodeURIComponent(actionKind)}`, {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+  ingestSupervisorTelemetry: (body: {
+    sourceNodeId?: string;
+    batteryPct?: number;
+    isCharging?: boolean;
+    thermalStatus?: 'nominal' | 'moderate' | 'severe' | 'critical' | 'unknown';
+  }) =>
+    apiRequest<any>('/brain/supervisor/telemetry', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  // Operational Device Sessions — Live Connect, Operations & Execution
+  connectDiscoveredDevice: (body: {
+    systemId: string;
+    name: string;
+    classification?: string;
+    transportKind?: 'udca_peer_http' | 'http_endpoint' | 'tcp_socket' | 'adb_android' | 'detected_only';
+    connectorCategory?: string;
+    endpointUri: string;
+    manufacturerName?: string;
+    adbSerial?: string;
+    authBearerToken?: string;
+    discoveredVia?: string;
+    liveDetails?: Record<string, unknown>;
+  }) =>
+    apiRequest<any>('/devices/connect', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getDeviceOperations: (systemId: string) =>
+    apiRequest<any>(`/devices/${encodeURIComponent(systemId)}/operations`),
+  executeDeviceOperation: (
+    systemId: string,
+    body: { operationId: string; parameters?: Record<string, unknown>; title?: string }
+  ) =>
+    apiRequest<any>(`/devices/${encodeURIComponent(systemId)}/execute`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getCoordinationOverview: () => apiRequest<any>('/coordination/overview'),
+  getMultipathCapabilities: () => apiRequest<any>('/network/multipath/capabilities'),
+  publishSharedTuple: (space: string, fields: unknown[], ttlSeconds?: number) =>
+    apiRequest<any>('/distributed-extensions/tuples', {
+      method: 'POST',
+      body: JSON.stringify({ operation: 'out', space, fields, ttlSeconds }),
+    }),
+
+  // UBDE — Universal Binary Decoding & Encoding Engine
+  getUbdeOverview: () => apiRequest<any>('/ubde/overview'),
+  ubdeInspect: (body: {
+    hex?: string;
+    base64?: string;
+    utf8?: string;
+    endianness?: 'BE' | 'LE';
+    checksumAlgorithm?: string;
+    expectedChecksumHex?: string;
+  }) =>
+    apiRequest<any>('/ubde/inspect', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  ubdeDecode: (body: {
+    hex?: string;
+    base64?: string;
+    utf8?: string;
+    format?: string;
+    schemaId?: string;
+    endianness?: 'BE' | 'LE';
+    tlvBerMode?: boolean;
+    checksumAlgorithm?: string;
+  }) =>
+    apiRequest<any>('/ubde/decode', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  ubdeEncode: (body: {
+    data: unknown;
+    format: string;
+    schemaId?: string;
+    endianness?: 'BE' | 'LE';
+    tlvBerMode?: boolean;
+    canonical?: boolean;
+    appendChecksum?: string;
+  }) =>
+    apiRequest<any>('/ubde/encode', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  ubdeTranslate: (body: {
+    hex?: string;
+    base64?: string;
+    sourceFormat?: string;
+    targetFormat: string;
+    sourceSchemaId?: string;
+    targetSchemaId?: string;
+    appendChecksum?: string;
+    transmit?: boolean;
+    targetSystemId?: string;
+    targetOperationId?: string;
+  }) =>
+    apiRequest<any>('/ubde/translate', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  ubdeRegisterSchema: (body: Record<string, unknown>) =>
+    apiRequest<any>('/ubde/schemas', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  ubdeCreateStream: (body: { framingMode: string; format?: string; schemaId?: string; delimiterHex?: string }) =>
+    apiRequest<any>('/ubde/streams', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  ubdeIngestStream: (streamId: string, body: { hex?: string; base64?: string }) =>
+    apiRequest<any>(`/ubde/streams/${encodeURIComponent(streamId)}/ingest`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  ubdeCloseStream: (streamId: string) =>
+    apiRequest<any>(`/ubde/streams/${encodeURIComponent(streamId)}`, {
+      method: 'DELETE',
+    }),
+  ubdeSemanticCompress: (body: Record<string, unknown>) =>
+    apiRequest<any>('/ubde/semantic/compress', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  ubdeSemanticDecompress: (body: { hex?: string; base64?: string }) =>
+    apiRequest<any>('/ubde/semantic/decompress', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  ubdeVerifyProvisional: (candidateId: string, testVectors?: unknown[]) =>
+    apiRequest<any>(`/ubde/provisional/${encodeURIComponent(candidateId)}/verify`, {
+      method: 'POST',
+      body: JSON.stringify({ testVectors }),
+    }),
+  ubdeMathAnalyze: (body: { hex?: string; base64?: string; sourceLabel?: string; budget?: Record<string, unknown> }) =>
+    apiRequest<any>('/ubde/math/analyze', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  ubdeMathDifferential: (samples: Array<{ hex: string; variables?: Record<string, number | string | boolean> }>) =>
+    apiRequest<any>('/ubde/math/differential', {
+      method: 'POST',
+      body: JSON.stringify({ samples }),
+    }),
+  ubdeResearchRevisit: (researchId: string, samples?: Array<{ hex: string; variables?: Record<string, unknown> }>) =>
+    apiRequest<any>(`/ubde/math/research/${encodeURIComponent(researchId)}/revisit`, {
+      method: 'POST',
+      body: JSON.stringify({ samples }),
+    }),
+  ubdeLabInvestigate: (body: {
+    samples?: Array<{ sampleId?: string; hex?: string; base64?: string; utf8?: string; variables?: Record<string, unknown> }>;
+    hex?: string;
+    sourceLabel?: string;
+    maxTimeMs?: number;
+  }) =>
+    apiRequest<any>('/ubde/lab/investigate', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  ubdeLabReports: () => apiRequest<any>('/ubde/lab/reports'),
+  ubdeModbusParse: (body: { hex?: string; base64?: string }) =>
+    apiRequest<any>('/ubde/modbus/parse', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  ubdeSrceOverview: () => apiRequest<any>('/ubde/srce/overview'),
+  ubdeSrceBenchmark: () => apiRequest<any>('/ubde/srce/benchmark'),
+  ubdeSrceRetrieve: (entryId: string, level: 1 | 2 | 3 | 4) =>
+    apiRequest<any>(`/ubde/srce/retrieve/${encodeURIComponent(entryId)}?level=${level}`),
+  ubdeSrceRegister: (body: Record<string, unknown>) =>
+    apiRequest<any>('/ubde/srce/register', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  ubdeSrceCompare: (body: { hex?: string; conceptIds?: string[]; domainFilter?: string }) =>
+    apiRequest<any>('/ubde/srce/compare', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  // Stage 2: Unified Experiential Knowledge Graph
+  getKnowledgeGraphOverview: () => apiRequest<any>('/knowledge-graph/overview'),
+  queryKnowledgeGraphNodes: (params?: { q?: string; kind?: string; provenance?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.q) qs.set('q', params.q);
+    if (params?.kind) qs.set('kind', params.kind);
+    if (params?.provenance) qs.set('provenance', params.provenance);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<any>(`/knowledge-graph/nodes${suffix}`);
+  },
+  getKnowledgeGraphContradictions: () => apiRequest<any>('/knowledge-graph/contradictions'),
+  queryKnowledgeGraphPath: (from: string, to: string, maxHops = 4) =>
+    apiRequest<any>(
+      `/knowledge-graph/path?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&maxHops=${maxHops}`
+    ),
+  syncKnowledgeGraph: () =>
+    apiRequest<any>('/knowledge-graph/sync', { method: 'POST', body: JSON.stringify({}) }),
+  runKnowledgeGraphInference: () =>
+    apiRequest<any>('/knowledge-graph/infer', { method: 'POST', body: JSON.stringify({}) }),
+  reconstructKnowledgeGraphSrce: (entryId: string) =>
+    apiRequest<any>(`/knowledge-graph/reconstruct/${encodeURIComponent(entryId)}`),
+  // Stage 2: Automated Connection Intelligence
+  getConnectionIntelligenceOverview: () => apiRequest<any>('/connections/intelligence/overview'),
+  getVerifiedTransportsForDestination: (systemId: string) =>
+    apiRequest<any>(`/connections/intelligence/verified/${encodeURIComponent(systemId)}`),
+  discoverConnectionTransports: (targetSystemId?: string) =>
+    apiRequest<any>('/connections/intelligence/discover', {
+      method: 'POST',
+      body: JSON.stringify({ targetSystemId }),
+    }),
+  probeConnectionTransport: (transportId: string, subjectSystemId?: string) =>
+    apiRequest<any>('/connections/intelligence/probe', {
+      method: 'POST',
+      body: JSON.stringify({ transportId, subjectSystemId }),
+    }),
+  establishOptimalConnection: (body: {
+    targetSystemId: string;
+    subjectSystemId?: string;
+    leaseMode?: 'exclusive' | 'shared';
+    preferredTransportId?: string;
+  }) =>
+    apiRequest<any>('/connections/intelligence/establish', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  verifyConnectionSession: (sessionId: string) =>
+    apiRequest<any>(`/connections/intelligence/sessions/${encodeURIComponent(sessionId)}/verify`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  closeConnectionSession: (sessionId: string, reason?: string) =>
+    apiRequest<any>(`/connections/intelligence/sessions/${encodeURIComponent(sessionId)}/close`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  // Capability Discovery & Specialist Prompt Catalogue
+  getCapabilityDiscoveryOverview: () => apiRequest<any>('/capability-discovery/overview'),
+  listCapabilityDiscoveryEntries: (q?: string) =>
+    apiRequest<any>(`/capability-discovery/entries${q ? `?q=${encodeURIComponent(q)}` : ''}`),
+  getCapabilityDiscoveryReport: () => apiRequest<any>('/capability-discovery/report'),
+  updateCapabilityDiscoveryStatus: (entryId: string, lifecycleStatus: string, reviewerNote?: string) =>
+    apiRequest<any>(`/capability-discovery/entries/${encodeURIComponent(entryId)}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ lifecycleStatus, reviewerNote }),
+    }),
 };
+
+/**
+ * Subscribes to live Server-Sent Events from `/api/v1/stream/events`.
+ * Safely no-ops in non-browser environments or when EventSource is unavailable.
+ */
+export function subscribeOperationalEvents(
+  listener: (evt: { eventType: 'init' | 'operational_event'; payload: any }) => void
+): () => void {
+  if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
+    return () => {};
+  }
+  const source = new EventSource('/api/v1/stream/events');
+  const handleInit = (e: MessageEvent) => {
+    try {
+      listener({ eventType: 'init', payload: JSON.parse(e.data) });
+    } catch {
+      // Ignore malformed frame
+    }
+  };
+  const handleOp = (e: MessageEvent) => {
+    try {
+      listener({ eventType: 'operational_event', payload: JSON.parse(e.data) });
+    } catch {
+      // Ignore malformed frame
+    }
+  };
+  source.addEventListener('init', handleInit as EventListener);
+  source.addEventListener('operational_event', handleOp as EventListener);
+  return () => {
+    source.removeEventListener('init', handleInit as EventListener);
+    source.removeEventListener('operational_event', handleOp as EventListener);
+    source.close();
+  };
+}
 

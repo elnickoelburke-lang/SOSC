@@ -1337,7 +1337,6 @@ export class GeneralIntelligenceLayer {
       input: options.input ?? {},
       preferredSystemId: existing.proposedSystemId ?? arbitration.selectedTarget?.systemId,
       preferredNodeId: arbitration.selectedTarget?.nodeId,
-      skipSecurityCheck: false, // SecurityEngine remains authoritative!
     });
 
     const updated: DecisionRecommendationRecord = {

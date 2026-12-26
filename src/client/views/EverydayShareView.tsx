@@ -2,14 +2,16 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Layers,
   Laptop,
+  Network,
   Send,
   ShieldCheck,
   Smartphone,
   Tablet,
   Wifi,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { NavSectionId, soscApi } from '../api';
 import {
   classifyEverydayDeviceKind,
@@ -27,14 +29,70 @@ export function EverydayShareView({ systems, onNavigate, onRefresh }: EverydaySh
   const [targetSystemId, setTargetSystemId] = useState<string>(connectedSystems[0]?.systemId || '');
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
+  const [alsoPostToSharedBoard, setAlsoPostToSharedBoard] = useState(false);
   const [sending, setSending] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
+  const [coordOverview, setCoordOverview] = useState<any>(null);
+  const [multipathInfo, setMultipathInfo] = useState<any>(null);
+  const [verifiedInfo, setVerifiedInfo] = useState<{
+    verifiedTransports: any[];
+    unverifiedExcludedCount: number;
+  } | null>(null);
+  const [selectedTransportId, setSelectedTransportId] = useState<string>('auto');
   const [result, setResult] = useState<{ tone: 'ok' | 'err'; text: string; detail?: string } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    Promise.allSettled([
+      soscApi.getCoordinationOverview(),
+      soscApi.getMultipathCapabilities(),
+    ]).then(([coordRes, mpRes]) => {
+      if (!active) return;
+      if (coordRes.status === 'fulfilled') setCoordOverview(coordRes.value);
+      if (mpRes.status === 'fulfilled') setMultipathInfo(mpRes.value);
+    });
+    return () => {
+      active = false;
+    };
+  }, [systems.length]);
 
   const selectedTarget =
     connectedSystems.find((s) => s.systemId === targetSystemId) || connectedSystems[0] || null;
   const sourceSystem =
     connectedSystems.find((s) => s.systemId !== selectedTarget?.systemId) || selectedTarget || null;
+
+  useEffect(() => {
+    let active = true;
+    if (!selectedTarget?.systemId) {
+      setVerifiedInfo(null);
+      return;
+    }
+    setSelectedTransportId('auto');
+    soscApi
+      .getVerifiedTransportsForDestination(selectedTarget.systemId)
+      .then((res) => {
+        if (!active) return;
+        setVerifiedInfo({
+          verifiedTransports: Array.isArray(res?.verifiedTransports) ? res.verifiedTransports : [],
+          unverifiedExcludedCount: Number(res?.unverifiedExcludedCount ?? 0),
+        });
+      })
+      .catch(() => {
+        if (active) setVerifiedInfo(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedTarget?.systemId]);
+
+  async function refreshCoordinationStatus() {
+    try {
+      const overview = await soscApi.getCoordinationOverview();
+      setCoordOverview(overview);
+    } catch {
+      // Non-fatal status refresh
+    }
+  }
 
   async function handleShare() {
     if (!selectedTarget) {
@@ -50,6 +108,7 @@ export function EverydayShareView({ systems, onNavigate, onRefresh }: EverydaySh
     setResult(null);
     try {
       const payloadTitle = title.trim() || 'Shared information';
+      const sharedAt = new Date().toISOString();
       await soscApi.sendMessage({
         plane: 'data',
         sourceSystemId: sourceSystem?.systemId || selectedTarget.systemId,
@@ -58,14 +117,25 @@ export function EverydayShareView({ systems, onNavigate, onRefresh }: EverydaySh
         payload: {
           title: payloadTitle,
           message: content.trim(),
-          sharedAt: new Date().toISOString(),
+          sharedAt,
         },
       });
-      await onRefresh();
+      let tupleNote = '';
+      if (alsoPostToSharedBoard) {
+        await soscApi.publishSharedTuple('everyday_shared', [
+          'shared_note',
+          selectedTarget.systemId,
+          payloadTitle,
+          content.trim(),
+          sharedAt,
+        ], 3600);
+        tupleNote = ' Also saved to the shared coordination board for asynchronous device pickup.';
+      }
+      await Promise.all([onRefresh(), refreshCoordinationStatus()]);
       setResult({
         tone: 'ok',
         text: `Shared "${payloadTitle}" with ${getFriendlyDeviceName(selectedTarget)}.`,
-        detail: `Delivered securely over SoSC verified coordination bus to ${selectedTarget.systemId}.`,
+        detail: `Delivered securely over SoSC verified coordination bus to ${selectedTarget.systemId}.${tupleNote}`,
       });
       setTitle('');
       setContent('');
@@ -78,6 +148,15 @@ export function EverydayShareView({ systems, onNavigate, onRefresh }: EverydaySh
       setSending(false);
     }
   }
+
+  const tupleCount = coordOverview?.tupleSpace?.size ?? 0;
+  const dtnQueued = coordOverview?.dtnQueuedBundles ?? 0;
+  const relayNodeCount = coordOverview?.topology?.nodeCount ?? 0;
+  const multipathIfaces: any[] = Array.isArray(multipathInfo?.interfaces)
+    ? multipathInfo.interfaces
+    : Array.isArray(multipathInfo?.activeInterfaces)
+    ? multipathInfo.activeInterfaces
+    : [];
 
   return (
     <div className="max-w-3xl mx-auto space-y-5 pb-20 lg:pb-8">
@@ -161,6 +240,47 @@ export function EverydayShareView({ systems, onNavigate, onRefresh }: EverydaySh
             </div>
           </div>
 
+          {/* Verified Connection Method (ONLY live-verified transports are surfaced) */}
+          {selectedTarget ? (
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-slate-700">Verified delivery path</div>
+              {verifiedInfo && verifiedInfo.verifiedTransports.length > 0 ? (
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTransportId('auto')}
+                    className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+                      selectedTransportId === 'auto'
+                        ? 'border-cobalt-600 bg-cobalt-50 text-cobalt-800'
+                        : 'border-[#DCE4F2] bg-white text-slate-700 hover:border-cobalt-300'
+                    }`}
+                  >
+                    Automatic (best verified)
+                  </button>
+                  {verifiedInfo.verifiedTransports.map((tr: any) => (
+                    <button
+                      key={tr.transportId}
+                      type="button"
+                      onClick={() => setSelectedTransportId(tr.transportId)}
+                      className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+                        selectedTransportId === tr.transportId
+                          ? 'border-cobalt-600 bg-cobalt-50 text-cobalt-800'
+                          : 'border-[#DCE4F2] bg-white text-slate-700 hover:border-cobalt-300'
+                      }`}
+                    >
+                      {tr.label}
+                      {typeof tr.latencyMs === 'number' ? ` · ${Math.round(tr.latencyMs)}ms` : ''}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+                  SoSC will automatically verify the active protected connection before delivery. Unverified transport options are hidden.
+                </div>
+              )}
+            </div>
+          ) : null}
+
           {/* Step 2: Enter Information */}
           <div className="space-y-3">
             <div className="text-sm font-bold text-slate-900">2. What would you like to share?</div>
@@ -178,6 +298,15 @@ export function EverydayShareView({ systems, onNavigate, onRefresh }: EverydaySh
               placeholder="Write a note, paste a link, or enter the information to send..."
               className="w-full px-3.5 py-2.5 rounded-xl border border-[#D4DFEF] text-sm text-slate-900 focus:outline-none focus:border-cobalt-600"
             />
+            <label className="flex items-center gap-2.5 text-xs text-slate-700 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={alsoPostToSharedBoard}
+                onChange={(e) => setAlsoPostToSharedBoard(e.target.checked)}
+                className="rounded border-slate-300 text-cobalt-600 focus:ring-cobalt-500"
+              />
+              <span>Also save to the shared coordination board (Tuple Space) so offline devices can pick it up later</span>
+            </label>
           </div>
 
           {/* Step 3: Clear Security & Permission Explanation */}
@@ -218,6 +347,43 @@ export function EverydayShareView({ systems, onNavigate, onRefresh }: EverydaySh
           ) : null}
         </div>
       )}
+
+      {/* Truthful Distributed Coordination Status (Connected directly to existing Tuple Space, DTN & Multipath engines) */}
+      <div className="rounded-2xl bg-white border border-[#DCE4F2] p-5 space-y-3 shadow-xs">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+            <Layers className="h-4 w-4 text-cobalt-700" />
+            <span>Shared coordination &amp; offline delivery</span>
+          </div>
+          <span className="text-xs text-slate-500">Live backend status</span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <div className="rounded-xl bg-[#F8FAFE] border border-[#E3ECF8] p-3 space-y-1">
+            <div className="font-semibold text-slate-900">Shared board</div>
+            <div className="text-lg font-bold text-slate-900">{tupleCount}</div>
+            <div className="text-slate-500">Active items in Tuple Space</div>
+          </div>
+          <div className="rounded-xl bg-[#F8FAFE] border border-[#E3ECF8] p-3 space-y-1">
+            <div className="font-semibold text-slate-900">Offline queue</div>
+            <div className="text-lg font-bold text-slate-900">{dtnQueued}</div>
+            <div className="text-slate-500">Messages waiting for reconnection</div>
+          </div>
+          <div className="rounded-xl bg-[#F8FAFE] border border-[#E3ECF8] p-3 space-y-1">
+            <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+              <Network className="h-3.5 w-3.5 text-cobalt-600" />
+              <span>Relay &amp; network paths</span>
+            </div>
+            <div className="text-lg font-bold text-slate-900">
+              {relayNodeCount > 0 ? relayNodeCount : multipathIfaces.length}
+            </div>
+            <div className="text-slate-500">
+              {relayNodeCount > 1
+                ? `${relayNodeCount} topology nodes available for multi-hop`
+                : `${multipathIfaces.length} local network link(s) detected`}
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
