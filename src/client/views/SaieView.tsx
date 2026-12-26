@@ -422,14 +422,22 @@ export function SaieView({ data, onRefresh }: SaieViewProps) {
           {patterns.length > 0 ? (
             <div className="pt-3 border-t border-slate-100 space-y-1.5">
               <div className="text-xs font-medium text-slate-700">Recurring Operational Sequences</div>
-              {patterns.slice(0, 5).map((pt) => (
-                <div key={pt.patternId} className="flex items-center justify-between text-xs font-mono text-slate-600">
-                  <span>{pt.sequence.join(' → ')}</span>
-                  <span>
-                    {pt.occurrences}x ({Math.round(pt.transitionProbability * 100)}%)
-                  </span>
-                </div>
-              ))}
+              {patterns.slice(0, 5).map((pt, idx) => {
+                const sequenceLabel = Array.isArray(pt?.sequence)
+                  ? pt.sequence.join(' → ')
+                  : pt?.fromEvent && pt?.toEvent
+                    ? `${pt.fromEvent} → ${pt.toEvent}`
+                    : pt?.patternKey ?? 'Recurring sequence';
+                const probabilityPct = Math.round(((typeof pt?.transitionProbability === 'number' ? pt.transitionProbability : 0)) * 100);
+                return (
+                  <div key={pt?.patternKey ?? pt?.patternId ?? `pattern-${idx}`} className="flex items-center justify-between gap-2 text-xs font-mono text-slate-600">
+                    <span className="truncate">{sequenceLabel}</span>
+                    <span className="shrink-0">
+                      {pt?.occurrences ?? 0}x ({probabilityPct}%)
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           ) : null}
         </section>
