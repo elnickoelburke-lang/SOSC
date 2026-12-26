@@ -97,11 +97,55 @@ import {
 import { USIC_CURRENT_VERSION } from './usic/types.js';
 import { WindowsHostAgentManager } from './windows/windows-host-agent.js';
 
+export interface ConnectivityPolicySettings {
+  enabledTransports: Record<string, boolean>;
+  protocolPreferences: Record<string, 'preferred' | 'standard' | 'fallback'>;
+  discoveryPolicy: {
+    autoDiscoverLocal: boolean;
+    autoVerifyCapabilities: boolean;
+    allowLanDiscovery: boolean;
+  };
+  routingPolicy: {
+    strategy: 'balanced' | 'lowest_latency' | 'highest_reliability' | 'local_preferred';
+    allowMultiHopRelay: boolean;
+    allowAutomaticFailover: boolean;
+    allowStoreAndForward: boolean;
+    maxHops: number;
+  };
+  hardwareIntegration: {
+    allowUsb: boolean;
+    allowBluetooth: boolean;
+    allowSerial: boolean;
+    requireHardwareAuthorization: boolean;
+  };
+}
+
+export interface OperationalPreferencesSettings {
+  failureRecovery: {
+    autoRetryTransient: boolean;
+    maxAutoRetries: number;
+    fallbackToLocalOnDisconnect: boolean;
+    pauseOnSecurityRevocation: boolean;
+  };
+  notifications: {
+    notifyOnApprovalRequired: boolean;
+    notifyOnTaskComplete: boolean;
+    notifyOnConnectivityChange: boolean;
+    voiceNarrationDefault: boolean;
+  };
+  resourceAllocation: {
+    defaultLeasePolicy: 'shared' | 'serialized' | 'exclusive_reject';
+    allowPreemptionForHighPriority: boolean;
+  };
+}
+
 export interface PlatformSettings {
   logLevel: 'debug' | 'info' | 'warn' | 'error';
   registrationTtlSeconds: number;
   defaultPlanner: 'deterministic' | 'gemini';
   enforceApprovalForHighSensitivity: boolean;
+  connectivityPolicy?: ConnectivityPolicySettings;
+  operationalPreferences?: OperationalPreferencesSettings;
 }
 
 /**
@@ -179,6 +223,61 @@ export class SoSCPlatform {
     registrationTtlSeconds: 3600,
     defaultPlanner: 'deterministic',
     enforceApprovalForHighSensitivity: true,
+    connectivityPolicy: {
+      enabledTransports: {
+        wired_ethernet: true,
+        wifi: true,
+        bluetooth_ble: true,
+        usb: true,
+        serial_industrial: false,
+        federated_http: true,
+        dtn_store_and_forward: true,
+      },
+      protocolPreferences: {
+        http_rest: 'preferred',
+        websocket: 'preferred',
+        mqtt: 'standard',
+        coap: 'standard',
+        modbus_tcp: 'standard',
+        ble_gatt: 'standard',
+      },
+      discoveryPolicy: {
+        autoDiscoverLocal: true,
+        autoVerifyCapabilities: true,
+        allowLanDiscovery: true,
+      },
+      routingPolicy: {
+        strategy: 'balanced',
+        allowMultiHopRelay: true,
+        allowAutomaticFailover: true,
+        allowStoreAndForward: true,
+        maxHops: 4,
+      },
+      hardwareIntegration: {
+        allowUsb: true,
+        allowBluetooth: true,
+        allowSerial: false,
+        requireHardwareAuthorization: true,
+      },
+    },
+    operationalPreferences: {
+      failureRecovery: {
+        autoRetryTransient: true,
+        maxAutoRetries: 2,
+        fallbackToLocalOnDisconnect: true,
+        pauseOnSecurityRevocation: true,
+      },
+      notifications: {
+        notifyOnApprovalRequired: true,
+        notifyOnTaskComplete: true,
+        notifyOnConnectivityChange: true,
+        voiceNarrationDefault: false,
+      },
+      resourceAllocation: {
+        defaultLeasePolicy: 'serialized',
+        allowPreemptionForHighPriority: false,
+      },
+    },
   };
 
   constructor(
@@ -441,6 +540,8 @@ export class SoSCPlatform {
       pathSelector: this.pathSelector,
       arbitrator: this.arbitrator,
       security: this.security,
+      sdim: this.sdim,
+      brain: this.brain,
       tupleSpace: this.distributedExtensions.tupleSpace,
       dtnQueue: this.distributedExtensions.dtnQueue,
     });
@@ -691,6 +792,7 @@ export class SoSCPlatform {
     this.atlas = new GlobalConnectivityAtlasEngine({
       storage: this.storage,
       security: this.security,
+      sdim: this.sdim,
       arbitrator: this.arbitrator,
       brain: this.brain,
       topology: this.topology,
@@ -925,6 +1027,10 @@ export class SoSCPlatform {
     await this.autonomousTasks.hydrate();
     await this.bci.hydrate();
     await this.atlas.hydrate();
+    const savedSettings = await this.storage.get<Partial<PlatformSettings>>('sosc_platform_settings', 'active');
+    if (savedSettings && typeof savedSettings === 'object') {
+      this.updateSettings(savedSettings);
+    }
     await this.arbitrator.discoverLocalResources(this.nodeIdentity.getNodeId());
     await this.secureElement.discoverReaders();
     await this.topology.discoverLocalTopology();
@@ -2493,7 +2599,54 @@ export class SoSCPlatform {
   }
 
   updateSettings(patch: Partial<PlatformSettings>): PlatformSettings {
-    this.settings = { ...this.settings, ...patch };
+    const next: PlatformSettings = {
+      ...this.settings,
+      ...patch,
+    };
+    if (patch.connectivityPolicy) {
+      const prev = this.settings.connectivityPolicy!;
+      next.connectivityPolicy = {
+        enabledTransports: {
+          ...prev.enabledTransports,
+          ...(patch.connectivityPolicy.enabledTransports ?? {}),
+        },
+        protocolPreferences: {
+          ...prev.protocolPreferences,
+          ...(patch.connectivityPolicy.protocolPreferences ?? {}),
+        },
+        discoveryPolicy: {
+          ...prev.discoveryPolicy,
+          ...(patch.connectivityPolicy.discoveryPolicy ?? {}),
+        },
+        routingPolicy: {
+          ...prev.routingPolicy,
+          ...(patch.connectivityPolicy.routingPolicy ?? {}),
+        },
+        hardwareIntegration: {
+          ...prev.hardwareIntegration,
+          ...(patch.connectivityPolicy.hardwareIntegration ?? {}),
+        },
+      };
+    }
+    if (patch.operationalPreferences) {
+      const prev = this.settings.operationalPreferences!;
+      next.operationalPreferences = {
+        failureRecovery: {
+          ...prev.failureRecovery,
+          ...(patch.operationalPreferences.failureRecovery ?? {}),
+        },
+        notifications: {
+          ...prev.notifications,
+          ...(patch.operationalPreferences.notifications ?? {}),
+        },
+        resourceAllocation: {
+          ...prev.resourceAllocation,
+          ...(patch.operationalPreferences.resourceAllocation ?? {}),
+        },
+      };
+    }
+    this.settings = next;
+    void this.storage.set('sosc_platform_settings', 'active', this.settings).catch(() => {});
     return this.getSettings();
   }
 

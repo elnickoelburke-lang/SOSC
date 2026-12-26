@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
 import { Lock, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { OperatorAuthStatus, soscApi } from '../api';
 
 interface AuthModalProps {
@@ -63,16 +63,19 @@ export function AuthModal({ open, authStatus, onClose, onAuthenticated }: AuthMo
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="operator-auth-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
-      <div className="w-full max-w-md bg-white border border-slate-200 rounded-lg shadow-lg overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Lock className="h-4 w-4 text-blue-700" />
-            <h2 id="operator-auth-title" className="text-sm font-semibold text-slate-900">
+      <div className="w-full max-w-md bg-[#0e1525] border border-slate-700/60 rounded-xl shadow-2xl overflow-hidden text-slate-100">
+        <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <Lock className="h-4 w-4 text-sky-400" />
+            <h2 id="operator-auth-title" className="text-base font-semibold text-slate-100">
               {mode === 'unclaimed'
                 ? 'First-Run Operator Setup'
                 : mode === 'env_passcode'
@@ -84,29 +87,29 @@ export function AuthModal({ open, authStatus, onClose, onAuthenticated }: AuthMo
             type="button"
             onClick={onClose}
             aria-label="Close authentication modal"
-            className="p-1 text-slate-400 hover:text-slate-700 rounded"
+            className="p-1.5 text-slate-400 hover:text-slate-100 rounded-lg transition-colors cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-5 space-y-4 text-xs">
-          <p className="text-slate-600 leading-relaxed">
+        <form onSubmit={handleSubmit} className="p-6 space-y-4 text-sm">
+          <p className="text-slate-300 leading-relaxed text-[13px]">
             {mode === 'unclaimed'
-              ? 'Create the primary operator password for this SoSC instance. It is salted and hashed with scrypt on the server and permanently locks first-run setup. Session tokens stay in memory only.'
+              ? 'Create the primary operator password for this SoSC instance. It is salted and hashed on the server and permanently locks first-run setup.'
               : mode === 'env_passcode'
-                ? 'Server-side SOSC_OPERATOR_PASSCODE enforcement is active. Enter your operator ID and passcode to authorize state-mutating operations.'
-                : 'Sign in with the claimed operator credentials to authorize discovery, registration, messaging, security, and orchestration mutations.'}
+                ? 'Server-side operator passcode enforcement is active. Enter your operator ID and passcode to authorize configuration and task execution.'
+                : 'Sign in with your operator credentials to issue commands in IOR and manage policies in ATLAS and Advanced Settings.'}
           </p>
 
           {error ? (
-            <div className="px-3.5 py-2.5 rounded border border-red-200 bg-red-50/60 text-red-900">
+            <div className="px-3.5 py-2.5 rounded-lg border border-rose-500/40 bg-rose-950/50 text-rose-200 text-xs">
               {error}
             </div>
           ) : null}
 
-          <label className="block space-y-1">
-            <span className="text-slate-700 font-medium">Operator ID</span>
+          <label className="block space-y-1.5">
+            <span className="text-slate-300 text-xs font-medium">Operator ID</span>
             <input
               type="text"
               value={operatorId}
@@ -114,12 +117,12 @@ export function AuthModal({ open, authStatus, onClose, onAuthenticated }: AuthMo
               required
               autoComplete="username"
               placeholder="operator.admin"
-              className="w-full px-3 py-2 border border-slate-300 rounded-md font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              className="w-full px-3.5 py-2.5 bg-[#070b14] border border-slate-700/70 rounded-lg font-mono text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-400"
             />
           </label>
 
-          <label className="block space-y-1">
-            <span className="text-slate-700 font-medium">
+          <label className="block space-y-1.5">
+            <span className="text-slate-300 text-xs font-medium">
               {mode === 'env_passcode' ? 'Operator Passcode' : 'Password'}
             </span>
             <input
@@ -129,13 +132,13 @@ export function AuthModal({ open, authStatus, onClose, onAuthenticated }: AuthMo
               required
               autoComplete={mode === 'unclaimed' ? 'new-password' : 'current-password'}
               placeholder={mode === 'unclaimed' ? 'Minimum 10 characters' : 'Enter password'}
-              className="w-full px-3 py-2 border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              className="w-full px-3.5 py-2.5 bg-[#070b14] border border-slate-700/70 rounded-lg text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-400"
             />
           </label>
 
           {mode === 'unclaimed' ? (
-            <label className="block space-y-1">
-              <span className="text-slate-700 font-medium">Confirm Password</span>
+            <label className="block space-y-1.5">
+              <span className="text-slate-300 text-xs font-medium">Confirm Password</span>
               <input
                 type="password"
                 value={confirmPassword}
@@ -143,28 +146,28 @@ export function AuthModal({ open, authStatus, onClose, onAuthenticated }: AuthMo
                 required
                 autoComplete="new-password"
                 placeholder="Re-enter password"
-                className="w-full px-3 py-2 border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                className="w-full px-3.5 py-2.5 bg-[#070b14] border border-slate-700/70 rounded-lg text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-400"
               />
             </label>
           ) : null}
 
-          <div className="pt-2 flex items-center justify-end gap-2">
+          <div className="pt-2 flex items-center justify-end gap-3">
             <button
               type="button"
               onClick={onClose}
-              className="px-3.5 py-2 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50"
+              className="px-4 py-2 text-xs font-medium text-slate-300 border border-slate-700 rounded-lg hover:bg-slate-800/70 transition-colors cursor-pointer whitespace-nowrap"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={submitting}
-              className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md disabled:opacity-50"
+              className="px-4 py-2 text-xs font-semibold text-slate-950 bg-sky-400 hover:bg-sky-300 rounded-lg disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
             >
               {submitting
                 ? 'Verifying...'
                 : mode === 'unclaimed'
-                  ? 'Claim Admin Password & Sign In'
+                  ? 'Create Operator & Sign In'
                   : 'Sign In'}
             </button>
           </div>

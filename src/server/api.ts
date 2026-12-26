@@ -6669,6 +6669,15 @@ export function createApiRouter(
     }
   });
 
+  router.post('/atlas/prune', sessionGuard.requireOperatorSession, async (_req, res) => {
+    try {
+      const pruneResult = await platform.atlas.pruneExpiredRecords();
+      res.json(pruneResult);
+    } catch (err) {
+      sendError(res, 400, 'ATLAS_PRUNE_ERROR', (err as Error).message);
+    }
+  });
+
   return { router, sessionGuard };
 }
 

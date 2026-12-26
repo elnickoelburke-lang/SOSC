@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { ORCHESTRATOR_SYSTEM_ID } from '../orchestration/types.js';
+import { formatAtlasRelayResourceKey } from '../atlas/types.js';
 import type { AdaptiveIntelligenceEngine } from '../saie/engine.js';
 import type { SdimSecurityKernel } from '../sdim/engine.js';
 import type { SecurityEngine } from '../security/engine.js';
@@ -213,6 +213,11 @@ export interface AdaptivePathSelectionResult {
   rankedEligiblePaths: EvaluatedPathCandidate[];
   rejectedPaths: EvaluatedPathCandidate[];
   failoverApplied: boolean;
+  errorCode?:
+    | 'MISSING_ACTOR_IDENTITY'
+    | 'ACTOR_IDENTITY_DENIED'
+    | 'LOCAL_SDIM_REVOKED'
+    | 'NO_TOPOLOGY_PATH';
   rationale: string;
 }
 
@@ -345,6 +350,22 @@ export class AdaptivePathSelector {
     const selectionId = `psel_${crypto.randomBytes(6).toString('hex')}`;
     const evaluatedAt = new Date().toISOString();
 
+    // 0. Fail-closed explicit caller identity requirement (never silently default empty actorId to ORCHESTRATOR_SYSTEM_ID)
+    const trimmedActorId = typeof req.actorId === 'string' ? req.actorId.trim() : '';
+    if (!trimmedActorId) {
+      return {
+        selectionId,
+        evaluatedAt,
+        found: false,
+        selectedPath: null,
+        rankedEligiblePaths: [],
+        rejectedPaths: [],
+        failoverApplied: false,
+        errorCode: 'MISSING_ACTOR_IDENTITY',
+        rationale: 'MISSING_ACTOR_IDENTITY: AdaptivePathSelector requires an explicit non-empty actorId.',
+      };
+    }
+
     // 1. Fail-closed local SDIM check
     if (this.deps.sdim.getLifecycleState() === 'REVOKED') {
       return {
@@ -355,7 +376,32 @@ export class AdaptivePathSelector {
         rankedEligiblePaths: [],
         rejectedPaths: [],
         failoverApplied: false,
+        errorCode: 'LOCAL_SDIM_REVOKED',
         rationale: 'Local SDIM identity is REVOKED; all execution paths denied fail-closed.',
+      };
+    }
+
+    // 1b. Resolve actual execution subject and verify active, non-revoked SecurityEngine + SDIM identity
+    const resolvedSubject = this.deps.security.resolveExecutionSubject(trimmedActorId);
+    const callerIdentity = this.deps.security.getIdentity(resolvedSubject);
+    if (
+      !callerIdentity ||
+      !callerIdentity.active ||
+      callerIdentity.trustLevel === 'revoked' ||
+      callerIdentity.trustLevel === 'untrusted' ||
+      this.deps.sdim.isNodeRevoked(trimmedActorId) ||
+      this.deps.sdim.isNodeRevoked(resolvedSubject)
+    ) {
+      return {
+        selectionId,
+        evaluatedAt,
+        found: false,
+        selectedPath: null,
+        rankedEligiblePaths: [],
+        rejectedPaths: [],
+        failoverApplied: false,
+        errorCode: 'ACTOR_IDENTITY_DENIED',
+        rationale: `ACTOR_IDENTITY_DENIED: Caller "${trimmedActorId}" (resolved subject "${resolvedSubject}") lacks an active, non-revoked security identity.`,
       };
     }
 
@@ -376,11 +422,12 @@ export class AdaptivePathSelector {
         rankedEligiblePaths: [],
         rejectedPaths: [],
         failoverApplied: false,
+        errorCode: 'NO_TOPOLOGY_PATH',
         rationale: `No active loop-free topology path exists between "${req.sourceNodeId}" and "${req.targetNodeId}".`,
       };
     }
 
-    // 2. Check target capability compatibility & SecurityEngine authorization once per target
+    // 2. Check target capability compatibility & SecurityEngine authorization for the actual resolved caller
     const targetNode = this.deps.topology.getNode(req.targetNodeId);
     let capabilityCompatible = true;
     let capabilityFailureReason: string | undefined;
@@ -400,19 +447,20 @@ export class AdaptivePathSelector {
     let endpointAuthReason: string | undefined;
     if (req.requiredPermissions && req.requiredPermissions.length > 0 && req.targetSystemId) {
       const auth = await this.deps.security.authorize({
-        subjectSystemId: ORCHESTRATOR_SYSTEM_ID,
+        subjectSystemId: resolvedSubject,
         targetSystemId: req.targetSystemId,
         capabilityId: req.capabilityId ?? 'cap.coordination',
         operationId: req.operationId ?? 'op.coordination.route',
         requiredScopes: req.requiredPermissions,
+        correlationId: selectionId,
       });
       if (!auth.allowed) {
         endpointAuthorized = false;
-        endpointAuthReason = `Missing required permissions on "${req.targetSystemId}": ${auth.missingScopes.join(', ')}`;
+        endpointAuthReason = `Missing required permissions for subject "${resolvedSubject}" on "${req.targetSystemId}": ${auth.missingScopes.join(', ') || auth.reason}`;
       }
     }
 
-    // 3. Check URAL resource fencing/contention on requested resourceKey
+    // 3. Check URAL resource fencing/contention on requested resourceKey & canonical atlas:relay:<nodeId> keys
     const contendedSet = new Set(this.deps.arbitrator.getContendedResourceKeys());
     const fencedSet = new Set(
       this.deps.arbitrator
@@ -420,6 +468,53 @@ export class AdaptivePathSelector {
         .filter((f) => Boolean(f.fencedLocalLeaseId && !f.fenceCleared))
         .map((f) => f.resourceKey)
     );
+
+    // Cache live per-relay authorization checks within this single selectBestPath evaluation
+    const relayLiveAuthCache = new Map<string, { allowed: boolean; reason?: string }>();
+    const verifyIntermediateRelayLive = async (
+      interId: string,
+      relaySubjectId: string
+    ): Promise<{ allowed: boolean; reason?: string }> => {
+      const cacheKey = `${interId}|${relaySubjectId}`;
+      const cached = relayLiveAuthCache.get(cacheKey);
+      if (cached) return cached;
+
+      if (this.deps.sdim.isNodeRevoked(interId) || this.deps.sdim.isNodeRevoked(relaySubjectId)) {
+        const res = {
+          allowed: false,
+          reason: `Intermediate relay "${interId}" (subject="${relaySubjectId}") is revoked in SDIM.`,
+        };
+        relayLiveAuthCache.set(cacheKey, res);
+        return res;
+      }
+
+      const relayIdentity = this.deps.security.getIdentity(relaySubjectId);
+      if (!relayIdentity || !relayIdentity.active || relayIdentity.trustLevel !== 'verified') {
+        const res = {
+          allowed: false,
+          reason: `Intermediate relay "${interId}" (subject="${relaySubjectId}") lacks an active verified SecurityEngine identity.`,
+        };
+        relayLiveAuthCache.set(cacheKey, res);
+        return res;
+      }
+
+      const relayAuth = await this.deps.security.authorize({
+        subjectSystemId: relaySubjectId,
+        targetSystemId: 'sosc.atlas.relay',
+        capabilityId: 'cap.atlas.relay',
+        operationId: 'relay_forward',
+        requiredScopes: ['relay:forward'],
+        correlationId: selectionId,
+      });
+      const res = relayAuth.allowed
+        ? { allowed: true }
+        : {
+            allowed: false,
+            reason: `Intermediate relay "${interId}" (subject="${relaySubjectId}") lacks active live SecurityEngine grant for relay:forward (${relayAuth.reason}).`,
+          };
+      relayLiveAuthCache.set(cacheKey, res);
+      return res;
+    };
 
     const evaluated: EvaluatedPathCandidate[] = [];
 
@@ -449,12 +544,12 @@ export class AdaptivePathSelector {
       let contentionPenalty = path.edges.reduce((sum, e) => sum + e.metrics.contentionPenalty, 0) / path.edges.length;
       let fenced = false;
       if (req.resourceKey) {
-        if (fencedSet.has(req.resourceKey)) fenced = true;
+        if (fencedSet.has(req.resourceKey) || this.deps.arbitrator.isResourceFenced(req.resourceKey)) fenced = true;
         if (contendedSet.has(req.resourceKey)) contentionPenalty = Math.min(1, contentionPenalty + 0.45);
       }
       for (const interId of path.intermediateNodeIds) {
-        const relayRk = `relay:${interId}`;
-        if (fencedSet.has(relayRk)) fenced = true;
+        const relayRk = formatAtlasRelayResourceKey(interId);
+        if (fencedSet.has(relayRk) || this.deps.arbitrator.isResourceFenced(relayRk)) fenced = true;
         if (contendedSet.has(relayRk)) contentionPenalty = Math.min(1, contentionPenalty + 0.35);
       }
       const contentionScore = Math.max(0, Math.min(1, 1 - contentionPenalty));
@@ -505,6 +600,14 @@ export class AdaptivePathSelector {
           if (!interNode.intentRelay.relayAuthorized) {
             authorized = false;
             rejectedReason = `Intermediate node "${interId}" lacks explicit relay authorization (connectivity never grants relay authority).`;
+            break;
+          }
+          // Live authority check: topology relayAuthorized boolean alone is NEVER sufficient authority
+          const relaySubjectId = interNode.identity.systemId?.trim() || interId;
+          const liveRelayCheck = await verifyIntermediateRelayLive(interId, relaySubjectId);
+          if (!liveRelayCheck.allowed) {
+            authorized = false;
+            rejectedReason = liveRelayCheck.reason;
             break;
           }
         }
@@ -570,7 +673,7 @@ export class AdaptivePathSelector {
         : `No eligible authorized path found (${rejectedPaths.length} candidate path(s) rejected: ${rejectedPaths[0]?.rejectedReason ?? 'none'}).`,
     };
 
-    const cacheKey = `${req.sourceNodeId}|${req.targetNodeId}|${req.capabilityId ?? ''}`;
+    const cacheKey = `${resolvedSubject}|${req.sourceNodeId}|${req.targetNodeId}|${req.capabilityId ?? ''}`;
     this.cachedSelections.set(cacheKey, result);
     return result;
   }

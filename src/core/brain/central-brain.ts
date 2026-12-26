@@ -155,7 +155,8 @@ export type CabExternalReceiptSourcePath =
   | 'uecl_runtime'
   | 'windows_host_agent'
   | 'autonomous_task'
-  | 'atlas_relay';
+  | 'atlas_relay'
+  | 'multihop_relay';
 
 export interface CabDecisionRecord {
   decisionId: string;
@@ -168,6 +169,8 @@ export interface CabDecisionRecord {
   selectedSystemId: string;
   targetType: 'local' | 'remote';
   priority: number;
+  correlationId?: string;
+  parentReceiptId?: string;
   leaseId?: string;
   deliveryReceiptId?: string;
   negotiationStatus?: string;
@@ -566,6 +569,8 @@ export class CentralApplicationBrain {
     selectedSystemId: string;
     selectedNodeId?: string;
     priority?: number;
+    correlationId?: string;
+    parentReceiptId?: string;
     leaseId?: string;
     succeeded: boolean;
     terminalOutcome: UiaTerminalOutcome;
@@ -584,6 +589,8 @@ export class CentralApplicationBrain {
       selectedSystemId: params.selectedSystemId,
       targetType: 'local',
       priority: params.priority ?? 55,
+      correlationId: params.correlationId,
+      parentReceiptId: params.parentReceiptId,
       leaseId: params.leaseId,
       failoverUsed: false,
       succeeded: params.succeeded,

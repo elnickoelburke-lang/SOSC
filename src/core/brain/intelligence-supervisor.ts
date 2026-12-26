@@ -18,7 +18,11 @@ import {
 } from '../coordination/index.js';
 import type { ConnectorManager } from '../connectors/manager.js';
 import { CentralApplicationBrain } from './central-brain.js';
-import { CentralIntelligenceEventBus, CentralOperationalEvent } from './event-bus.js';
+import {
+  CentralIntelligenceEventBus,
+  CentralOperationalEvent,
+  isSecurityCriticalEvent,
+} from './event-bus.js';
 import {
   ALWAYS_ESCALATE_ACTIONS,
   VALID_AUTONOMY_DOMAINS,
@@ -40,6 +44,8 @@ const SUPERVISOR_ENVELOPES_NS = 'supervisor_autonomy_envelopes';
 const SUPERVISOR_GLOBAL_AUTONOMY_KEY = 'global_autonomy_level';
 const MAX_PROACTIVE_NOTIFICATIONS = 40;
 const PROACTIVE_DEDUP_COOLDOWN_MS = 15_000;
+const MAX_PENDING_NORMAL_EVENTS = 100;
+const MAX_PENDING_CRITICAL_EVENTS = 100;
 
 export type SupervisorCadence = 'normal' | 'elevated' | 'power_saving';
 
@@ -95,6 +101,7 @@ export interface SupervisorCycleTrace {
   cadence: SupervisorCadence;
   stagesExecuted: string[];
   correlatedEventsCount: number;
+  criticalEventsProcessedCount?: number;
   autonomousActionsExecuted: string[];
   proposalsCreated: string[];
   summary: string;
@@ -196,7 +203,10 @@ export class CentralIntelligenceSupervisor {
   private readonly policies = new Map<SupervisorActionKind, SupervisorAutonomyPolicy>();
   private readonly proposals = new Map<string, SupervisorDecisionProposal>();
   private readonly recentTraces: SupervisorCycleTrace[] = [];
+  private readonly pendingCriticalEvents: CentralOperationalEvent[] = [];
   private readonly pendingEvents: CentralOperationalEvent[] = [];
+  private droppedNormalEvents = 0;
+  private droppedCriticalOverflowEvents = 0;
   private readonly autonomyEnvelopes = new Map<string, DelegatedAuthorityEnvelope>();
   private readonly proactiveNotifications: ProactiveNotificationRecord[] = [];
   private readonly proactiveLastSentAt = new Map<string, number>();
@@ -343,21 +353,56 @@ export class CentralIntelligenceSupervisor {
     }
   }
 
+  /**
+   * Enqueues an operational event into two strictly bounded FIFO lanes:
+   * - Security-critical revocation events enter `pendingCriticalEvents` (cap 100) and can NEVER be
+   *   evicted by ordinary `info`/`warning` event bursts.
+   * - Ordinary events enter `pendingEvents` (cap 100) and only evict oldest ordinary events.
+   */
+  enqueueEvent(evt: CentralOperationalEvent): void {
+    const isCritical = isSecurityCriticalEvent(evt);
+    if (evt.source === 'supervisor' && !isCritical) return;
+    if (isCritical) {
+      this.pendingCriticalEvents.push(evt);
+      if (this.pendingCriticalEvents.length > MAX_PENDING_CRITICAL_EVENTS) {
+        const overflow = this.pendingCriticalEvents.length - MAX_PENDING_CRITICAL_EVENTS;
+        this.pendingCriticalEvents.splice(0, overflow);
+        this.droppedCriticalOverflowEvents += overflow;
+      }
+      return;
+    }
+    this.pendingEvents.push(evt);
+    if (this.pendingEvents.length > MAX_PENDING_NORMAL_EVENTS) {
+      const overflow = this.pendingEvents.length - MAX_PENDING_NORMAL_EVENTS;
+      this.pendingEvents.splice(0, overflow);
+      this.droppedNormalEvents += overflow;
+    }
+  }
+
+  getPendingQueueStats() {
+    return {
+      pendingCriticalCount: this.pendingCriticalEvents.length,
+      pendingNormalCount: this.pendingEvents.length,
+      maxPendingCritical: MAX_PENDING_CRITICAL_EVENTS,
+      maxPendingNormal: MAX_PENDING_NORMAL_EVENTS,
+      droppedNormalEvents: this.droppedNormalEvents,
+      droppedCriticalOverflowEvents: this.droppedCriticalOverflowEvents,
+    };
+  }
+
   start(intervalMs = 15_000): void {
     this.baseIntervalMs = Math.max(3000, intervalMs);
     if (this.active) return;
     this.active = true;
 
     this.unsubscribeBus = this.deps.eventBus.subscribe((evt) => {
-      if (evt.source === 'supervisor') return;
-      this.pendingEvents.push(evt);
-      if (this.pendingEvents.length > 100) {
-        this.pendingEvents.splice(0, this.pendingEvents.length - 100);
-      }
+      const isCritical = isSecurityCriticalEvent(evt);
+      if (evt.source === 'supervisor' && !isCritical) return;
+      this.enqueueEvent(evt);
       if (
+        isCritical ||
         evt.type === 'device_unavailable' ||
         evt.type === 'device_disconnected' ||
-        evt.type === 'security_revocation' ||
         evt.type === 'resource_contended' ||
         evt.type === 'device_discovered'
       ) {
@@ -449,7 +494,10 @@ export class CentralIntelligenceSupervisor {
 
     if (lowBattery || hotThermal || highMem) {
       this.cadence = 'power_saving';
-    } else if (this.pendingEvents.some((e) => e.severity === 'critical' || e.severity === 'warning')) {
+    } else if (
+      this.pendingCriticalEvents.length > 0 ||
+      this.pendingEvents.some((e) => e.severity === 'critical' || e.severity === 'warning')
+    ) {
       this.cadence = 'elevated';
     } else {
       this.cadence = 'normal';
@@ -460,7 +508,7 @@ export class CentralIntelligenceSupervisor {
   async runCycle(triggerReason = 'manual_trigger'): Promise<SupervisorCycleTrace> {
     if (this.activeCyclePromise) {
       const prev = await this.activeCyclePromise;
-      if (this.pendingEvents.length === 0) {
+      if (this.pendingCriticalEvents.length === 0 && this.pendingEvents.length === 0) {
         return prev;
       }
     }
@@ -483,8 +531,10 @@ export class CentralIntelligenceSupervisor {
     const proposalsCreated: string[] = [];
 
     {
-      // 1-2. Observe & Correlate buffered events
-      const events = this.pendingEvents.splice(0, this.pendingEvents.length);
+      // 1-2. Observe & Correlate buffered events: drain security-critical lane FIRST (deterministic FIFO)
+      const criticalEvents = this.pendingCriticalEvents.splice(0, this.pendingCriticalEvents.length);
+      const normalEvents = this.pendingEvents.splice(0, this.pendingEvents.length);
+      const events = [...criticalEvents, ...normalEvents];
       this.resourceTelemetry = this.sampleHostTelemetry(this.deps.nodeIdentity.getNodeId() || 'local');
       this.recomputeCadence();
 
@@ -548,12 +598,11 @@ export class CentralIntelligenceSupervisor {
         }
       }
 
-      // Situation D: Security revocation event -> propose peer/workload review (never silently overrides security)
-      const revocationEvt = events.find(
-        (e) => e.type === 'security_revocation' || e.type === 'permission_revoked'
-      );
-      if (revocationEvt) {
-        const target = revocationEvt.subjectId || 'revoked-subject';
+      // Situation D: Security-critical revocation events -> process EVERY distinct revocation in FIFO order
+      // (security_revocation, permission_revoked, binary_revoked, autonomy_envelope_revoked)
+      const revocationEvents = events.filter((e) => isSecurityCriticalEvent(e));
+      for (const revocationEvt of revocationEvents) {
+        const target = revocationEvt.subjectId || `revoked:${revocationEvt.type}`;
         const alreadyPending = Array.from(this.proposals.values()).some(
           (p) => p.status === 'pending_operator_approval' && p.targetRef === target && p.recommendedAction === 'failover_workload'
         );
@@ -561,12 +610,12 @@ export class CentralIntelligenceSupervisor {
           const proposal = await this.createProposal({
             title: `Review failover after revocation (${target})`,
             triggerSummary: revocationEvt.summary,
-            situationKind: 'security_revocation_impact',
+            situationKind: `security_revocation_impact:${revocationEvt.type}`,
             priorityScore: 88,
             reasoningMode: 'security_policy',
             recommendedAction: 'failover_workload',
             targetRef: target,
-            rationale: `Credentials or permissions were revoked for "${target}". Review affected tasks before re-routing workloads.`,
+            rationale: `Security-critical event "${revocationEvt.type}" recorded for "${target}". Review affected tasks before re-routing workloads.`,
           });
           proposalsCreated.push(proposal.proposalId);
         }
@@ -583,9 +632,10 @@ export class CentralIntelligenceSupervisor {
         cadence: this.cadence,
         stagesExecuted: ELEVEN_STAGES,
         correlatedEventsCount: events.length,
+        criticalEventsProcessedCount: criticalEvents.length,
         autonomousActionsExecuted,
         proposalsCreated,
-        summary: `Cycle #${this.cyclesCompleted} (${triggerReason}): ${events.length} event(s), ${env.observedEnvironment.registeredLocalSystems} connected system(s), ${autonomousActionsExecuted.length} autonomous action(s), ${proposalsCreated.length} proposal(s).`,
+        summary: `Cycle #${this.cyclesCompleted} (${triggerReason}): ${events.length} event(s) (${criticalEvents.length} security-critical), ${env.observedEnvironment.registeredLocalSystems} connected system(s), ${autonomousActionsExecuted.length} autonomous action(s), ${proposalsCreated.length} proposal(s).`,
       };
 
       this.recentTraces.unshift(trace);
@@ -1249,6 +1299,7 @@ export class CentralIntelligenceSupervisor {
       proactiveNotifications: this.proactiveNotifications.slice(0, 20),
       resourceTelemetry: { ...this.resourceTelemetry },
       recentTraces: this.recentTraces.slice(0, 15),
+      pendingQueueStats: this.getPendingQueueStats(),
       eventBusStats: this.deps.eventBus.getStats(),
     };
   }

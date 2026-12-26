@@ -39,6 +39,41 @@ export const ATLAS_EXECUTABLE_TIERS: ReadonlySet<AtlasEpistemicTier> = new Set([
   'authorized_resource',
 ]);
 
+/** Canonical URAL resource-key prefix for authorized participating SoSC relays (Phase 1 Baseline Freeze §2.1). */
+export const ATLAS_RELAY_RESOURCE_PREFIX = 'atlas:relay:' as const;
+
+/**
+ * Formats the canonical URAL resource key for an authorized participating relay (`atlas:relay:<nodeId>`).
+ * Fails closed by throwing an Error if nodeId is empty or whitespace-only.
+ */
+export function formatAtlasRelayResourceKey(nodeId: string): string {
+  const trimmed = typeof nodeId === 'string' ? nodeId.trim() : '';
+  if (!trimmed) {
+    throw new Error('Canonical Atlas relay resource key requires a non-empty nodeId.');
+  }
+  return `${ATLAS_RELAY_RESOURCE_PREFIX}${trimmed}`;
+}
+
+/**
+ * Extracts the relay nodeId from a canonical `atlas:relay:<nodeId>` URAL resource key,
+ * or returns null if the key does not match the canonical prefix with a non-empty nodeId.
+ * Never accepts legacy `relay:<nodeId>` keys.
+ */
+export function parseAtlasRelayResourceKey(resourceKey: string): string | null {
+  if (typeof resourceKey !== 'string' || !resourceKey.startsWith(ATLAS_RELAY_RESOURCE_PREFIX)) {
+    return null;
+  }
+  const nodeId = resourceKey.slice(ATLAS_RELAY_RESOURCE_PREFIX.length).trim();
+  return nodeId.length > 0 ? nodeId : null;
+}
+
+/**
+ * Returns true iff resourceKey is a valid canonical `atlas:relay:<nodeId>` key.
+ */
+export function isAtlasRelayResourceKey(resourceKey: string): boolean {
+  return parseAtlasRelayResourceKey(resourceKey) !== null;
+}
+
 export type AtlasMediumKind =
   | 'bgp_peering'
   | 'ixp_fabric'
@@ -242,6 +277,9 @@ export interface AtlasCorridorCandidate {
   /** Strictly false for Tiers 1-3 public intelligence corridors; true ONLY for Tier 4-5 verified & authorized corridors */
   executable: boolean;
   advisoryOnly: boolean;
+  /** True iff this advisory corridor relied on expired Tier 1-3 records via explicit opt-in */
+  stale?: boolean;
+  staleRecordIds?: string[];
   nodeIds: string[];
   intermediateRelayNodeIds: string[];
   segments: AtlasCorridorSegment[];
@@ -253,6 +291,30 @@ export interface AtlasCorridorCandidate {
   summary: string;
 }
 
+export interface AtlasLookupOptions {
+  /** Explicitly opt in to returning expired Tier 1-3 public baseline records (marked stale=true). Default: false. */
+  includeStalePublicBaseline?: boolean;
+  /** Optional reference epoch ms for deterministic expiry evaluation (defaults to Date.now()). */
+  nowMs?: number;
+}
+
+export interface AtlasPruneOptions {
+  /** Reference epoch ms for deterministic pruning (defaults to Date.now()). */
+  nowMs?: number;
+  /** Whether to prune expired Tier 1-3 public baseline records (default: true). */
+  prunePublicBaseline?: boolean;
+  /** Whether to prune expired Tier 4-5 records (default: true). */
+  pruneVerifiedRecords?: boolean;
+}
+
+export interface AtlasPruneResult {
+  prunedAt: string;
+  prunedNodeIds: string[];
+  prunedEdgeIds: string[];
+  prunedObservationIds: string[];
+  danglingEdgesPruned: number;
+}
+
 export interface AtlasCorridorPlanRequest {
   sourceNodeId: string;
   targetNodeId: string;
@@ -262,6 +324,10 @@ export interface AtlasCorridorPlanRequest {
   excludedNodeIds?: string[];
   allowDtnStoreAndForward?: boolean;
   requireAuthorizedRelaysForExecution?: boolean;
+  /** Explicit opt-in for advisory publicMacroCorridor only. NEVER admits expired T4/T5 records to executable corridors. */
+  includeStalePublicBaseline?: boolean;
+  /** Optional reference epoch ms for deterministic expiry evaluation (defaults to Date.now()). */
+  nowMs?: number;
 }
 
 export interface AtlasCorridorPlanResult {
@@ -285,9 +351,12 @@ export interface AtlasPrefixLookupResult {
   query: string;
   normalizedIp?: string;
   ipVersion?: 4 | 6;
+  stale: boolean;
+  staleRecordIds: string[];
   matchedPrefixes: Array<{
     node: AtlasNode;
     prefixLength: number;
+    stale: boolean;
     originAsns: AtlasNode[];
     ixps: AtlasNode[];
     facilities: AtlasNode[];
@@ -301,6 +370,8 @@ export interface AtlasPrefixLookupResult {
 export interface AtlasAsnLookupResult {
   asn: number;
   node: AtlasNode | null;
+  stale: boolean;
+  staleRecordIds: string[];
   originatedPrefixes: AtlasNode[];
   providers: number[];
   customers: number[];

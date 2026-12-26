@@ -5,6 +5,7 @@ import type { UniversalDeviceCapabilityRegistry } from '../discovery/udcr.js';
 import type { CrdtHlcConvergenceEngine } from '../hybrid/crdt-hlc-engine.js';
 import type { UnifiedExperientialKnowledgeGraph } from '../intelligence/knowledge-graph.js';
 import type { CapabilityRegistry } from '../registry/registry.js';
+import type { SdimSecurityKernel } from '../sdim/engine.js';
 import type { SecurityEngine } from '../security/engine.js';
 import type { StorageAdapter } from '../storage/storage.js';
 import type { ResourceArbitrator } from '../udca/arbitrator.js';
@@ -42,11 +43,14 @@ import {
   type AtlasGeoHint,
   type AtlasIngestionSummary,
   type AtlasLiveFetchPolicy,
+  type AtlasLookupOptions,
   type AtlasMeasurementObservation,
   type AtlasMediumKind,
   type AtlasNode,
   type AtlasOverview,
   type AtlasPrefixLookupResult,
+  type AtlasPruneOptions,
+  type AtlasPruneResult,
   type ParticipatingRelayRecord,
   type RegisterParticipatingRelayInput,
   type RegisterParticipatingRelayResult,
@@ -69,6 +73,7 @@ function safeAtlasStorageKey(prefix: string, rawId: string): string {
 export interface GlobalConnectivityAtlasDeps {
   storage: StorageAdapter;
   security: SecurityEngine;
+  sdim?: SdimSecurityKernel;
   arbitrator: ResourceArbitrator;
   brain: CentralApplicationBrain;
   topology: TopologyRelationshipGraph;
@@ -172,12 +177,110 @@ export class GlobalConnectivityAtlasEngine {
     this.relayRegistry = new AtlasRelayRegistry({
       storage: deps.storage,
       security: deps.security,
+      sdim: deps.sdim,
       arbitrator: deps.arbitrator,
       topology: deps.topology,
       brain: deps.brain,
       nodeIdProvider: deps.nodeIdProvider,
       isPublicProbeChecker: (nodeId) => this.nodes.get(nodeId)?.isPublicMeasurementProbe === true,
     });
+  }
+
+  private isTimestampExpired(expiresAt: string | undefined, nowMs: number): boolean {
+    if (!expiresAt) return true;
+    const expMs = Date.parse(expiresAt);
+    return Number.isNaN(expMs) || expMs <= nowMs;
+  }
+
+  private evaluateRecordFreshness(
+    tier: AtlasEpistemicTier,
+    expiresAt: string | undefined,
+    nowMs: number,
+    includeStalePublicBaseline: boolean
+  ): { allowed: boolean; expired: boolean; stale: boolean } {
+    const expired = this.isTimestampExpired(expiresAt, nowMs);
+    if (!expired) {
+      return { allowed: true, expired: false, stale: false };
+    }
+    // Tier 4-5 records are ALWAYS excluded fail-closed once expired.
+    if (!ATLAS_PUBLIC_INTELLIGENCE_TIERS.has(tier)) {
+      return { allowed: false, expired: true, stale: true };
+    }
+    // Tier 1-3 public baseline records are excluded by default unless explicitly opted in.
+    if (includeStalePublicBaseline) {
+      return { allowed: true, expired: true, stale: true };
+    }
+    return { allowed: false, expired: true, stale: true };
+  }
+
+  /**
+   * Deterministically prunes expired Atlas nodes, edges, observations, and any resulting dangling edges
+   * from both in-memory indexes and persisted StorageAdapter namespaces.
+   */
+  async pruneExpiredRecords(options?: AtlasPruneOptions): Promise<AtlasPruneResult> {
+    const nowMs = options?.nowMs ?? Date.now();
+    const prunePublic = options?.prunePublicBaseline ?? true;
+    const pruneVerified = options?.pruneVerifiedRecords ?? true;
+    const prunedAt = new Date(nowMs).toISOString();
+
+    const prunedNodeIds: string[] = [];
+    const prunedEdgeIds: string[] = [];
+    const prunedObservationIds: string[] = [];
+    let danglingEdgesPruned = 0;
+
+    const shouldPruneTier = (tier: AtlasEpistemicTier): boolean =>
+      ATLAS_PUBLIC_INTELLIGENCE_TIERS.has(tier) ? prunePublic : pruneVerified;
+
+    for (const [nodeId, node] of Array.from(this.nodes.entries())) {
+      if (shouldPruneTier(node.epistemicTier) && this.isTimestampExpired(node.provenance?.expiresAt, nowMs)) {
+        this.nodes.delete(nodeId);
+        await this.deps.storage.delete(ATLAS_NODES_NS, safeAtlasStorageKey('node', nodeId));
+        prunedNodeIds.push(nodeId);
+      }
+    }
+
+    for (const [edgeId, edge] of Array.from(this.edges.entries())) {
+      const dangling = !this.nodes.has(edge.fromNodeId) || !this.nodes.has(edge.toNodeId);
+      const expired =
+        shouldPruneTier(edge.epistemicTier) && this.isTimestampExpired(edge.provenance?.expiresAt, nowMs);
+      if (dangling || expired) {
+        this.edges.delete(edgeId);
+        await this.deps.storage.delete(ATLAS_EDGES_NS, safeAtlasStorageKey('edge', edgeId));
+        prunedEdgeIds.push(edgeId);
+        if (dangling && !expired) {
+          danglingEdgesPruned++;
+        }
+      }
+    }
+
+    if (prunePublic) {
+      const retained: AtlasMeasurementObservation[] = [];
+      for (const obs of this.observations) {
+        if (this.isTimestampExpired(obs.expiresAt, nowMs)) {
+          await this.deps.storage.delete(ATLAS_OBSERVATIONS_NS, obs.observationId);
+          prunedObservationIds.push(obs.observationId);
+        } else {
+          retained.push(obs);
+        }
+      }
+      this.observations = retained;
+    }
+
+    prunedNodeIds.sort();
+    prunedEdgeIds.sort();
+    prunedObservationIds.sort();
+
+    if (prunedNodeIds.length > 0 || prunedEdgeIds.length > 0 || prunedObservationIds.length > 0) {
+      await this.syncSummaryToCrdt();
+    }
+
+    return {
+      prunedAt,
+      prunedNodeIds,
+      prunedEdgeIds,
+      prunedObservationIds,
+      danglingEdgesPruned,
+    };
   }
 
   async hydrate(): Promise<void> {
@@ -826,21 +929,51 @@ export class GlobalConnectivityAtlasEngine {
   // Queries: Prefix Longest-Prefix Match, ASN Lookup, Overview
   // ---------------------------------------------------------------------------
 
-  lookupPrefix(query: string): AtlasPrefixLookupResult {
+  lookupPrefix(query: string, options?: AtlasLookupOptions): AtlasPrefixLookupResult {
     const trimmed = query.trim();
+    const nowMs = options?.nowMs ?? Date.now();
+    const includeStalePublic = options?.includeStalePublicBaseline === true;
     const matched: AtlasPrefixLookupResult['matchedPrefixes'] = [];
+    const staleRecordIds = new Set<string>();
     let ipVersion: 4 | 6 | undefined;
+
+    const getVisibleNode = (nodeId: string): { node: AtlasNode; stale: boolean } | null => {
+      const n = this.nodes.get(nodeId);
+      if (!n) return null;
+      const check = this.evaluateRecordFreshness(n.epistemicTier, n.provenance?.expiresAt, nowMs, includeStalePublic);
+      if (!check.allowed) return null;
+      if (check.stale) staleRecordIds.add(n.nodeId);
+      return { node: n, stale: check.stale };
+    };
+
+    const isVisibleEdge = (e: AtlasEdge): { allowed: boolean; stale: boolean } => {
+      const check = this.evaluateRecordFreshness(e.epistemicTier, e.provenance?.expiresAt, nowMs, includeStalePublic);
+      if (check.allowed && check.stale) staleRecordIds.add(e.edgeId);
+      return { allowed: check.allowed, stale: check.stale };
+    };
 
     for (const node of this.nodes.values()) {
       if (node.entityKind !== 'ip_prefix' || !node.cidr) continue;
+      const nodeFresh = this.evaluateRecordFreshness(
+        node.epistemicTier,
+        node.provenance?.expiresAt,
+        nowMs,
+        includeStalePublic
+      );
+      if (!nodeFresh.allowed) continue;
       const check = cidrContainsIp(node.cidr, trimmed);
       if (!check.matches) continue;
       ipVersion = node.ipVersion;
+      let prefixStale = nodeFresh.stale;
+      if (nodeFresh.stale) staleRecordIds.add(node.nodeId);
 
       const originAsnIds = new Set<string>();
       if (node.asn) originAsnIds.add(asnNodeId(node.asn));
       for (const e of this.edges.values()) {
         if (e.relationshipKind === 'prefix_originated_by' && e.fromNodeId === node.nodeId) {
+          const ef = isVisibleEdge(e);
+          if (!ef.allowed) continue;
+          if (ef.stale) prefixStale = true;
           originAsnIds.add(e.toNodeId);
         }
       }
@@ -852,41 +985,66 @@ export class GlobalConnectivityAtlasEngine {
       const peers = new Set<number>();
 
       for (const aId of originAsnIds) {
-        const asnNode = this.nodes.get(aId);
-        if (asnNode) originAsns.push(asnNode);
+        const asnVisible = getVisibleNode(aId);
+        if (asnVisible) {
+          originAsns.push(asnVisible.node);
+          if (asnVisible.stale) prefixStale = true;
+        }
         for (const e of this.edges.values()) {
+          const ef = isVisibleEdge(e);
+          if (!ef.allowed) continue;
           if (e.relationshipKind === 'ixp_member' && e.fromNodeId === aId) {
-            const ixp = this.nodes.get(e.toNodeId);
-            if (ixp) ixpsMap.set(ixp.nodeId, ixp);
+            const ixp = getVisibleNode(e.toNodeId);
+            if (ixp) {
+              ixpsMap.set(ixp.node.nodeId, ixp.node);
+              if (ixp.stale || ef.stale) prefixStale = true;
+            }
           } else if (e.relationshipKind === 'facility_present' && e.fromNodeId === aId) {
-            const fac = this.nodes.get(e.toNodeId);
-            if (fac) facsMap.set(fac.nodeId, fac);
+            const fac = getVisibleNode(e.toNodeId);
+            if (fac) {
+              facsMap.set(fac.node.nodeId, fac.node);
+              if (fac.stale || ef.stale) prefixStale = true;
+            }
           } else if (e.relationshipKind === 'bgp_customer_provider' && e.toNodeId === aId) {
-            const provAsn = this.nodes.get(e.fromNodeId)?.asn;
-            if (provAsn) providers.add(provAsn);
+            const prov = getVisibleNode(e.fromNodeId);
+            if (prov?.node.asn) {
+              providers.add(prov.node.asn);
+              if (prov.stale || ef.stale) prefixStale = true;
+            }
           } else if (
             (e.relationshipKind === 'bgp_peer_to_peer' || e.relationshipKind === 'bgp_as_path_adjacency') &&
             (e.fromNodeId === aId || e.toNodeId === aId)
           ) {
             const peerNodeId = e.fromNodeId === aId ? e.toNodeId : e.fromNodeId;
-            const peerAsn = this.nodes.get(peerNodeId)?.asn;
-            if (peerAsn) peers.add(peerAsn);
+            const peer = getVisibleNode(peerNodeId);
+            if (peer?.node.asn) {
+              peers.add(peer.node.asn);
+              if (peer.stale || ef.stale) prefixStale = true;
+            }
           }
         }
       }
 
       const recentObservations = this.observations
-        .filter(
-          (o) =>
+        .filter((o) => {
+          const obsExpired = this.isTimestampExpired(o.expiresAt, nowMs);
+          if (obsExpired && !includeStalePublic) return false;
+          const matchesTarget =
             o.targetNodeId === node.nodeId ||
             o.targetRef === trimmed ||
-            (node.cidr ? cidrContainsIp(node.cidr, o.targetRef).matches : false)
-        )
+            (node.cidr ? cidrContainsIp(node.cidr, o.targetRef).matches : false);
+          if (matchesTarget && obsExpired) {
+            prefixStale = true;
+            staleRecordIds.add(o.observationId);
+          }
+          return matchesTarget;
+        })
         .slice(-10);
 
       matched.push({
         node,
         prefixLength: check.prefixLength,
+        stale: prefixStale,
         originAsns,
         ixps: Array.from(ixpsMap.values()),
         facilities: Array.from(facsMap.values()),
@@ -897,20 +1055,35 @@ export class GlobalConnectivityAtlasEngine {
     }
 
     matched.sort((a, b) => b.prefixLength - a.prefixLength);
+    const staleIds = Array.from(staleRecordIds).sort();
     return {
       query: trimmed,
       normalizedIp: trimmed.includes('/') ? trimmed.slice(0, trimmed.indexOf('/')) : trimmed,
       ipVersion,
+      stale: staleIds.length > 0,
+      staleRecordIds: staleIds,
       matchedPrefixes: matched,
       longestPrefixMatch: matched[0]?.node ?? null,
     };
   }
 
-  lookupAsn(asn: number): AtlasAsnLookupResult {
+  lookupAsn(asn: number, options?: AtlasLookupOptions): AtlasAsnLookupResult {
     const cleanAsn = Math.trunc(Number(asn));
     const aId = asnNodeId(cleanAsn);
-    const node = this.nodes.get(aId) ?? null;
+    const nowMs = options?.nowMs ?? Date.now();
+    const includeStalePublic = options?.includeStalePublicBaseline === true;
+    const staleRecordIds = new Set<string>();
 
+    const getVisibleNode = (nodeId: string): AtlasNode | null => {
+      const n = this.nodes.get(nodeId);
+      if (!n) return null;
+      const check = this.evaluateRecordFreshness(n.epistemicTier, n.provenance?.expiresAt, nowMs, includeStalePublic);
+      if (!check.allowed) return null;
+      if (check.stale) staleRecordIds.add(n.nodeId);
+      return n;
+    };
+
+    const node = getVisibleNode(aId);
     const originatedPrefixes: AtlasNode[] = [];
     const providers = new Set<number>();
     const customers = new Set<number>();
@@ -919,47 +1092,87 @@ export class GlobalConnectivityAtlasEngine {
     const facsMap = new Map<string, AtlasNode>();
 
     for (const e of this.edges.values()) {
+      const edgeFresh = this.evaluateRecordFreshness(
+        e.epistemicTier,
+        e.provenance?.expiresAt,
+        nowMs,
+        includeStalePublic
+      );
+      if (!edgeFresh.allowed) continue;
+
       if (e.relationshipKind === 'prefix_originated_by' && e.toNodeId === aId) {
-        const p = this.nodes.get(e.fromNodeId);
-        if (p) originatedPrefixes.push(p);
+        const p = getVisibleNode(e.fromNodeId);
+        if (p) {
+          originatedPrefixes.push(p);
+          if (edgeFresh.stale) staleRecordIds.add(e.edgeId);
+        }
       } else if (e.relationshipKind === 'bgp_customer_provider') {
         if (e.toNodeId === aId) {
-          const pAsn = this.nodes.get(e.fromNodeId)?.asn;
-          if (pAsn) providers.add(pAsn);
+          const pAsn = getVisibleNode(e.fromNodeId)?.asn;
+          if (pAsn) {
+            providers.add(pAsn);
+            if (edgeFresh.stale) staleRecordIds.add(e.edgeId);
+          }
         } else if (e.fromNodeId === aId) {
-          const cAsn = this.nodes.get(e.toNodeId)?.asn;
-          if (cAsn) customers.add(cAsn);
+          const cAsn = getVisibleNode(e.toNodeId)?.asn;
+          if (cAsn) {
+            customers.add(cAsn);
+            if (edgeFresh.stale) staleRecordIds.add(e.edgeId);
+          }
         }
       } else if (
         (e.relationshipKind === 'bgp_peer_to_peer' || e.relationshipKind === 'bgp_as_path_adjacency') &&
         (e.fromNodeId === aId || e.toNodeId === aId)
       ) {
         const peerId = e.fromNodeId === aId ? e.toNodeId : e.fromNodeId;
-        const peerAsn = this.nodes.get(peerId)?.asn;
-        if (peerAsn) peers.add(peerAsn);
+        const peerAsn = getVisibleNode(peerId)?.asn;
+        if (peerAsn) {
+          peers.add(peerAsn);
+          if (edgeFresh.stale) staleRecordIds.add(e.edgeId);
+        }
       } else if (e.relationshipKind === 'ixp_member' && e.fromNodeId === aId) {
-        const ixp = this.nodes.get(e.toNodeId);
-        if (ixp) ixpsMap.set(ixp.nodeId, ixp);
+        const ixp = getVisibleNode(e.toNodeId);
+        if (ixp) {
+          ixpsMap.set(ixp.nodeId, ixp);
+          if (edgeFresh.stale) staleRecordIds.add(e.edgeId);
+        }
       } else if (e.relationshipKind === 'facility_present' && e.fromNodeId === aId) {
-        const fac = this.nodes.get(e.toNodeId);
-        if (fac) facsMap.set(fac.nodeId, fac);
+        const fac = getVisibleNode(e.toNodeId);
+        if (fac) {
+          facsMap.set(fac.nodeId, fac);
+          if (edgeFresh.stale) staleRecordIds.add(e.edgeId);
+        }
       }
     }
 
     const participatingRelays = this.relayRegistry
       .listRelays(false)
-      .filter((r) => r.asn === cleanAsn);
+      .filter((r) => {
+        if (r.asn !== cleanAsn) return false;
+        const relayNode = this.nodes.get(r.nodeId);
+        if (relayNode && this.isTimestampExpired(relayNode.provenance?.expiresAt, nowMs)) {
+          return false;
+        }
+        return true;
+      });
 
     const recentObservations = this.observations
       .filter((o) => {
+        const obsExpired = this.isTimestampExpired(o.expiresAt, nowMs);
+        if (obsExpired && !includeStalePublic) return false;
         const srcNode = this.nodes.get(o.sourceNodeId);
-        return srcNode?.asn === cleanAsn || o.targetNodeId === aId;
+        const matchesAsn = srcNode?.asn === cleanAsn || o.targetNodeId === aId;
+        if (matchesAsn && obsExpired) staleRecordIds.add(o.observationId);
+        return matchesAsn;
       })
       .slice(-10);
 
+    const staleIds = Array.from(staleRecordIds).sort();
     return {
       asn: cleanAsn,
       node,
+      stale: staleIds.length > 0,
+      staleRecordIds: staleIds,
       originatedPrefixes,
       providers: Array.from(providers),
       customers: Array.from(customers),
@@ -977,11 +1190,13 @@ export class GlobalConnectivityAtlasEngine {
 
   async planCorridors(req: AtlasCorridorPlanRequest): Promise<AtlasCorridorPlanResult> {
     const planId = `corridor_plan_${crypto.randomBytes(6).toString('hex')}`;
-    const plannedAt = new Date().toISOString();
+    const nowMs = req.nowMs ?? Date.now();
+    const plannedAt = new Date(nowMs).toISOString();
     const maxHops = Math.max(1, Math.min(10, req.maxHops ?? 6));
     const allowedMedia = req.allowedMedia ? new Set(req.allowedMedia) : null;
     const excluded = new Set(req.excludedNodeIds ?? []);
     const allowDtn = req.allowDtnStoreAndForward ?? true;
+    const includeStalePublic = req.includeStalePublicBaseline === true;
 
     const rejectedRelayCandidates: AtlasCorridorPlanResult['rejectedRelayCandidates'] = [];
     const seenRejected = new Set<string>();
@@ -991,7 +1206,7 @@ export class GlobalConnectivityAtlasEngine {
       rejectedRelayCandidates.push({ nodeId, epistemicTier, reason });
     };
 
-    // 1. Public Macro Advisory Corridor (Tiers 1-5; strictly executable=false)
+    // 1. Public Macro Advisory Corridor (Tiers 1-5; strictly executable=false; respects expiry & optional stale T1-T3 opt-in)
     const publicMacroCorridor = this.findShortestCorridor({
       sourceNodeId: req.sourceNodeId,
       targetNodeId: req.targetNodeId,
@@ -1000,12 +1215,28 @@ export class GlobalConnectivityAtlasEngine {
       excluded,
       allowDtn,
       executableMode: false,
+      nowMs,
+      includeStalePublicBaseline: includeStalePublic,
     });
 
-    // 2. Authorized Executable Corridor (STRICTLY Tiers 4-5 + live verified active participating relays at EVERY intermediate hop!)
+    // 2. Authorized Executable Corridor (STRICTLY non-expired Tiers 4-5 + live verified active participating relays at EVERY intermediate hop!)
     const authorizedRelaySet = new Set<string>();
     for (const node of this.nodes.values()) {
       if (node.nodeId === req.sourceNodeId || node.nodeId === req.targetNodeId) continue;
+      if (this.isTimestampExpired(node.provenance?.expiresAt, nowMs)) {
+        if (
+          publicMacroCorridor?.nodeIds.includes(node.nodeId) ||
+          this.relayRegistry.getRelay(node.nodeId) ||
+          ATLAS_EPISTEMIC_TIER_RANK[node.epistemicTier] >= ATLAS_EPISTEMIC_TIER_RANK.verified_capability
+        ) {
+          noteRejected(
+            node.nodeId,
+            `Relay candidate "${node.nodeId}" provenance expired at ${node.provenance?.expiresAt ?? 'unknown'} (excluded fail-closed).`,
+            node.epistemicTier
+          );
+        }
+        continue;
+      }
       const elig = await this.relayRegistry.verifyRelayEligibility(node.nodeId);
       if (elig.eligible) {
         authorizedRelaySet.add(node.nodeId);
@@ -1022,9 +1253,14 @@ export class GlobalConnectivityAtlasEngine {
     const targetNode = this.nodes.get(req.targetNodeId);
     let authorizedExecutableCorridor: AtlasCorridorCandidate | null = null;
 
+    const sourceExpired = sourceNode ? this.isTimestampExpired(sourceNode.provenance?.expiresAt, nowMs) : true;
+    const targetExpired = targetNode ? this.isTimestampExpired(targetNode.provenance?.expiresAt, nowMs) : true;
+
     const endpointsVerified =
       sourceNode &&
       targetNode &&
+      !sourceExpired &&
+      !targetExpired &&
       !sourceNode.isPublicMeasurementProbe &&
       !targetNode.isPublicMeasurementProbe &&
       ATLAS_EPISTEMIC_TIER_RANK[sourceNode.epistemicTier] >= ATLAS_EPISTEMIC_TIER_RANK.verified_capability &&
@@ -1040,16 +1276,36 @@ export class GlobalConnectivityAtlasEngine {
         allowDtn,
         executableMode: true,
         authorizedRelaySet,
+        nowMs,
+        includeStalePublicBaseline: false, // NEVER admit stale records into executable corridors
       });
     } else {
-      if (sourceNode && ATLAS_EPISTEMIC_TIER_RANK[sourceNode.epistemicTier] < ATLAS_EPISTEMIC_TIER_RANK.verified_capability) {
+      if (sourceNode && sourceExpired) {
+        noteRejected(
+          sourceNode.nodeId,
+          `Source endpoint "${sourceNode.nodeId}" provenance expired at ${sourceNode.provenance?.expiresAt ?? 'unknown'} (excluded fail-closed from executable corridor).`,
+          sourceNode.epistemicTier
+        );
+      } else if (
+        sourceNode &&
+        ATLAS_EPISTEMIC_TIER_RANK[sourceNode.epistemicTier] < ATLAS_EPISTEMIC_TIER_RANK.verified_capability
+      ) {
         noteRejected(
           sourceNode.nodeId,
           `Source endpoint "${sourceNode.nodeId}" is at epistemic tier "${sourceNode.epistemicTier}" (requires verified_capability or authorized_resource).`,
           sourceNode.epistemicTier
         );
       }
-      if (targetNode && ATLAS_EPISTEMIC_TIER_RANK[targetNode.epistemicTier] < ATLAS_EPISTEMIC_TIER_RANK.verified_capability) {
+      if (targetNode && targetExpired) {
+        noteRejected(
+          targetNode.nodeId,
+          `Target endpoint "${targetNode.nodeId}" provenance expired at ${targetNode.provenance?.expiresAt ?? 'unknown'} (excluded fail-closed from executable corridor).`,
+          targetNode.epistemicTier
+        );
+      } else if (
+        targetNode &&
+        ATLAS_EPISTEMIC_TIER_RANK[targetNode.epistemicTier] < ATLAS_EPISTEMIC_TIER_RANK.verified_capability
+      ) {
         noteRejected(
           targetNode.nodeId,
           `Target endpoint "${targetNode.nodeId}" is at epistemic tier "${targetNode.epistemicTier}" (requires verified_capability or authorized_resource).`,
@@ -1061,7 +1317,7 @@ export class GlobalConnectivityAtlasEngine {
     const summary = authorizedExecutableCorridor
       ? `Found authorized executable corridor (${authorizedExecutableCorridor.hopCount} hop(s), media=[${authorizedExecutableCorridor.mediaUsed.join(', ')}]) and advisory macro view.`
       : publicMacroCorridor
-        ? `Found advisory public macro corridor (${publicMacroCorridor.hopCount} hop(s)), but NO authorized executable corridor exists across active participating SoSC relays.`
+        ? `Found advisory public macro corridor (${publicMacroCorridor.hopCount} hop(s)${publicMacroCorridor.stale ? ', STALE baseline opt-in' : ''}), but NO authorized executable corridor exists across active participating SoSC relays.`
         : `No connectivity corridor found between "${req.sourceNodeId}" and "${req.targetNodeId}".`;
 
     return {
@@ -1085,17 +1341,57 @@ export class GlobalConnectivityAtlasEngine {
     allowDtn: boolean;
     executableMode: boolean;
     authorizedRelaySet?: Set<string>;
+    nowMs: number;
+    includeStalePublicBaseline: boolean;
   }): AtlasCorridorCandidate | null {
-    if (!this.nodes.has(params.sourceNodeId) || !this.nodes.has(params.targetNodeId)) {
+    const srcNode = this.nodes.get(params.sourceNodeId);
+    const dstNode = this.nodes.get(params.targetNodeId);
+    if (!srcNode || !dstNode) {
       return null;
     }
 
-    // Build adjacency list respecting direction, media filters, and epistemic/relay mode
-    const adj = new Map<string, Array<{ nextId: string; edge: AtlasEdge; cost: number }>>();
+    const allowStale = !params.executableMode && params.includeStalePublicBaseline;
+    const isNodeUsable = (node: AtlasNode): { allowed: boolean; stale: boolean } => {
+      if (params.executableMode) {
+        if (this.isTimestampExpired(node.provenance?.expiresAt, params.nowMs)) {
+          return { allowed: false, stale: true };
+        }
+        return { allowed: true, stale: false };
+      }
+      const check = this.evaluateRecordFreshness(
+        node.epistemicTier,
+        node.provenance?.expiresAt,
+        params.nowMs,
+        allowStale
+      );
+      return { allowed: check.allowed, stale: check.stale };
+    };
+
+    const srcFresh = isNodeUsable(srcNode);
+    const dstFresh = isNodeUsable(dstNode);
+    if (!srcFresh.allowed || !dstFresh.allowed) {
+      return null;
+    }
+
+    // Build adjacency list respecting direction, media filters, expiry, and epistemic/relay mode
+    const adj = new Map<string, Array<{ nextId: string; edge: AtlasEdge; cost: number; edgeStale: boolean; nextNodeStale: boolean }>>();
     const addAdj = (from: string, to: string, edge: AtlasEdge) => {
       if (params.excluded.has(to) && to !== params.targetNodeId) return;
       if (params.allowedMedia && !params.allowedMedia.has(edge.medium)) return;
       if (!params.allowDtn && edge.intermittentDtn) return;
+
+      const fromNode = this.nodes.get(from);
+      const toNode = this.nodes.get(to);
+      if (!fromNode || !toNode) return;
+
+      const fromFresh = isNodeUsable(fromNode);
+      const toFresh = isNodeUsable(toNode);
+      if (!fromFresh.allowed || !toFresh.allowed) return;
+
+      const edgeFresh = params.executableMode
+        ? { allowed: !this.isTimestampExpired(edge.provenance?.expiresAt, params.nowMs), stale: false }
+        : this.evaluateRecordFreshness(edge.epistemicTier, edge.provenance?.expiresAt, params.nowMs, allowStale);
+      if (!edgeFresh.allowed) return;
 
       if (params.executableMode) {
         // Strict Tier 4-5 + active participating relay check on every intermediate node
@@ -1109,7 +1405,7 @@ export class GlobalConnectivityAtlasEngine {
       const dtnPenalty = edge.intermittentDtn ? 250 : 0;
       const cost = Math.max(1, latency + dtnPenalty);
       const bucket = adj.get(from) ?? [];
-      bucket.push({ nextId: to, edge, cost });
+      bucket.push({ nextId: to, edge, cost, edgeStale: edgeFresh.stale, nextNodeStale: toFresh.stale });
       adj.set(from, bucket);
     };
 
@@ -1127,8 +1423,10 @@ export class GlobalConnectivityAtlasEngine {
       hops: number;
       nodeIds: string[];
       segments: AtlasCorridorSegment[];
+      staleIds: string[];
     }
 
+    const initialStale = srcFresh.stale ? [srcNode.nodeId] : [];
     const queue: QueueItem[] = [
       {
         nodeId: params.sourceNodeId,
@@ -1136,6 +1434,7 @@ export class GlobalConnectivityAtlasEngine {
         hops: 0,
         nodeIds: [params.sourceNodeId],
         segments: [],
+        staleIds: initialStale,
       },
     ];
     const bestCost = new Map<string, number>();
@@ -1169,12 +1468,16 @@ export class GlobalConnectivityAtlasEngine {
           estimatedLatencyMs: step.edge.latencyMs ?? defaultLatencyForMedium(step.edge.medium),
           intermittentDtn: step.edge.intermittentDtn,
         };
+        const nextStale = [...current.staleIds];
+        if (step.edgeStale) nextStale.push(step.edge.edgeId);
+        if (step.nextNodeStale) nextStale.push(step.nextId);
         queue.push({
           nodeId: step.nextId,
           cost: current.cost + step.cost,
           hops: current.hops + 1,
           nodeIds: [...current.nodeIds, step.nextId],
           segments: [...current.segments, seg],
+          staleIds: nextStale,
         });
       }
     }
@@ -1199,12 +1502,16 @@ export class GlobalConnectivityAtlasEngine {
     const mediaUsed = Array.from(new Set(bestResult.segments.map((s) => s.medium)));
     const intermediateRelayNodeIds = bestResult.nodeIds.slice(1, -1);
     const requiresDtnStoreAndForward = bestResult.segments.some((s) => s.intermittentDtn);
+    const uniqueStaleIds = Array.from(new Set(bestResult.staleIds)).sort();
+    const isStale = uniqueStaleIds.length > 0;
 
     return {
       corridorId: `corr_${crypto.randomBytes(6).toString('hex')}`,
       classification: params.executableMode ? 'authorized_executable_corridor' : 'public_macro_advisory',
       executable: params.executableMode,
       advisoryOnly: !params.executableMode,
+      stale: isStale,
+      staleRecordIds: isStale ? uniqueStaleIds : undefined,
       nodeIds: bestResult.nodeIds,
       intermediateRelayNodeIds,
       segments: bestResult.segments,
@@ -1215,7 +1522,7 @@ export class GlobalConnectivityAtlasEngine {
       requiresDtnStoreAndForward,
       summary: params.executableMode
         ? `Authorized executable corridor (${bestResult.segments.length} hop(s), relays=[${intermediateRelayNodeIds.join(', ') || 'direct'}], media=[${mediaUsed.join(', ')}]).`
-        : `Advisory public macro corridor (${bestResult.segments.length} hop(s), lowestTier=${lowestTier}, media=[${mediaUsed.join(', ')}]). Not directly executable.`,
+        : `Advisory public macro corridor (${bestResult.segments.length} hop(s), lowestTier=${lowestTier}, media=[${mediaUsed.join(', ')}]${isStale ? ', STALE public baseline opt-in' : ''}). Not directly executable.`,
     };
   }
 

@@ -1,14 +1,16 @@
 import crypto from 'node:crypto';
 import type { CentralApplicationBrain } from '../brain/central-brain.js';
 import type { TopologyRelationshipGraph } from '../coordination/topology-graph.js';
+import type { SdimSecurityKernel } from '../sdim/engine.js';
 import type { SecurityEngine } from '../security/engine.js';
 import type { StorageAdapter } from '../storage/storage.js';
 import type { ResourceArbitrator } from '../udca/arbitrator.js';
 import type { ResourceArbitrationDecision } from '../udca/types.js';
-import type {
-  ParticipatingRelayRecord,
-  RegisterParticipatingRelayInput,
-  RegisterParticipatingRelayResult,
+import {
+  formatAtlasRelayResourceKey,
+  type ParticipatingRelayRecord,
+  type RegisterParticipatingRelayInput,
+  type RegisterParticipatingRelayResult,
 } from './types.js';
 
 const ATLAS_RELAYS_NS = 'sosc_atlas_relays';
@@ -22,6 +24,7 @@ function safeRelayStorageKey(nodeId: string): string {
 export interface AtlasRelayRegistryDeps {
   storage: StorageAdapter;
   security: SecurityEngine;
+  sdim?: SdimSecurityKernel;
   arbitrator: ResourceArbitrator;
   topology: TopologyRelationshipGraph;
   brain: CentralApplicationBrain;
@@ -68,13 +71,14 @@ export class AtlasRelayRegistry {
     input: RegisterParticipatingRelayInput
   ): Promise<RegisterParticipatingRelayResult> {
     const startedMs = Date.now();
-    const nodeId = input.nodeId.trim();
-    const systemId = input.systemId.trim();
-    if (!nodeId || !systemId || !Array.isArray(input.allowedMedia) || input.allowedMedia.length === 0) {
+    const nodeId = typeof input.nodeId === 'string' ? input.nodeId.trim() : '';
+    const systemId = typeof input.systemId === 'string' ? input.systemId.trim() : '';
+    const actorId = typeof input.actorId === 'string' ? input.actorId.trim() : '';
+    if (!nodeId || !systemId || !actorId || !Array.isArray(input.allowedMedia) || input.allowedMedia.length === 0) {
       return {
         registered: false,
         errorCode: 'INVALID_INPUT',
-        reason: 'Participating relay registration requires nodeId, systemId, and at least one allowed medium.',
+        reason: 'Participating relay registration requires explicit non-empty actorId, nodeId, systemId, and at least one allowed medium.',
       };
     }
 
@@ -180,10 +184,10 @@ export class AtlasRelayRegistry {
       };
     }
 
-    // 5. Register bounded URAL resource for this participating relay
+    // 5. Register bounded URAL resource for this participating relay using canonical helper
     const maxConcurrentRelays = Math.max(1, Math.min(64, Math.round(input.maxConcurrentRelays ?? 4)));
     const maxBandwidthMbps = Math.max(1, Math.min(100_000, Math.round(input.maxBandwidthMbps ?? 100)));
-    const uralResourceKey = `atlas:relay:${nodeId}`;
+    const uralResourceKey = formatAtlasRelayResourceKey(nodeId);
     if (!this.deps.arbitrator.getResource(uralResourceKey)) {
       await this.deps.arbitrator.registerResource({
         resourceKey: uralResourceKey,
@@ -292,6 +296,17 @@ export class AtlasRelayRegistry {
       };
     }
 
+    if (
+      this.deps.sdim &&
+      (this.deps.sdim.isNodeRevoked(nodeId) || this.deps.sdim.isNodeRevoked(relay.systemId))
+    ) {
+      return {
+        eligible: false,
+        relay,
+        reason: `Participating relay "${nodeId}" (system="${relay.systemId}") is revoked in SDIM.`,
+      };
+    }
+
     const liveAuth = await this.deps.security.authorize({
       subjectSystemId: relay.systemId,
       targetSystemId: 'sosc.atlas.relay',
@@ -333,6 +348,14 @@ export class AtlasRelayRegistry {
     reason: string;
   }> {
     const startedMs = Date.now();
+    const trimmedRequester = typeof params.requesterActorId === 'string' ? params.requesterActorId.trim() : '';
+    if (!trimmedRequester) {
+      return {
+        authorized: false,
+        leased: false,
+        reason: 'MISSING_ACTOR_IDENTITY: Relay hop lease acquisition requires an explicit non-empty requesterActorId.',
+      };
+    }
     const eligibility = await this.verifyRelayEligibility(params.relayNodeId);
     if (!eligibility.eligible || !eligibility.relay) {
       await this.deps.brain.recordExternalCoordinationReceipt({

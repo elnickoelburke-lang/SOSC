@@ -348,11 +348,12 @@ test('Stage 4, 5, 8 & 9: Dynamic priority ranking, unauthorized path rejection, 
     const now = new Date().toISOString();
     const exp = new Date(Date.now() + 120_000).toISOString();
 
-    const makeRelay = (nodeId: string, relayAuthorized: boolean) => {
+    const makeRelay = async (nodeId: string, relayAuthorized: boolean) => {
       platform.topology.upsertNode({
         nodeId,
         identity: {
           nodeId,
+          systemId: nodeId,
           displayName: nodeId,
           origin: 'network_peer',
           trustLevel: 'verified',
@@ -377,12 +378,39 @@ test('Stage 4, 5, 8 & 9: Dynamic priority ranking, unauthorized path rejection, 
         },
         communicationMethods: ['lan_ethernet'],
       });
+
+      if (relayAuthorized) {
+        await platform.security.registerIdentity(nodeId, nodeId, 'remote_network', 'verified');
+        const permReq = await platform.security.requestPermission({
+          subjectSystemId: nodeId,
+          targetSystemId: 'sosc.atlas.relay',
+          capabilityId: 'cap.atlas.relay',
+          requestedScopes: ['relay:forward'],
+          justification: `Stage 5/8 authorized relay fixture for ${nodeId}`,
+          requestedBy: 'operator.stage12',
+        });
+        await platform.security.approvePermissionRequest(
+          permReq.requestId,
+          'operator.stage12',
+          'Approved live relay:forward grant'
+        );
+        await platform.arbitrator.registerResource({
+          resourceKey: `atlas:relay:${nodeId}`,
+          ownerNodeId: localId,
+          ownerSystemId: nodeId,
+          resourceClass: 'custom',
+          displayName: `Authorized Relay (${nodeId})`,
+          accessPolicy: 'shared',
+          capacity: 4,
+          discoveredBy: 'explicit_registration',
+        });
+      }
     };
 
     // Fast UNAUTHORIZED relay vs two AUTHORIZED relays (relay_good_a slightly faster than relay_good_b)
-    makeRelay('relay.fast.unauth', false);
-    makeRelay('relay.auth.a', true);
-    makeRelay('relay.auth.b', true);
+    await makeRelay('relay.fast.unauth', false);
+    await makeRelay('relay.auth.a', true);
+    await makeRelay('relay.auth.b', true);
     platform.topology.upsertNode({
       nodeId: 'node.target.remote',
       identity: {
@@ -495,6 +523,10 @@ test('Stage 4, 5, 8 & 9: Dynamic priority ranking, unauthorized path rejection, 
     assert.equal(mhopReplan.replanAttempts, 1);
     assert.deepEqual(mhopReplan.selectedPathNodeIds, [localId, 'relay.auth.b', 'node.target.remote']);
     assert.ok(mhopReplan.deliveryAckSha256);
+    assert.ok(
+      mhopReplan.hopRecords.every((h) => h.executionMode === 'injected_test_executor'),
+      'Explicit test hopExecutor runs must be tagged injected_test_executor'
+    );
 
     // Stage 9: Adaptive execution feedback measurably shifts ranking toward relay.auth.b after repeated failures on relay.auth.a
     for (let i = 0; i < 4; i++) {

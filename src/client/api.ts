@@ -1620,6 +1620,25 @@ export const soscApi = {
       method: 'POST',
       body: JSON.stringify({ reason }),
     }),
+  // Global Connectivity Atlas (Transport, Protocol, Relay & Corridor Configuration)
+  getAtlasOverview: () => apiRequest<any>('/atlas/overview'),
+  listAtlasRelays: (includeRevoked = false) =>
+    apiRequest<{ relays: any[] }>(`/atlas/relays?includeRevoked=${includeRevoked ? 'true' : 'false'}`),
+  syncAtlasPlatform: () =>
+    apiRequest<any>('/atlas/sync/platform', {
+      method: 'POST',
+      body: '{}',
+    }),
+  pruneAtlasExpired: () =>
+    apiRequest<any>('/atlas/prune', {
+      method: 'POST',
+      body: '{}',
+    }),
+  revokeAtlasRelay: (nodeId: string, reason?: string) =>
+    apiRequest<any>(`/atlas/relays/${encodeURIComponent(nodeId)}/revoke`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: reason ?? 'Revoked from Atlas configuration' }),
+    }),
 };
 
 /**
