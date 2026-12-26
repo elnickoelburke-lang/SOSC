@@ -4,6 +4,8 @@ import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { AutonomousTaskManager } from './brain/autonomous-task-manager.js';
+import { BrainCommunicationInterface } from './brain/bci.js';
 import { CentralApplicationBrain } from './brain/central-brain.js';
 import { CentralIntelligenceEventBus } from './brain/event-bus.js';
 import { CentralIntelligenceSupervisor } from './brain/intelligence-supervisor.js';
@@ -157,6 +159,8 @@ export class SoSCPlatform {
   readonly crdtHlc: CrdtHlcConvergenceEngine;
   readonly cspScheduler: CspResourceScheduleOptimizer;
   readonly supervisor: CentralIntelligenceSupervisor;
+  readonly autonomousTasks: AutonomousTaskManager;
+  readonly bci: BrainCommunicationInterface;
   readonly workspaceRoot: string;
 
   private readonly tcpTransport = new TcpSocketTransport();
@@ -636,6 +640,34 @@ export class SoSCPlatform {
       connectors: this.connectors,
       reconcileHybridMutations: () => this.reconcileHybridMutations(),
     });
+    this.autonomousTasks = new AutonomousTaskManager({
+      storage: this.storage,
+      eventBus: this.eventBus,
+      supervisor: this.supervisor,
+      brain: this.brain,
+      security: this.security,
+      arbitrator: this.arbitrator,
+      registry: this.registry,
+      knowledgeGraph: this.knowledgeGraph,
+      connectionIntelligence: this.connectionIntelligence,
+      cspScheduler: this.cspScheduler,
+      nodeIdProvider: () => this.nodeIdentity.getNodeId(),
+    });
+    this.supervisor.setEnvelopeRevocationListener(async (envelopeId, reason) => {
+      await this.autonomousTasks.abortTasksForEnvelope(envelopeId, reason);
+    });
+    this.bci = new BrainCommunicationInterface({
+      storage: this.storage,
+      eventBus: this.eventBus,
+      brain: this.brain,
+      supervisor: this.supervisor,
+      taskManager: this.autonomousTasks,
+      security: this.security,
+      arbitrator: this.arbitrator,
+      registry: this.registry,
+      knowledgeGraph: this.knowledgeGraph,
+      connectionIntelligence: this.connectionIntelligence,
+    });
 
     // Close the 7-stage continuous operational learning feedback loop:
     // CAB, UOIC, and UECL consult UDIDE/UTKI + Operational Memory (advisory only)
@@ -856,6 +888,8 @@ export class SoSCPlatform {
     await this.crdtHlc.hydrate();
     await this.cspScheduler.hydrate();
     await this.supervisor.hydrate();
+    await this.autonomousTasks.hydrate();
+    await this.bci.hydrate();
     await this.arbitrator.discoverLocalResources(this.nodeIdentity.getNodeId());
     await this.secureElement.discoverReaders();
     await this.topology.discoverLocalTopology();
@@ -2714,6 +2748,9 @@ export * from './saie/models.js';
 export * from './saie/engine.js';
 export * from './eac/types.js';
 export * from './eac/engine.js';
+export * from './brain/autonomy-types.js';
+export * from './brain/autonomous-task-manager.js';
+export * from './brain/bci.js';
 export * from './brain/central-brain.js';
 export * from './brain/event-bus.js';
 export * from './brain/intelligence-supervisor.js';

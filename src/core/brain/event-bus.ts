@@ -17,7 +17,9 @@ export type CentralOperationalEventSource =
   | 'uecte'
   | 'ubde'
   | 'supervisor'
-  | 'operations';
+  | 'operations'
+  | 'bci'
+  | 'autonomous_task';
 
 export type CentralOperationalEventType =
   | 'device_discovered'
@@ -37,7 +39,19 @@ export type CentralOperationalEventType =
   | 'binary_revoked'
   | 'binary_translated'
   | 'telemetry_updated'
-  | 'supervisor_cycle_completed';
+  | 'supervisor_cycle_completed'
+  | 'bci_message_received'
+  | 'bci_response_ready'
+  | 'task_created'
+  | 'task_stage_changed'
+  | 'task_completed'
+  | 'task_failed'
+  | 'task_interrupted'
+  | 'escalation_required'
+  | 'escalation_resolved'
+  | 'proactive_notification'
+  | 'autonomy_envelope_updated'
+  | 'autonomy_envelope_revoked';
 
 export type CentralOperationalSeverity = 'info' | 'warning' | 'critical';
 

@@ -7,6 +7,10 @@ import {
   subscribeOperationalEvents,
 } from './client/api';
 import { AuthModal } from './client/components/AuthModal';
+import {
+  CentralIntelligenceShell,
+  SecondaryBranchId,
+} from './client/components/CentralIntelligenceShell';
 import { EverydayBottomNav } from './client/components/EverydayBottomNav';
 import { InspectorDrawer } from './client/components/InspectorDrawer';
 import { resolvePrimaryNav, Sidebar } from './client/components/Sidebar';
@@ -27,6 +31,7 @@ import { SettingsView } from './client/views/SettingsView';
 import { SubsystemsHubView, SubsystemTab } from './client/views/SubsystemsHubView';
 
 const EXPERIENCE_MODE_KEY = 'sosc_experience_mode';
+const UI_SHELL_KEY = 'sosc_ui_shell';
 
 function readInitialExperienceMode(): ExperienceMode {
   try {
@@ -38,7 +43,18 @@ function readInitialExperienceMode(): ExperienceMode {
   return 'everyday';
 }
 
+function readInitialUiShell(): 'central_intelligence' | 'classic' {
+  try {
+    const stored = window.localStorage.getItem(UI_SHELL_KEY);
+    if (stored === 'classic' || stored === 'central_intelligence') return stored;
+  } catch {
+    // Ignore storage access errors
+  }
+  return 'central_intelligence';
+}
+
 export default function App() {
+  const [uiShell, setUiShell] = useState<'central_intelligence' | 'classic'>(() => readInitialUiShell());
   const [experienceMode, setExperienceMode] = useState<ExperienceMode>(() => readInitialExperienceMode());
   const [active, setActive] = useState<NavSectionId>('overview');
   const [focusedDeviceId, setFocusedDeviceId] = useState<string | null>(null);
@@ -417,10 +433,156 @@ export default function App() {
     setActive('devices');
   }
 
+  const updateUiShell = useCallback((next: 'central_intelligence' | 'classic') => {
+    setUiShell(next);
+    try {
+      window.localStorage.setItem(UI_SHELL_KEY, next);
+    } catch {
+      // Ignore storage failures
+    }
+  }, []);
+
+  const renderDomainBranch = (domain: SecondaryBranchId) => {
+    switch (domain) {
+      case 'connectivity':
+        return (
+          <DeviceExplorerView
+            systems={systems}
+            capabilities={capabilities}
+            discoveryHistory={discoveryHistory}
+            initialTab="connected"
+            initialSelectedSystemId={focusedDeviceId}
+            onRefresh={refreshAll}
+          />
+        );
+      case 'operations':
+        return (
+          <OperationsHubView
+            orchestrationData={orchestrationData}
+            eacData={eacData}
+            supervisorData={supervisorData}
+            systems={systems}
+            initialTab="orchestration"
+            onRefresh={refreshAll}
+          />
+        );
+      case 'security':
+        return <SecurityView data={securityData} onRefresh={refreshAll} onNavigate={setActive} />;
+      case 'intelligence':
+        return (
+          <SubsystemsHubView
+            initialTab="intelligence"
+            umadeData={umadeData}
+            ubdeData={ubdeData}
+            systems={systems}
+            connectorsData={connectorsData}
+            udideData={udideData}
+            intelligenceData={intelligenceData}
+            gilData={gilData}
+            udcrData={udcrData}
+            saieData={saieData}
+            sdimData={sdimData}
+            secureElementData={secureElementData}
+            developerData={developerData}
+            onRefresh={refreshAll}
+          />
+        );
+      case 'coordination':
+        return (
+          <NetworkTopologyView
+            systems={systems}
+            commData={commData}
+            upfData={upfData}
+            udcrData={udcrData}
+            ecosystemData={ecosystemData}
+            udcaData={udcaData}
+            hostname={overview?.framework?.hostname}
+            initialTab="udca"
+            onNavigate={setActive}
+            onRefresh={refreshAll}
+          />
+        );
+      case 'federation':
+        return (
+          <NetworkTopologyView
+            systems={systems}
+            commData={commData}
+            upfData={upfData}
+            udcrData={udcrData}
+            ecosystemData={ecosystemData}
+            udcaData={udcaData}
+            hostname={overview?.framework?.hostname}
+            initialTab="map"
+            onNavigate={setActive}
+            onRefresh={refreshAll}
+          />
+        );
+      case 'monitoring':
+        return (
+          <OverviewView
+            data={overview}
+            systems={systems}
+            discoveryHistory={discoveryHistory}
+            commData={commData}
+            securityData={securityData}
+            orchestrationData={orchestrationData}
+            udcaData={udcaData}
+            saieData={saieData}
+            intelligenceData={intelligenceData}
+            eacData={eacData}
+            onNavigate={setActive}
+            onSelectDevice={handleSelectDeviceFromHome}
+            onRefresh={refreshAll}
+            onOpenInspector={() => setInspectorOpen(true)}
+          />
+        );
+      case 'configuration':
+      default:
+        return <SettingsView data={settingsData} onRefresh={refreshAll} />;
+    }
+  };
+
+  if (uiShell === 'central_intelligence') {
+    return (
+      <>
+        <CentralIntelligenceShell
+          authStatus={authStatus}
+          onOpenAuth={() => setAuthModalOpen(true)}
+          onLogout={() => void handleLogout()}
+          onSwitchMode={(mode) => {
+            updateExperienceMode(mode);
+            updateUiShell('classic');
+          }}
+          onRefreshPlatform={() => void refreshAll()}
+          connectedDevicesCount={topBarTelemetry.connectedDevices}
+          activeConnectionsCount={topBarTelemetry.networksCount}
+          renderDomainBranch={renderDomainBranch}
+        />
+        <AuthModal
+          open={authModalOpen}
+          authStatus={authStatus}
+          onClose={() => setAuthModalOpen(false)}
+          onAuthenticated={refreshAll}
+        />
+      </>
+    );
+  }
+
   const isEveryday = experienceMode === 'everyday';
 
   return (
     <div className="min-h-screen bg-[#F2F5FB] text-slate-900 flex flex-col">
+      {/* Return banner to Central Intelligence 3D Neural Face */}
+      <div className="bg-[#050f24] text-sky-100 px-4 py-1.5 text-xs flex items-center justify-between border-b border-sky-400/20">
+        <span>Classic {isEveryday ? 'Everyday' : 'Advanced'} View</span>
+        <button
+          type="button"
+          onClick={() => updateUiShell('central_intelligence')}
+          className="px-3 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-400/50 text-cyan-200 hover:bg-cyan-500/35 font-medium cursor-pointer"
+        >
+          Return to Central Intelligence Face
+        </button>
+      </div>
       {/* Full-width SoSC Top Header Bar */}
       <TopBar
         experienceMode={experienceMode}

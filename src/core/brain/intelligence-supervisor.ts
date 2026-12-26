@@ -19,11 +19,27 @@ import {
 import type { ConnectorManager } from '../connectors/manager.js';
 import { CentralApplicationBrain } from './central-brain.js';
 import { CentralIntelligenceEventBus, CentralOperationalEvent } from './event-bus.js';
+import {
+  ALWAYS_ESCALATE_ACTIONS,
+  VALID_AUTONOMY_DOMAINS,
+  VALID_DELEGATED_SCOPES,
+  type AutonomyDomain,
+  type DelegatedAuthorityEnvelope,
+  type DelegatedAutonomyLevel,
+  type DelegatedScope,
+  type EnvelopeEvaluationRequest,
+  type EnvelopeEvaluationResult,
+  type ProactiveNotificationRecord,
+} from './autonomy-types.js';
 
 const SUPERVISOR_PROPOSALS_NS = 'supervisor_proposals';
 const SUPERVISOR_POLICIES_NS = 'supervisor_policies';
 const SUPERVISOR_TRACES_NS = 'supervisor_traces';
 const SUPERVISOR_TRACES_KEY = 'recent_traces';
+const SUPERVISOR_ENVELOPES_NS = 'supervisor_autonomy_envelopes';
+const SUPERVISOR_GLOBAL_AUTONOMY_KEY = 'global_autonomy_level';
+const MAX_PROACTIVE_NOTIFICATIONS = 40;
+const PROACTIVE_DEDUP_COOLDOWN_MS = 15_000;
 
 export type SupervisorCadence = 'normal' | 'elevated' | 'power_saving';
 
@@ -181,6 +197,12 @@ export class CentralIntelligenceSupervisor {
   private readonly proposals = new Map<string, SupervisorDecisionProposal>();
   private readonly recentTraces: SupervisorCycleTrace[] = [];
   private readonly pendingEvents: CentralOperationalEvent[] = [];
+  private readonly autonomyEnvelopes = new Map<string, DelegatedAuthorityEnvelope>();
+  private readonly proactiveNotifications: ProactiveNotificationRecord[] = [];
+  private readonly proactiveLastSentAt = new Map<string, number>();
+
+  private globalAutonomyLevel: DelegatedAutonomyLevel = 4;
+  private onEnvelopeRevoked?: (envelopeId: string, reason: string) => void | Promise<void>;
 
   private active = false;
   private cadence: SupervisorCadence = 'normal';
@@ -196,7 +218,75 @@ export class CentralIntelligenceSupervisor {
     for (const pol of DEFAULT_POLICIES) {
       this.policies.set(pol.actionKind, { ...pol });
     }
+    this.seedDefaultEnvelopes();
     this.resourceTelemetry = this.sampleHostTelemetry('local');
+  }
+
+  private seedDefaultEnvelopes(): void {
+    const now = new Date().toISOString();
+    const defaultEnvelopes: DelegatedAuthorityEnvelope[] = [
+      {
+        envelopeId: 'env.default_connectivity_coordination',
+        label: 'Default Connectivity & Coordination Envelope',
+        grantedByOperatorId: 'system.default_policy',
+        createdAt: now,
+        updatedAt: now,
+        expiresAt: null,
+        maxAutonomyLevel: 4,
+        allowedDomains: ['connectivity', 'coordination', 'monitoring', 'intelligence', 'federation', 'operations'],
+        allowedActionKinds: [
+          'observe_environment',
+          'observe_resources',
+          'discover_devices',
+          'plan_transport_selection',
+          'plan_operation',
+          'csp_schedule_optimize',
+          'establish_connection',
+          'failover_transport',
+          'refresh_topology',
+          'reconcile_hybrid_mutations',
+          'reclaim_stale_leases',
+        ],
+        allowedTargetSystemIds: ['*'],
+        allowedScopes: ['read', 'discover', 'connect', 'execute'],
+        limits: {
+          maxStepsPerTask: 25,
+          maxConcurrentTasks: 6,
+          maxRetriesPerStep: 2,
+          maxTaskDurationMs: 300_000,
+        },
+        alwaysEscalateActions: [...ALWAYS_ESCALATE_ACTIONS],
+      },
+      {
+        envelopeId: 'env.default_security_observe',
+        label: 'Security Domain Read-Only Observation Envelope (Max L2)',
+        grantedByOperatorId: 'system.default_policy',
+        createdAt: now,
+        updatedAt: now,
+        expiresAt: null,
+        maxAutonomyLevel: 2,
+        allowedDomains: ['security'],
+        allowedActionKinds: ['observe_environment', 'plan_operation'],
+        allowedTargetSystemIds: ['*'],
+        allowedScopes: ['read'],
+        limits: {
+          maxStepsPerTask: 10,
+          maxConcurrentTasks: 4,
+          maxRetriesPerStep: 1,
+          maxTaskDurationMs: 60_000,
+        },
+        alwaysEscalateActions: [...ALWAYS_ESCALATE_ACTIONS],
+      },
+    ];
+    for (const env of defaultEnvelopes) {
+      this.autonomyEnvelopes.set(env.envelopeId, env);
+    }
+  }
+
+  setEnvelopeRevocationListener(
+    listener: (envelopeId: string, reason: string) => void | Promise<void>
+  ): void {
+    this.onEnvelopeRevoked = listener;
   }
 
   private sampleHostTelemetry(sourceNodeId: string): SupervisorResourceTelemetry {
@@ -215,16 +305,34 @@ export class CentralIntelligenceSupervisor {
   }
 
   async hydrate(): Promise<void> {
-    const [savedPolicies, savedProposals, savedTraces] = await Promise.all([
+    const [savedPolicies, savedProposals, savedTraces, savedEnvelopes, savedGlobal] = await Promise.all([
       this.deps.storage.list<SupervisorAutonomyPolicy>(SUPERVISOR_POLICIES_NS),
       this.deps.storage.list<SupervisorDecisionProposal>(SUPERVISOR_PROPOSALS_NS),
       this.deps.storage.get<SupervisorCycleTrace[]>(SUPERVISOR_TRACES_NS, SUPERVISOR_TRACES_KEY),
+      this.deps.storage.list<DelegatedAuthorityEnvelope>(SUPERVISOR_ENVELOPES_NS),
+      this.deps.storage.get<{ level: DelegatedAutonomyLevel }>(
+        SUPERVISOR_TRACES_NS,
+        SUPERVISOR_GLOBAL_AUTONOMY_KEY
+      ),
     ]);
     for (const pol of savedPolicies) {
       this.policies.set(pol.actionKind, pol);
     }
     for (const prop of savedProposals) {
       this.proposals.set(prop.proposalId, prop);
+    }
+    for (const env of savedEnvelopes) {
+      if (env?.envelopeId) {
+        this.autonomyEnvelopes.set(env.envelopeId, env);
+      }
+    }
+    if (
+      savedGlobal &&
+      typeof savedGlobal.level === 'number' &&
+      savedGlobal.level >= 0 &&
+      savedGlobal.level <= 4
+    ) {
+      this.globalAutonomyLevel = savedGlobal.level as DelegatedAutonomyLevel;
     }
     if (Array.isArray(savedTraces) && savedTraces.length > 0) {
       this.recentTraces.length = 0;
@@ -692,17 +800,453 @@ export class CentralIntelligenceSupervisor {
     return updated;
   }
 
+  // ---------------------------------------------------------------------------
+  // GRADUATED AUTONOMY LEVELS (0-5) & DELEGATED AUTHORITY ENVELOPES
+  // ---------------------------------------------------------------------------
+
+  getGlobalAutonomyLevel(): DelegatedAutonomyLevel {
+    return this.globalAutonomyLevel;
+  }
+
+  async setGlobalAutonomyLevel(
+    level: number,
+    actorId: string
+  ): Promise<{ globalAutonomyLevel: DelegatedAutonomyLevel }> {
+    if (!Number.isInteger(level) || level < 0 || level > 4) {
+      throw new Error(
+        'Invalid global autonomy level: must be an integer 0..4 (Level 5 is reserved for mandatory escalation).'
+      );
+    }
+    this.globalAutonomyLevel = level as DelegatedAutonomyLevel;
+    await this.deps.storage.set(SUPERVISOR_TRACES_NS, SUPERVISOR_GLOBAL_AUTONOMY_KEY, {
+      level: this.globalAutonomyLevel,
+      updatedBy: actorId,
+      updatedAt: new Date().toISOString(),
+    });
+    await this.deps.security.recordAudit({
+      category: 'permission_decision',
+      actorId,
+      action: 'autonomy_global_level_updated',
+      outcome: 'allowed',
+      details: { globalAutonomyLevel: this.globalAutonomyLevel },
+    });
+    this.deps.eventBus.publish({
+      source: 'supervisor',
+      type: 'autonomy_envelope_updated',
+      severity: 'info',
+      summary: `Global delegated autonomy level updated to L${this.globalAutonomyLevel} by ${actorId}.`,
+      payload: { globalAutonomyLevel: this.globalAutonomyLevel, actorId },
+    });
+    return { globalAutonomyLevel: this.globalAutonomyLevel };
+  }
+
+  listAutonomyEnvelopes(): DelegatedAuthorityEnvelope[] {
+    return Array.from(this.autonomyEnvelopes.values()).sort((a, b) =>
+      a.envelopeId.localeCompare(b.envelopeId)
+    );
+  }
+
+  getAutonomyEnvelope(envelopeId: string): DelegatedAuthorityEnvelope | undefined {
+    return this.autonomyEnvelopes.get(envelopeId);
+  }
+
+  async upsertAutonomyEnvelope(
+    envelopeId: string,
+    input: {
+      label: string;
+      maxAutonomyLevel: number;
+      allowedDomains: AutonomyDomain[];
+      allowedActionKinds: string[];
+      allowedTargetSystemIds?: string[];
+      allowedScopes: string[];
+      expiresAt?: string | null;
+      limits?: Partial<DelegatedAuthorityEnvelope['limits']>;
+    },
+    actorId: string
+  ): Promise<DelegatedAuthorityEnvelope> {
+    const cleanId = envelopeId.trim();
+    if (!cleanId) throw new Error('envelopeId is required.');
+    if (!Number.isInteger(input.maxAutonomyLevel) || input.maxAutonomyLevel < 0 || input.maxAutonomyLevel > 4) {
+      throw new Error('Envelope maxAutonomyLevel must be an integer 0..4 (Level 5 always escalates).');
+    }
+    if (!Array.isArray(input.allowedDomains) || input.allowedDomains.length === 0) {
+      throw new Error('Envelope requires at least one valid AutonomyDomain.');
+    }
+    for (const d of input.allowedDomains) {
+      if (!VALID_AUTONOMY_DOMAINS.includes(d)) {
+        throw new Error(`Invalid autonomy domain "${String(d)}".`);
+      }
+      if (d === 'security' && input.maxAutonomyLevel > 2) {
+        throw new Error('Security domain envelopes are capped at maxAutonomyLevel <= 2 (Plan); execution always escalates.');
+      }
+    }
+    if (!Array.isArray(input.allowedScopes) || input.allowedScopes.length === 0) {
+      throw new Error('Envelope requires at least one allowed scope.');
+    }
+    const validatedScopes: DelegatedScope[] = [];
+    for (const sc of input.allowedScopes) {
+      if (!VALID_DELEGATED_SCOPES.includes(sc as DelegatedScope)) {
+        throw new Error(
+          `Disallowed delegated scope "${String(sc)}". Privileged scopes (e.g. admin) can never be placed in autonomous envelopes.`
+        );
+      }
+      validatedScopes.push(sc as DelegatedScope);
+    }
+    const forbiddenActions = (input.allowedActionKinds ?? []).filter((a) =>
+      ALWAYS_ESCALATE_ACTIONS.includes(a)
+    );
+    if (forbiddenActions.length > 0) {
+      throw new Error(
+        `Cannot allow mandatory Level-5 actions in autonomous envelope: ${forbiddenActions.join(', ')}.`
+      );
+    }
+
+    const now = new Date().toISOString();
+    const existing = this.autonomyEnvelopes.get(cleanId);
+    const envelope: DelegatedAuthorityEnvelope = {
+      envelopeId: cleanId,
+      label: (input.label || cleanId).trim(),
+      grantedByOperatorId: actorId,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      expiresAt: input.expiresAt ?? null,
+      maxAutonomyLevel: input.maxAutonomyLevel as DelegatedAutonomyLevel,
+      allowedDomains: [...new Set(input.allowedDomains)],
+      allowedActionKinds: [...new Set((input.allowedActionKinds ?? []).map((a) => a.trim()).filter(Boolean))],
+      allowedTargetSystemIds:
+        input.allowedTargetSystemIds && input.allowedTargetSystemIds.length > 0
+          ? [...new Set(input.allowedTargetSystemIds)]
+          : ['*'],
+      allowedScopes: [...new Set(validatedScopes)],
+      limits: {
+        maxStepsPerTask: Math.max(1, Math.min(25, input.limits?.maxStepsPerTask ?? 20)),
+        maxConcurrentTasks: Math.max(1, Math.min(10, input.limits?.maxConcurrentTasks ?? 4)),
+        maxRetriesPerStep: Math.max(0, Math.min(5, input.limits?.maxRetriesPerStep ?? 2)),
+        maxTaskDurationMs: Math.max(5_000, Math.min(600_000, input.limits?.maxTaskDurationMs ?? 300_000)),
+      },
+      alwaysEscalateActions: [...ALWAYS_ESCALATE_ACTIONS],
+    };
+
+    this.autonomyEnvelopes.set(cleanId, envelope);
+    await this.deps.storage.set(SUPERVISOR_ENVELOPES_NS, cleanId, envelope);
+
+    await this.deps.security.recordAudit({
+      category: 'permission_decision',
+      actorId,
+      action: 'autonomy_envelope_upserted',
+      outcome: 'allowed',
+      details: { envelopeId: cleanId, maxAutonomyLevel: envelope.maxAutonomyLevel, domains: envelope.allowedDomains },
+    });
+
+    this.deps.eventBus.publish({
+      source: 'supervisor',
+      type: 'autonomy_envelope_updated',
+      severity: 'info',
+      subjectId: cleanId,
+      summary: `Delegated autonomy envelope "${envelope.label}" updated (max L${envelope.maxAutonomyLevel}).`,
+      payload: { envelopeId: cleanId, maxAutonomyLevel: envelope.maxAutonomyLevel },
+    });
+
+    return envelope;
+  }
+
+  async revokeAutonomyEnvelope(
+    envelopeId: string,
+    actorId: string,
+    reason = 'Revoked by operator'
+  ): Promise<DelegatedAuthorityEnvelope> {
+    const existing = this.autonomyEnvelopes.get(envelopeId);
+    if (!existing) {
+      throw new Error(`Autonomy envelope "${envelopeId}" not found.`);
+    }
+    const revoked: DelegatedAuthorityEnvelope = {
+      ...existing,
+      revokedAt: new Date().toISOString(),
+      revocationReason: reason,
+      updatedAt: new Date().toISOString(),
+    };
+    this.autonomyEnvelopes.set(envelopeId, revoked);
+    await this.deps.storage.set(SUPERVISOR_ENVELOPES_NS, envelopeId, revoked);
+
+    if (this.onEnvelopeRevoked) {
+      await this.onEnvelopeRevoked(envelopeId, reason);
+    }
+
+    await this.deps.security.recordAudit({
+      category: 'permission_decision',
+      actorId,
+      action: 'autonomy_envelope_revoked',
+      outcome: 'allowed',
+      details: { envelopeId, reason },
+    });
+
+    this.deps.eventBus.publish({
+      source: 'supervisor',
+      type: 'autonomy_envelope_revoked',
+      severity: 'warning',
+      subjectId: envelopeId,
+      summary: `Delegated autonomy envelope "${revoked.label}" revoked by ${actorId}: ${reason}`,
+      payload: { envelopeId, reason, actorId },
+    });
+
+    return revoked;
+  }
+
+  /**
+   * Deterministically evaluates whether an operational step may execute autonomously
+   * under the active global autonomy cap and user-delegated authority envelopes.
+   * Fail-closed: any missing, expired, revoked, out-of-scope, or Level-5 denylisted
+   * action returns `{ allowedAutonomously: false, requiresEscalation: true }`.
+   */
+  evaluateDelegatedAuthority(req: EnvelopeEvaluationRequest): EnvelopeEvaluationResult {
+    // 1. Non-overridable Level 5 denylist
+    if (req.requiredLevel >= 5 || ALWAYS_ESCALATE_ACTIONS.includes(req.actionKind)) {
+      return {
+        allowedAutonomously: false,
+        requiresEscalation: true,
+        effectiveLevel: 5,
+        reason: `Action "${req.actionKind}" is on the mandatory Level 5 escalation denylist and requires explicit operator approval.`,
+        denialCode: 'always_escalate_action',
+      };
+    }
+
+    // 2. Global autonomy ceiling check
+    if (req.requiredLevel > this.globalAutonomyLevel) {
+      return {
+        allowedAutonomously: false,
+        requiresEscalation: true,
+        effectiveLevel: 5,
+        reason: `Action "${req.actionKind}" requires Level ${req.requiredLevel}, exceeding current global autonomy cap L${this.globalAutonomyLevel}.`,
+        denialCode: 'level_exceeded',
+      };
+    }
+
+    const candidates = req.envelopeId
+      ? [this.autonomyEnvelopes.get(req.envelopeId)].filter((e): e is DelegatedAuthorityEnvelope => Boolean(e))
+      : Array.from(this.autonomyEnvelopes.values());
+
+    if (candidates.length === 0) {
+      return {
+        allowedAutonomously: false,
+        requiresEscalation: true,
+        effectiveLevel: 5,
+        reason: 'No delegated authority envelope is configured.',
+        denialCode: 'no_matching_envelope',
+      };
+    }
+
+    const nowMs = Date.now();
+    let lastDenial: EnvelopeEvaluationResult | null = null;
+
+    for (const env of candidates) {
+      if (!env.allowedDomains.includes(req.domain)) {
+        continue;
+      }
+      if (env.revokedAt) {
+        lastDenial = {
+          allowedAutonomously: false,
+          requiresEscalation: true,
+          effectiveLevel: 5,
+          matchedEnvelopeId: env.envelopeId,
+          reason: `Envelope "${env.envelopeId}" was revoked (${env.revocationReason ?? 'revoked'}).`,
+          denialCode: 'envelope_revoked',
+        };
+        continue;
+      }
+      if (env.expiresAt && new Date(env.expiresAt).getTime() <= nowMs) {
+        lastDenial = {
+          allowedAutonomously: false,
+          requiresEscalation: true,
+          effectiveLevel: 5,
+          matchedEnvelopeId: env.envelopeId,
+          reason: `Envelope "${env.envelopeId}" expired at ${env.expiresAt}.`,
+          denialCode: 'envelope_expired',
+        };
+        continue;
+      }
+      if (env.alwaysEscalateActions.includes(req.actionKind)) {
+        return {
+          allowedAutonomously: false,
+          requiresEscalation: true,
+          effectiveLevel: 5,
+          matchedEnvelopeId: env.envelopeId,
+          reason: `Action "${req.actionKind}" is explicitly restricted to Level 5 in envelope "${env.envelopeId}".`,
+          denialCode: 'always_escalate_action',
+        };
+      }
+      if (req.requiredLevel > env.maxAutonomyLevel) {
+        lastDenial = {
+          allowedAutonomously: false,
+          requiresEscalation: true,
+          effectiveLevel: 5,
+          matchedEnvelopeId: env.envelopeId,
+          reason: `Action "${req.actionKind}" requires Level ${req.requiredLevel}, exceeding envelope "${env.envelopeId}" cap L${env.maxAutonomyLevel}.`,
+          denialCode: 'level_exceeded',
+        };
+        continue;
+      }
+      if (!env.allowedActionKinds.includes('*') && !env.allowedActionKinds.includes(req.actionKind)) {
+        lastDenial = {
+          allowedAutonomously: false,
+          requiresEscalation: true,
+          effectiveLevel: 5,
+          matchedEnvelopeId: env.envelopeId,
+          reason: `Action "${req.actionKind}" is not in envelope "${env.envelopeId}" allowedActionKinds.`,
+          denialCode: 'action_not_allowed',
+        };
+        continue;
+      }
+      if (
+        req.targetSystemId &&
+        !env.allowedTargetSystemIds.includes('*') &&
+        !env.allowedTargetSystemIds.includes(req.targetSystemId)
+      ) {
+        lastDenial = {
+          allowedAutonomously: false,
+          requiresEscalation: true,
+          effectiveLevel: 5,
+          matchedEnvelopeId: env.envelopeId,
+          reason: `Target "${req.targetSystemId}" is outside envelope "${env.envelopeId}" allowedTargetSystemIds.`,
+          denialCode: 'target_not_allowed',
+        };
+        continue;
+      }
+      const missingScope = req.requiredScopes.find(
+        (sc) => !env.allowedScopes.includes(sc as DelegatedScope)
+      );
+      if (missingScope) {
+        lastDenial = {
+          allowedAutonomously: false,
+          requiresEscalation: true,
+          effectiveLevel: 5,
+          matchedEnvelopeId: env.envelopeId,
+          reason: `Scope "${missingScope}" is not permitted by envelope "${env.envelopeId}".`,
+          denialCode: 'scope_not_allowed',
+        };
+        continue;
+      }
+      if (typeof req.stepIndex === 'number' && req.stepIndex >= env.limits.maxStepsPerTask) {
+        lastDenial = {
+          allowedAutonomously: false,
+          requiresEscalation: true,
+          effectiveLevel: 5,
+          matchedEnvelopeId: env.envelopeId,
+          reason: `Step index ${req.stepIndex} exceeds envelope maxStepsPerTask (${env.limits.maxStepsPerTask}).`,
+          denialCode: 'step_limit_exceeded',
+        };
+        continue;
+      }
+      if (typeof req.activeTasksCount === 'number' && req.activeTasksCount > env.limits.maxConcurrentTasks) {
+        lastDenial = {
+          allowedAutonomously: false,
+          requiresEscalation: true,
+          effectiveLevel: 5,
+          matchedEnvelopeId: env.envelopeId,
+          reason: `Active task count (${req.activeTasksCount}) exceeds envelope maxConcurrentTasks (${env.limits.maxConcurrentTasks}).`,
+          denialCode: 'concurrency_limit_exceeded',
+        };
+        continue;
+      }
+
+      return {
+        allowedAutonomously: true,
+        requiresEscalation: false,
+        effectiveLevel: Math.min(this.globalAutonomyLevel, env.maxAutonomyLevel) as DelegatedAutonomyLevel,
+        matchedEnvelopeId: env.envelopeId,
+        reason: `Permitted under delegated envelope "${env.envelopeId}" (L${env.maxAutonomyLevel}).`,
+      };
+    }
+
+    return (
+      lastDenial ?? {
+        allowedAutonomously: false,
+        requiresEscalation: true,
+        effectiveLevel: 5,
+        reason: `No active delegated envelope covers domain "${req.domain}" for action "${req.actionKind}".`,
+        denialCode: 'domain_not_allowed',
+      }
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // PROACTIVE INTELLIGENCE SERVICE (DEDUPLICATED PUSH NOTIFICATIONS)
+  // ---------------------------------------------------------------------------
+
+  publishProactiveNotification(input: {
+    dedupKey: string;
+    severity: 'info' | 'warning' | 'critical';
+    title: string;
+    summary: string;
+    sourceSubsystem: string;
+    escalationId?: string;
+    taskId?: string;
+    cooldownMs?: number;
+  }): ProactiveNotificationRecord | null {
+    const nowMs = Date.now();
+    const cooldown = input.cooldownMs ?? PROACTIVE_DEDUP_COOLDOWN_MS;
+    const lastSent = this.proactiveLastSentAt.get(input.dedupKey);
+    if (lastSent !== undefined && nowMs - lastSent < cooldown) {
+      return null; // Rate-limited / deduplicated
+    }
+
+    this.proactiveLastSentAt.set(input.dedupKey, nowMs);
+    const rec: ProactiveNotificationRecord = {
+      notificationId: `pro_${crypto.randomBytes(6).toString('hex')}`,
+      dedupKey: input.dedupKey,
+      severity: input.severity,
+      title: input.title,
+      summary: input.summary,
+      sourceSubsystem: input.sourceSubsystem,
+      createdAt: new Date(nowMs).toISOString(),
+      escalationId: input.escalationId,
+      taskId: input.taskId,
+      acknowledged: false,
+    };
+
+    this.proactiveNotifications.unshift(rec);
+    if (this.proactiveNotifications.length > MAX_PROACTIVE_NOTIFICATIONS) {
+      this.proactiveNotifications.length = MAX_PROACTIVE_NOTIFICATIONS;
+    }
+
+    this.deps.eventBus.publish({
+      source: 'supervisor',
+      type: 'proactive_notification',
+      severity: rec.severity,
+      subjectId: rec.taskId ?? rec.escalationId ?? rec.notificationId,
+      summary: `${rec.title}: ${rec.summary}`,
+      payload: { ...rec },
+    });
+
+    return rec;
+  }
+
+  listProactiveNotifications(onlyUnacknowledged = false): ProactiveNotificationRecord[] {
+    return onlyUnacknowledged
+      ? this.proactiveNotifications.filter((n) => !n.acknowledged)
+      : [...this.proactiveNotifications];
+  }
+
+  acknowledgeProactiveNotification(notificationId: string): boolean {
+    const target = this.proactiveNotifications.find((n) => n.notificationId === notificationId);
+    if (!target) return false;
+    target.acknowledged = true;
+    return true;
+  }
+
   getStatusSnapshot() {
     const proposals = Array.from(this.proposals.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     return {
       active: this.active,
       cadence: this.cadence,
       baseIntervalMs: this.baseIntervalMs,
+      globalAutonomyLevel: this.globalAutonomyLevel,
       cyclesCompleted: this.cyclesCompleted,
       autonomousActionsTotal: this.autonomousActionsTotal,
       pendingProposalsCount: proposals.filter((p) => p.status === 'pending_operator_approval').length,
       proposals: proposals.slice(0, 40),
       policies: Array.from(this.policies.values()),
+      autonomyEnvelopes: this.listAutonomyEnvelopes(),
+      proactiveNotifications: this.proactiveNotifications.slice(0, 20),
       resourceTelemetry: { ...this.resourceTelemetry },
       recentTraces: this.recentTraces.slice(0, 15),
       eventBusStats: this.deps.eventBus.getStats(),
