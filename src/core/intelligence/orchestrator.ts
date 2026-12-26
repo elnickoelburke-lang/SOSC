@@ -219,16 +219,6 @@ export class CollaborativeIntelligenceEngine {
   }
 
   /**
-   * Executes a full Collaborative Intelligence Session across 1 or more configured providers:
-   * 1. Data-sharing & credential redaction
-   * 2. Optional UDIDE multi-source research grounding
-   * 3. Independent Blind Intelligence (Round 0)
-   * 4. Bounded Collaborative Discussion Rounds (1..maxRounds)
-   * 5. Collective Evidence & Consensus Reconciliation (echo & conflict detection)
-   * 6. 8-part Consolidated Intelligence Response
-   * 7. Persistent storage + Candidate Knowledge ingestion (never overwrites VERIFIED records)
-   */
-  /**
    * IOR intent interpretation uses an enabled reasoning model. The model proposes intent only;
    * CAB, SecurityEngine and URAL retain all coordination and execution authority.
    */
@@ -307,6 +297,16 @@ export class CollaborativeIntelligenceEngine {
     return null;
   }
 
+  /**
+   * Executes a full Collaborative Intelligence Session across 1 or more configured providers:
+   * 1. Data-sharing & credential redaction
+   * 2. Optional UDIDE multi-source research grounding
+   * 3. Independent Blind Intelligence (Round 0)
+   * 4. Bounded Collaborative Discussion Rounds (1..maxRounds)
+   * 5. Collective Evidence & Consensus Reconciliation (echo & conflict detection)
+   * 6. 8-part Consolidated Intelligence Response
+   * 7. Persistent storage + Candidate Knowledge ingestion (never overwrites VERIFIED records)
+   */
   async runSession(req: CollaborativeSessionRequest): Promise<CollaborativeSession> {
     const cleanPrompt = sanitizeExternalText(req.prompt ?? '', 2400).text;
     if (!cleanPrompt) {
