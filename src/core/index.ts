@@ -31,6 +31,7 @@ import {
 } from './discovery/index.js';
 import { ExecutableActionsEngine } from './eac/engine.js';
 import { HybridCoordinator } from './hybrid/coordinator.js';
+import { CrdtHlcConvergenceEngine } from './hybrid/crdt-hlc-engine.js';
 import { CommunicationBus } from './messaging/bus.js';
 import { inspectHostMultipathCapabilities } from './messaging/multipath-bonding.js';
 import { inspectOsiStack } from './messaging/osi-stack.js';
@@ -66,11 +67,17 @@ import { DISCOVERY_ADAPTER_CATALOG, PeerFederationManager } from './udca/federat
 import { UniversalNodeIdentityManager } from './udca/identity.js';
 import { CapabilityNegotiator } from './udca/negotiator.js';
 import { UecteAdaptiveExecutionPlanner, UmadeDeploymentEngine } from './umade/index.js';
-import { SemanticRegistryCompressionService, UniversalBinaryEngine } from './ubde/index.js';
+import {
+  MdlBinaryGrammarInferenceEngine,
+  SemanticRegistryCompressionService,
+  UniversalBinaryEngine,
+} from './ubde/index.js';
 import { SignedNodeStateSnapshot, SignedUdcaNodeManifest, UDCA_SPEC_VERSION } from './udca/types.js';
 import { UniversalProtocolFabric } from './upf/index.js';
 import { UniversalDeviceDiscoveryEngine } from './udide/index.js';
 import {
+  ActiveAutomataLearner,
+  AdversarialRedTeamHarness,
   CapabilityDiscoveryCatalogue,
   CollaborativeIntelligenceEngine,
   GeneralIntelligenceLayer,
@@ -79,6 +86,7 @@ import {
 import {
   AdaptivePathSelector,
   AutomatedConnectionIntelligenceEngine,
+  CspResourceScheduleOptimizer,
   MultiHopPitStopCoordinator,
   OperationContinuityManager,
   TopologyRelationshipGraph,
@@ -143,6 +151,11 @@ export class SoSCPlatform {
   readonly knowledgeGraph: UnifiedExperientialKnowledgeGraph;
   readonly connectionIntelligence: AutomatedConnectionIntelligenceEngine;
   readonly capabilityCatalogue: CapabilityDiscoveryCatalogue;
+  readonly redTeamHarness: AdversarialRedTeamHarness;
+  readonly mdlGrammar: MdlBinaryGrammarInferenceEngine;
+  readonly automataLearner: ActiveAutomataLearner;
+  readonly crdtHlc: CrdtHlcConvergenceEngine;
+  readonly cspScheduler: CspResourceScheduleOptimizer;
   readonly supervisor: CentralIntelligenceSupervisor;
   readonly workspaceRoot: string;
 
@@ -589,6 +602,20 @@ export class SoSCPlatform {
       this.connectionIntelligence.getConnectionFactSnapshots()
     );
     this.capabilityCatalogue = new CapabilityDiscoveryCatalogue(this.storage);
+    this.redTeamHarness = new AdversarialRedTeamHarness({
+      storage: this.storage,
+      security: this.security,
+      arbitrator: this.arbitrator,
+      ubde: this.ubde,
+      knowledgeGraph: this.knowledgeGraph,
+    });
+    this.mdlGrammar = new MdlBinaryGrammarInferenceEngine(this.storage);
+    this.automataLearner = new ActiveAutomataLearner(this.storage);
+    this.crdtHlc = new CrdtHlcConvergenceEngine(() => this.nodeIdentity.getNodeId(), this.storage);
+    this.cspScheduler = new CspResourceScheduleOptimizer({
+      storage: this.storage,
+      arbitrator: this.arbitrator,
+    });
     this.supervisor = new CentralIntelligenceSupervisor({
       eventBus: this.eventBus,
       storage: this.storage,
@@ -823,6 +850,11 @@ export class SoSCPlatform {
     await this.knowledgeGraph.hydrate();
     await this.connectionIntelligence.hydrate();
     await this.capabilityCatalogue.hydrate();
+    await this.redTeamHarness.hydrate();
+    await this.mdlGrammar.hydrate();
+    await this.automataLearner.hydrate();
+    await this.crdtHlc.hydrate();
+    await this.cspScheduler.hydrate();
     await this.supervisor.hydrate();
     await this.arbitrator.discoverLocalResources(this.nodeIdentity.getNodeId());
     await this.secureElement.discoverReaders();
@@ -2664,6 +2696,7 @@ export * from './orchestration/ai-provider.js';
 export * from './orchestration/engine.js';
 export * from './hybrid/types.js';
 export * from './hybrid/coordinator.js';
+export * from './hybrid/crdt-hlc-engine.js';
 export * from './storage/storage.js';
 export * from './udca/types.js';
 export * from './udca/identity.js';

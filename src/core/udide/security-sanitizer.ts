@@ -41,8 +41,17 @@ export function isBlockedIpAddress(rawIp: string): { blocked: boolean; reason?: 
   const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!ip) return { blocked: true, reason: 'Empty IP address.' };
 
-  // Handle IPv4-mapped IPv6 (e.g., ::ffff:127.0.0.1)
-  const mappedV4 = ip.startsWith('::ffff:') ? ip.slice(7) : ip;
+  // Handle IPv4-mapped IPv6 in both dotted-quad (::ffff:127.0.0.1) and
+  // WHATWG URL-normalized hex form (::ffff:7f00:1 / 0:0:0:0:0:ffff:7f00:1)
+  let mappedV4 = ip.startsWith('::ffff:') ? ip.slice(7) : ip;
+  if (!net.isIPv4(mappedV4)) {
+    const hexMappedMatch = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ip);
+    if (hexMappedMatch) {
+      const hi = Number.parseInt(hexMappedMatch[1], 16);
+      const lo = Number.parseInt(hexMappedMatch[2], 16);
+      mappedV4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    }
+  }
 
   if (net.isIPv4(mappedV4)) {
     const parts = mappedV4.split('.').map((n) => Number.parseInt(n, 10));

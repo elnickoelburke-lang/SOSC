@@ -55,3 +55,14 @@ export {
   type TransportReadinessState,
 } from './connection-intelligence.js';
 
+export {
+  CspResourceScheduleOptimizer,
+  type CspScheduleResult,
+  type CspSolveOptions,
+  type ResourceBusyWindow,
+  type ScheduledTaskAssignment,
+  type ScheduleTaskSpec,
+  type SoftConstraintClause,
+} from './csp-scheduler.js';
+
+
