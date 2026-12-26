@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { GlobalConnectivityAtlasEngine } from './atlas/index.js';
 import { AutonomousTaskManager } from './brain/autonomous-task-manager.js';
 import { BrainCommunicationInterface } from './brain/bci.js';
 import { CentralApplicationBrain } from './brain/central-brain.js';
@@ -161,6 +162,7 @@ export class SoSCPlatform {
   readonly supervisor: CentralIntelligenceSupervisor;
   readonly autonomousTasks: AutonomousTaskManager;
   readonly bci: BrainCommunicationInterface;
+  readonly atlas: GlobalConnectivityAtlasEngine;
   readonly workspaceRoot: string;
 
   private readonly tcpTransport = new TcpSocketTransport();
@@ -289,6 +291,13 @@ export class SoSCPlatform {
         if (this.connectionIntelligence) {
           await this.connectionIntelligence.handleRevocationInterrupt(
             evt.revokedPublicKeyId,
+            `DACP ARR seq=${evt.arr.sequenceNumber} interrupt (scope=0x${evt.scopeBitmask.toString(16)})`
+          );
+        }
+        if (this.atlas) {
+          await this.atlas.handleRevocation(
+            evt.revokedPublicKeyId,
+            evt.arr.issuerDeviceId,
             `DACP ARR seq=${evt.arr.sequenceNumber} interrupt (scope=0x${evt.scopeBitmask.toString(16)})`
           );
         }
@@ -679,6 +688,19 @@ export class SoSCPlatform {
       knowledgeGraph: this.knowledgeGraph,
       connectionIntelligence: this.connectionIntelligence,
     });
+    this.atlas = new GlobalConnectivityAtlasEngine({
+      storage: this.storage,
+      security: this.security,
+      arbitrator: this.arbitrator,
+      brain: this.brain,
+      topology: this.topology,
+      registry: this.registry,
+      udcr: this.udcr,
+      upf: this.upf,
+      knowledgeGraph: this.knowledgeGraph,
+      crdtHlc: this.crdtHlc,
+      nodeIdProvider: () => this.nodeIdentity.getNodeId(),
+    });
 
     // Close the 7-stage continuous operational learning feedback loop:
     // CAB, UOIC, and UECL consult UDIDE/UTKI + Operational Memory (advisory only)
@@ -731,6 +753,7 @@ export class SoSCPlatform {
       const fullReason = `SecurityEngine grant "${grant.grantId}" revoked: ${reason}`;
       await this.arbitrator.revokeActorAccess(grant.subjectSystemId, fullReason);
       this.topology.revokeRelayAuthorization(grant.subjectSystemId, fullReason);
+      await this.atlas.handleRevocation(grant.subjectSystemId, 'sosc.security.revocation', fullReason);
       await this.operations.are.handleRevocationInterrupt({
         subjectId: grant.subjectSystemId,
         reason: fullReason,
@@ -901,6 +924,7 @@ export class SoSCPlatform {
     await this.supervisor.hydrate();
     await this.autonomousTasks.hydrate();
     await this.bci.hydrate();
+    await this.atlas.hydrate();
     await this.arbitrator.discoverLocalResources(this.nodeIdentity.getNodeId());
     await this.secureElement.discoverReaders();
     await this.topology.discoverLocalTopology();
@@ -954,6 +978,13 @@ export class SoSCPlatform {
         capabilityId: 'cap.autonomous.coordinate',
         scopes: ['read', 'discover', 'connect', 'execute'],
         justification: 'Revocable baseline orchestrator authority for autonomous builtin task steps.',
+      },
+      {
+        targetSystemId: 'sosc.atlas.relay',
+        capabilityId: 'cap.atlas.relay',
+        scopes: ['relay:register'],
+        justification:
+          'Revocable baseline orchestrator authority to register verified participating SoSC relays (individual relays still require their own explicit relay:forward grants).',
       },
     ];
     const existingGrants = this.security.listGrants();
@@ -2843,4 +2874,6 @@ export * from './umade/index.js';
 export * from './ubde/index.js';
 export * from './intelligence/index.js';
 export * from './coordination/index.js';
+export * from './atlas/index.js';
+
 

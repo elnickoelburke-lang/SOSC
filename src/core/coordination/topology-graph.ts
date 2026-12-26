@@ -113,6 +113,11 @@ export type TopologyEdgeTransportKind =
   | 'ble'
   | 'serial'
   | 'industrial_bus'
+  | 'cellular'
+  | 'satellite'
+  | 'optical_backbone'
+  | 'submarine_cable'
+  | 'bgp_peering'
   | 'federated_http'
   | 'dtn_store_and_forward';
 

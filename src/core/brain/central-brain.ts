@@ -154,7 +154,8 @@ export type CabExternalReceiptSourcePath =
   | 'eac_privilege'
   | 'uecl_runtime'
   | 'windows_host_agent'
-  | 'autonomous_task';
+  | 'autonomous_task'
+  | 'atlas_relay';
 
 export interface CabDecisionRecord {
   decisionId: string;

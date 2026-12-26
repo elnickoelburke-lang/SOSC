@@ -6513,6 +6513,162 @@ export function createApiRouter(
     }
   });
 
+  // ============================================================================
+  // GLOBAL CONNECTIVITY ATLAS (/api/v1/atlas/*)
+  // ============================================================================
+
+  router.get('/atlas/overview', sessionGuard.requireOperatorSession, (_req, res) => {
+    res.json(platform.atlas.getOverview());
+  });
+
+  router.get('/atlas/prefix', sessionGuard.requireOperatorSession, (req, res) => {
+    const query = typeof req.query.ip === 'string' ? req.query.ip.trim() : '';
+    if (!query || query.length > 64) {
+      sendError(res, 400, 'INVALID_PREFIX_QUERY', 'Query parameter "ip" (IPv4/IPv6 or CIDR) is required.');
+      return;
+    }
+    res.json(platform.atlas.lookupPrefix(query));
+  });
+
+  router.get('/atlas/asn/:asn', sessionGuard.requireOperatorSession, (req, res) => {
+    const asn = Number.parseInt(req.params.asn, 10);
+    if (!Number.isFinite(asn) || asn <= 0) {
+      sendError(res, 400, 'INVALID_ASN', 'Valid positive integer ASN is required.');
+      return;
+    }
+    res.json(platform.atlas.lookupAsn(asn));
+  });
+
+  router.get('/atlas/relays', sessionGuard.requireOperatorSession, (req, res) => {
+    const includeRevoked = req.query.includeRevoked !== 'false';
+    res.json({ relays: platform.atlas.relayRegistry.listRelays(includeRevoked) });
+  });
+
+  router.post('/atlas/ingest', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const sourceKind = typeof body.sourceKind === 'string' ? body.sourceKind.trim() : '';
+      const sourceRef = typeof body.sourceRef === 'string' ? body.sourceRef.trim() : undefined;
+
+      if (sourceKind === 'bgp_ris' && Array.isArray(body.entries)) {
+        res.status(201).json(await platform.atlas.ingestRipeRisBgp(body.entries.slice(0, 500), sourceRef));
+        return;
+      }
+      if (sourceKind === 'caida_as_rel' && (typeof body.text === 'string' || Array.isArray(body.entries))) {
+        const input = typeof body.text === 'string' ? body.text.slice(0, 256 * 1024) : (body.entries as any[]).slice(0, 500);
+        res.status(201).json(await platform.atlas.ingestCaidaAsRelationships(input, sourceRef));
+        return;
+      }
+      if (sourceKind === 'peeringdb' && body.snapshot && typeof body.snapshot === 'object') {
+        res.status(201).json(await platform.atlas.ingestPeeringDb(body.snapshot as any, sourceRef));
+        return;
+      }
+      if (sourceKind === 'rir_allocation' && Array.isArray(body.allocations)) {
+        res.status(201).json(await platform.atlas.ingestRirAllocations(body.allocations.slice(0, 500), sourceRef));
+        return;
+      }
+      if (sourceKind === 'submarine_cable_map' && Array.isArray(body.cables)) {
+        res.status(201).json(await platform.atlas.ingestSubmarineCables(body.cables.slice(0, 200), sourceRef));
+        return;
+      }
+      if (sourceKind === 'ripe_atlas' && Array.isArray(body.measurements)) {
+        res.status(201).json(await platform.atlas.ingestRipeAtlasMeasurements(body.measurements.slice(0, 500), sourceRef));
+        return;
+      }
+      if (sourceKind === 'local_medium' && typeof body.fromNodeId === 'string' && typeof body.toNodeId === 'string') {
+        const seg = await platform.atlas.registerMediumSegment({
+          fromNodeId: body.fromNodeId,
+          fromLabel: typeof body.fromLabel === 'string' ? body.fromLabel : undefined,
+          toNodeId: body.toNodeId,
+          toLabel: typeof body.toLabel === 'string' ? body.toLabel : undefined,
+          medium: (typeof body.medium === 'string' ? body.medium : 'wired_ethernet') as any,
+          epistemicTier: body.epistemicTier === 'verified_capability' ? 'verified_capability' : 'observed_connectivity',
+          latencyMs: typeof body.latencyMs === 'number' ? body.latencyMs : undefined,
+          bandwidthMbps: typeof body.bandwidthMbps === 'number' ? body.bandwidthMbps : undefined,
+          intermittentDtn: Boolean(body.intermittentDtn),
+          sourceRef,
+        });
+        res.status(201).json(seg);
+        return;
+      }
+
+      sendError(
+        res,
+        400,
+        'INVALID_ATLAS_INGESTION_PAYLOAD',
+        'Supported sourceKind values: bgp_ris, caida_as_rel, peeringdb, rir_allocation, submarine_cable_map, ripe_atlas, local_medium.'
+      );
+    } catch (err) {
+      sendError(res, 400, 'ATLAS_INGESTION_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/atlas/corridors/plan', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (typeof body.sourceNodeId !== 'string' || typeof body.targetNodeId !== 'string') {
+        sendError(res, 400, 'INVALID_CORRIDOR_REQUEST', 'sourceNodeId and targetNodeId are required.');
+        return;
+      }
+      const plan = await platform.atlas.planCorridors({
+        sourceNodeId: body.sourceNodeId,
+        targetNodeId: body.targetNodeId,
+        actorId: getOperatorId(req),
+        maxHops: typeof body.maxHops === 'number' ? body.maxHops : undefined,
+        allowedMedia: Array.isArray(body.allowedMedia) ? (body.allowedMedia as any[]) : undefined,
+        excludedNodeIds: Array.isArray(body.excludedNodeIds) ? (body.excludedNodeIds as string[]) : undefined,
+        allowDtnStoreAndForward: typeof body.allowDtnStoreAndForward === 'boolean' ? body.allowDtnStoreAndForward : undefined,
+      });
+      res.json(plan);
+    } catch (err) {
+      sendError(res, 400, 'ATLAS_CORRIDOR_PLAN_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/atlas/relays/register', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await platform.atlas.registerParticipatingRelay({
+        nodeId: typeof body.nodeId === 'string' ? body.nodeId : '',
+        systemId: typeof body.systemId === 'string' ? body.systemId : '',
+        displayName: typeof body.displayName === 'string' ? body.displayName : '',
+        actorId: getOperatorId(req),
+        allowedMedia: Array.isArray(body.allowedMedia) ? (body.allowedMedia as any[]) : [],
+        supportedProtocols: Array.isArray(body.supportedProtocols) ? (body.supportedProtocols as string[]) : undefined,
+        maxConcurrentRelays: typeof body.maxConcurrentRelays === 'number' ? body.maxConcurrentRelays : undefined,
+        maxBandwidthMbps: typeof body.maxBandwidthMbps === 'number' ? body.maxBandwidthMbps : undefined,
+        supportsStoreAndForward: Boolean(body.supportsStoreAndForward),
+        asn: typeof body.asn === 'number' ? body.asn : undefined,
+      });
+      res.status(result.registered ? 201 : 403).json(result);
+    } catch (err) {
+      sendError(res, 400, 'ATLAS_RELAY_REGISTER_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/atlas/relays/:nodeId/revoke', sessionGuard.requireOperatorSession, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const revoked = await platform.atlas.handleRevocation(
+        req.params.nodeId,
+        getOperatorId(req),
+        typeof body.reason === 'string' ? body.reason : 'Revoked via Atlas API'
+      );
+      res.json({ revokedCount: revoked.length, revoked });
+    } catch (err) {
+      sendError(res, 400, 'ATLAS_RELAY_REVOKE_ERROR', (err as Error).message);
+    }
+  });
+
+  router.post('/atlas/sync/platform', sessionGuard.requireOperatorSession, async (_req, res) => {
+    try {
+      const syncResult = await platform.atlas.syncVerifiedPlatformCapabilities();
+      res.json(syncResult);
+    } catch (err) {
+      sendError(res, 400, 'ATLAS_SYNC_ERROR', (err as Error).message);
+    }
+  });
+
   return { router, sessionGuard };
 }
 
